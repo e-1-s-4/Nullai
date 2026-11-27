@@ -1,0 +1,805 @@
+'use client';
+
+import { create } from 'zustand';
+import {
+  clearAllIdbData,
+  DEFAULT_SETTINGS,
+  deleteConversationFromDb,
+  loadAllConversationsAndNodes,
+  saveConversationAndNodes,
+  saveConversationOnly,
+  saveNodeOnly,
+  saveSettingsToDb,
+  type AppSettings,
+} from '../chat/db';
+import {
+  appendNodeToTree,
+  createConversationRecord,
+  deriveLocalTitle,
+  getActiveBranchNodes,
+  switchBranchAtNode,
+  type ChatNode,
+  type Conversation,
+} from '../chat/tree';
+import { buildPrompt } from '../chat/prompt';
+import { ThinkingStreamParser } from '../chat/stream-parser';
+import {
+  exportActiveBranchMarkdown,
+  exportConversationsJson,
+  importMarkdownAsLinearConversation,
+  parseAndValidateJsonImport,
+} from '../chat/export-import';
+import {
+  checkCachedModelStatus,
+  getStorageQuotaInfo,
+  type StorageQuotaInfo,
+} from '../inference/opfs-storage';
+import { inferenceClient } from '../inference/client';
+import type { BackendKind, EngineStatus, LoadProgress } from '../inference/types';
+import { BORIS2_THINK_MANIFEST } from '../model/manifest';
+
+function newId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+  }
+  return `${prefix}_${Math.random().toString(36).slice(2, 12)}${Date.now().toString(36)}`;
+}
+
+export interface BrowserCapabilities {
+  hasWebGpu: boolean;
+  opfsSupported: boolean;
+  locksSupported: boolean;
+  crossOriginIsolated: boolean;
+  isChromiumDesktopLikely: boolean;
+  userAgent: string;
+}
+
+export interface AppState {
+  hydrated: boolean;
+  conversations: Conversation[];
+  nodesById: Record<string, ChatNode>;
+  activeConversationId: string | null;
+  settings: AppSettings;
+
+  // Runtime & download state
+  modelCached: boolean;
+  cacheCorruptOrIncomplete: boolean;
+  partialCacheBytes: number;
+  quotaInfo: StorageQuotaInfo | null;
+  capabilities: BrowserCapabilities | null;
+  engineStatus: EngineStatus;
+  loadProgress: LoadProgress | null;
+  isDownloadingOrLoading: boolean;
+  runtimeError: string | null;
+  multiTabConflict: boolean;
+  isGenerating: boolean;
+  activeStreamingNodeId: string | null;
+  thinkingStartTimeMs: number | null;
+  liveTokensPerSec: number;
+  liveWarning: string | null;
+
+  // UI modals & panels
+  sidebarOpen: boolean;
+  settingsOpen: boolean;
+  searchOpen: boolean;
+
+  // Actions
+  bootstrap: () => Promise<void>;
+  refreshStorageStatus: () => Promise<void>;
+  downloadAndStart: (preferredBackend?: 'auto' | BackendKind) => Promise<void>;
+  loadCachedModel: (preferredBackend?: 'auto' | BackendKind) => Promise<void>;
+  abortLoadOrGeneration: () => Promise<void>;
+  clearModelCacheOnly: () => Promise<void>;
+  deleteAllUserData: () => Promise<void>;
+
+  createNewChat: () => void;
+  selectConversation: (id: string) => void;
+  deleteConversation: (id: string) => Promise<void>;
+  togglePinConversation: (id: string) => Promise<void>;
+
+  sendPrompt: (text: string) => Promise<void>;
+  editUserNode: (nodeId: string, newText: string) => Promise<void>;
+  regenerateAssistantNode: (assistantNodeId: string) => Promise<void>;
+  switchBranch: (nodeId: string, delta: -1 | 1) => Promise<void>;
+
+  updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
+  setSidebarOpen: (open: boolean) => void;
+  setSettingsOpen: (open: boolean) => void;
+  setSearchOpen: (open: boolean) => void;
+
+  exportAllJson: () => string;
+  exportCurrentMarkdown: () => string | null;
+  importJsonFile: (rawJson: string) => Promise<{ conversationsAdded: number }>;
+  importMarkdownFile: (rawMd: string) => Promise<void>;
+}
+
+function detectCapabilities(): BrowserCapabilities {
+  if (typeof navigator === 'undefined') {
+    return {
+      hasWebGpu: false,
+      opfsSupported: false,
+      locksSupported: false,
+      crossOriginIsolated: false,
+      isChromiumDesktopLikely: false,
+      userAgent: '',
+    };
+  }
+  const ua = navigator.userAgent || '';
+  const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
+  const isChromium = /Chrome|Edg/i.test(ua) && !/OPR|Opera/i.test(ua);
+  return {
+    hasWebGpu: 'gpu' in navigator && Boolean(navigator.gpu),
+    opfsSupported: Boolean(navigator.storage && typeof navigator.storage.getDirectory === 'function'),
+    locksSupported: 'locks' in navigator && Boolean(navigator.locks),
+    crossOriginIsolated: typeof crossOriginIsolated !== 'undefined' ? crossOriginIsolated : false,
+    isChromiumDesktopLikely: isChromium && !isMobile,
+    userAgent: ua,
+  };
+}
+
+let activeParser: ThinkingStreamParser | null = null;
+let activeAssistantNodeId: string | null = null;
+let rafPending = false;
+let lastDbPersistMs = 0;
+
+export const useAppStore = create<AppState>((set, get) => ({
+  hydrated: false,
+  conversations: [],
+  nodesById: {},
+  activeConversationId: null,
+  settings: DEFAULT_SETTINGS,
+
+  modelCached: false,
+  cacheCorruptOrIncomplete: false,
+  partialCacheBytes: 0,
+  quotaInfo: null,
+  capabilities: null,
+  engineStatus: {
+    state: 'uninitialized',
+    backend: null,
+    precision: 'float32',
+    kvCacheEnabled: true,
+    adapterInfo: null,
+  },
+  loadProgress: null,
+  isDownloadingOrLoading: false,
+  runtimeError: null,
+  multiTabConflict: false,
+  isGenerating: false,
+  activeStreamingNodeId: null,
+  thinkingStartTimeMs: null,
+  liveTokensPerSec: 0,
+  liveWarning: null,
+
+  sidebarOpen: true,
+  settingsOpen: false,
+  searchOpen: false,
+
+  async bootstrap() {
+    if (get().hydrated) return;
+    const caps = detectCapabilities();
+    const [{ conversations, nodes, settings }, cacheStat, quota] = await Promise.all([
+      loadAllConversationsAndNodes(),
+      checkCachedModelStatus(),
+      getStorageQuotaInfo(),
+    ]);
+
+    inferenceClient.onDeviceLost(async (reason) => {
+      set({
+        runtimeError: `WebGPU device lost (${reason}). Re-initializing from local cache…`,
+        engineStatus: { ...get().engineStatus, state: 'loading', error: reason },
+      });
+      try {
+        const status = await inferenceClient.loadCached('auto', (p) => set({ loadProgress: p }));
+        set({ engineStatus: status, runtimeError: null, loadProgress: null });
+      } catch (e) {
+        set({
+          runtimeError: e instanceof Error ? e.message : String(e),
+          engineStatus: { ...get().engineStatus, state: 'error' },
+        });
+      }
+    });
+
+    set({
+      hydrated: true,
+      conversations,
+      nodesById: nodes,
+      activeConversationId: conversations[0]?.id ?? null,
+      settings,
+      capabilities: caps,
+      modelCached: cacheStat.ready,
+      cacheCorruptOrIncomplete: cacheStat.corruptOrIncomplete,
+      partialCacheBytes: cacheStat.partialBytes,
+      quotaInfo: quota,
+    });
+
+    // If cached weights exist and are intact, load them into the worker automatically on startup
+    if (cacheStat.ready) {
+      void get().loadCachedModel('auto');
+    }
+  },
+
+  async refreshStorageStatus() {
+    const [cacheStat, quota] = await Promise.all([
+      checkCachedModelStatus(),
+      getStorageQuotaInfo(),
+    ]);
+    set({
+      modelCached: cacheStat.ready,
+      cacheCorruptOrIncomplete: cacheStat.corruptOrIncomplete,
+      partialCacheBytes: cacheStat.partialBytes,
+      quotaInfo: quota,
+    });
+  },
+
+  async downloadAndStart(preferredBackend = 'auto') {
+    if (get().isDownloadingOrLoading) return;
+    set({
+      isDownloadingOrLoading: true,
+      runtimeError: null,
+      multiTabConflict: false,
+      loadProgress: {
+        stage: 'checking',
+        loadedBytes: 0,
+        totalBytes: BORIS2_THINK_MANIFEST.totalDownloadBytes,
+        message: 'Preparing local OPFS cache…',
+      },
+    });
+    try {
+      const status = await inferenceClient.downloadAndLoad(preferredBackend, (progress) => {
+        set({ loadProgress: progress });
+      });
+      await get().refreshStorageStatus();
+      set({
+        engineStatus: status,
+        modelCached: true,
+        cacheCorruptOrIncomplete: false,
+        isDownloadingOrLoading: false,
+        loadProgress: null,
+      });
+    } catch (err) {
+      const e = err as Error & { code?: string };
+      await get().refreshStorageStatus();
+      set({
+        isDownloadingOrLoading: false,
+        loadProgress: null,
+        multiTabConflict: e.code === 'MULTI_TAB_LOCK',
+        runtimeError: e.message || 'Failed to download or initialize model.',
+      });
+    }
+  },
+
+  async loadCachedModel(preferredBackend = 'auto') {
+    if (get().isDownloadingOrLoading) return;
+    set({
+      isDownloadingOrLoading: true,
+      runtimeError: null,
+      multiTabConflict: false,
+      loadProgress: {
+        stage: 'loading',
+        loadedBytes: 0,
+        totalBytes: 34,
+        message: 'Loading cached Boris-2-Think weights…',
+      },
+    });
+    try {
+      const status = await inferenceClient.loadCached(preferredBackend, (progress) => {
+        set({ loadProgress: progress });
+      });
+      set({
+        engineStatus: status,
+        modelCached: true,
+        isDownloadingOrLoading: false,
+        loadProgress: null,
+      });
+    } catch (err) {
+      const e = err as Error & { code?: string };
+      await get().refreshStorageStatus();
+      set({
+        isDownloadingOrLoading: false,
+        loadProgress: null,
+        multiTabConflict: e.code === 'MULTI_TAB_LOCK',
+        runtimeError: e.message || 'Failed to load cached model.',
+      });
+    }
+  },
+
+  async abortLoadOrGeneration() {
+    await inferenceClient.abort();
+  },
+
+  async clearModelCacheOnly() {
+    if (get().isGenerating) await inferenceClient.abort();
+    await inferenceClient.clearCache();
+    await get().refreshStorageStatus();
+    set({
+      modelCached: false,
+      engineStatus: {
+        state: 'uninitialized',
+        backend: null,
+        precision: 'float32',
+        kvCacheEnabled: true,
+        adapterInfo: null,
+      },
+      loadProgress: null,
+      runtimeError: null,
+    });
+  },
+
+  async deleteAllUserData() {
+    if (get().isGenerating) await inferenceClient.abort();
+    await inferenceClient.clearCache();
+    await clearAllIdbData();
+    await get().refreshStorageStatus();
+    set({
+      conversations: [],
+      nodesById: {},
+      activeConversationId: null,
+      settings: DEFAULT_SETTINGS,
+      modelCached: false,
+      engineStatus: {
+        state: 'uninitialized',
+        backend: null,
+        precision: 'float32',
+        kvCacheEnabled: true,
+        adapterInfo: null,
+      },
+      loadProgress: null,
+      runtimeError: null,
+    });
+  },
+
+  createNewChat() {
+    set({ activeConversationId: null, liveWarning: null });
+  },
+
+  selectConversation(id: string) {
+    set({ activeConversationId: id, liveWarning: null });
+  },
+
+  async deleteConversation(id: string) {
+    await deleteConversationFromDb(id);
+    const nextConvs = get().conversations.filter((c) => c.id !== id);
+    const nextNodes = { ...get().nodesById };
+    for (const [nid, n] of Object.entries(nextNodes)) {
+      if (n.conversationId === id) delete nextNodes[nid];
+    }
+    const activeId =
+      get().activeConversationId === id ? (nextConvs[0]?.id ?? null) : get().activeConversationId;
+    set({
+      conversations: nextConvs,
+      nodesById: nextNodes,
+      activeConversationId: activeId,
+    });
+  },
+
+  async togglePinConversation(id: string) {
+    const conv = get().conversations.find((c) => c.id === id);
+    if (!conv) return;
+    const updated: Conversation = { ...conv, pinned: !conv.pinned };
+    await saveConversationOnly(updated);
+    const next = get()
+      .conversations.map((c) => (c.id === id ? updated : c))
+      .sort((a, b) => {
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+        return b.updatedAt - a.updatedAt;
+      });
+    set({ conversations: next });
+  },
+
+  async sendPrompt(text: string) {
+    const trimmed = text.trim();
+    if (!trimmed || get().isGenerating) return;
+    if (get().engineStatus.state !== 'ready') {
+      set({ runtimeError: 'Model is not loaded yet. Click "Download and start" first.' });
+      return;
+    }
+
+    let conv = get().conversations.find((c) => c.id === get().activeConversationId);
+    let isNew = false;
+    if (!conv) {
+      conv = createConversationRecord(newId('conv'), Date.now());
+      conv.title = deriveLocalTitle(trimmed);
+      isNew = true;
+    }
+
+    const parentId = conv.activeLeafId;
+    const userNode: ChatNode = {
+      id: newId('node'),
+      conversationId: conv.id,
+      parentId,
+      childIds: [],
+      role: 'user',
+      rawContent: trimmed,
+      thinking: '',
+      answer: trimmed,
+      status: 'complete',
+      createdAt: Date.now(),
+    };
+
+    const resUser = appendNodeToTree(conv, get().nodesById, userNode);
+    const nextNodes = { ...get().nodesById };
+    for (const u of resUser.updatedNodes) nextNodes[u.id] = u;
+
+    const nextConvs = isNew
+      ? [resUser.conversation, ...get().conversations]
+      : get().conversations.map((c) => (c.id === conv!.id ? resUser.conversation : c));
+
+    set({
+      conversations: nextConvs,
+      nodesById: nextNodes,
+      activeConversationId: resUser.conversation.id,
+    });
+    await saveConversationAndNodes(resUser.conversation, resUser.updatedNodes);
+
+    await runGenerationBeneathUserNode(resUser.conversation.id, userNode.id, set, get);
+  },
+
+  async editUserNode(nodeId: string, newText: string) {
+    const trimmed = newText.trim();
+    if (!trimmed || get().isGenerating) return;
+    const orig = get().nodesById[nodeId];
+    if (!orig || orig.role !== 'user') return;
+    const conv = get().conversations.find((c) => c.id === orig.conversationId);
+    if (!conv) return;
+
+    const siblingUser: ChatNode = {
+      id: newId('node'),
+      conversationId: conv.id,
+      parentId: orig.parentId,
+      childIds: [],
+      role: 'user',
+      rawContent: trimmed,
+      thinking: '',
+      answer: trimmed,
+      status: 'complete',
+      createdAt: Date.now(),
+    };
+
+    const res = appendNodeToTree(conv, get().nodesById, siblingUser);
+    const nextNodes = { ...get().nodesById };
+    for (const u of res.updatedNodes) nextNodes[u.id] = u;
+
+    set({
+      conversations: get().conversations.map((c) => (c.id === conv.id ? res.conversation : c)),
+      nodesById: nextNodes,
+    });
+    await saveConversationAndNodes(res.conversation, res.updatedNodes);
+
+    await runGenerationBeneathUserNode(conv.id, siblingUser.id, set, get);
+  },
+
+  async regenerateAssistantNode(assistantNodeId: string) {
+    if (get().isGenerating) return;
+    const asst = get().nodesById[assistantNodeId];
+    if (!asst || asst.role !== 'assistant' || !asst.parentId) return;
+    await runGenerationBeneathUserNode(asst.conversationId, asst.parentId, set, get);
+  },
+
+  async switchBranch(nodeId: string, delta: -1 | 1) {
+    if (get().isGenerating) return;
+    const node = get().nodesById[nodeId];
+    if (!node) return;
+    const conv = get().conversations.find((c) => c.id === node.conversationId);
+    if (!conv) return;
+    const nextConv = switchBranchAtNode(conv, get().nodesById, nodeId, delta);
+    await saveConversationOnly(nextConv);
+    set({
+      conversations: get().conversations.map((c) => (c.id === conv.id ? nextConv : c)),
+    });
+  },
+
+  async updateSettings(patch: Partial<AppSettings>) {
+    const next = { ...get().settings, ...patch };
+    set({ settings: next });
+    await saveSettingsToDb(next);
+  },
+
+  setSidebarOpen(open: boolean) {
+    set({ sidebarOpen: open });
+  },
+  setSettingsOpen(open: boolean) {
+    set({ settingsOpen: open });
+  },
+  setSearchOpen(open: boolean) {
+    set({ searchOpen: open });
+  },
+
+  exportAllJson() {
+    return exportConversationsJson(get().conversations, get().nodesById);
+  },
+
+  exportCurrentMarkdown() {
+    const conv = get().conversations.find((c) => c.id === get().activeConversationId);
+    if (!conv) return null;
+    return exportActiveBranchMarkdown(conv, get().nodesById);
+  },
+
+  async importJsonFile(rawJson: string) {
+    const existingConvIds = new Set(get().conversations.map((c) => c.id));
+    const existingNodeIds = new Set(Object.keys(get().nodesById));
+    const { conversations, nodes } = parseAndValidateJsonImport(
+      rawJson,
+      existingConvIds,
+      existingNodeIds
+    );
+    const nextNodes = { ...get().nodesById };
+    for (const n of nodes) nextNodes[n.id] = n;
+    for (const c of conversations) {
+      const convNodes = nodes.filter((n) => n.conversationId === c.id);
+      await saveConversationAndNodes(c, convNodes);
+    }
+    const merged = [...conversations, ...get().conversations].sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      return b.updatedAt - a.updatedAt;
+    });
+    set({
+      conversations: merged,
+      nodesById: nextNodes,
+      activeConversationId: conversations[0]?.id ?? get().activeConversationId,
+    });
+    return { conversationsAdded: conversations.length };
+  },
+
+  async importMarkdownFile(rawMd: string) {
+    const existingConvIds = new Set(get().conversations.map((c) => c.id));
+    const existingNodeIds = new Set(Object.keys(get().nodesById));
+    const { conversation, nodes } = importMarkdownAsLinearConversation(
+      rawMd,
+      existingConvIds,
+      existingNodeIds
+    );
+    const nextNodes = { ...get().nodesById };
+    for (const n of nodes) nextNodes[n.id] = n;
+    await saveConversationAndNodes(conversation, nodes);
+    set({
+      conversations: [conversation, ...get().conversations],
+      nodesById: nextNodes,
+      activeConversationId: conversation.id,
+    });
+  },
+}));
+
+async function runGenerationBeneathUserNode(
+  conversationId: string,
+  userNodeId: string,
+  set: (partial: Partial<AppState> | ((s: AppState) => Partial<AppState>)) => void,
+  get: () => AppState
+): Promise<void> {
+  const conv = get().conversations.find((c) => c.id === conversationId);
+  const userNode = get().nodesById[userNodeId];
+  if (!conv || !userNode) return;
+
+  const settings = get().settings;
+  const branch = getActiveBranchNodes({ ...conv, activeLeafId: userNodeId }, get().nodesById);
+  const priorNodes = branch.slice(0, -1); // exclude current userNode
+
+  // Token counting cache via worker
+  const tokenCache = new Map<string, number>();
+  const encodeAsync = async (s: string) => inferenceClient.encodeText(s);
+
+  // Pre-compute prompt variants with worker tokenizer
+  // Since buildPrompt expects synchronous countTokens, pre-encode candidate combinations or compute exact count via worker
+  const historyInputs = priorNodes.map((n) => ({
+    role: n.role,
+    text: n.role === 'user' ? n.rawContent : n.answer || n.rawContent,
+  }));
+
+  // First pre-encode the full candidate strings that buildPrompt might evaluate
+  const maxPrev = settings.multiTurnEnabled ? Math.max(0, settings.multiTurnCount) : 0;
+  const candidateSlices: number[] = [];
+  for (let drop = 0; drop <= Math.min(maxPrev, historyInputs.length); drop++) {
+    candidateSlices.push(drop);
+  }
+
+  // Evaluate synchronously after warming cache via buildPrompt helper loop
+  const fullUserTokens = await encodeAsync(userNode.rawContent);
+  const promptPreview = buildPrompt({
+    currentUserMessage: userNode.rawContent,
+    historyOnActiveBranch: historyInputs,
+    systemPrompt: settings.systemPrompt,
+    multiTurnEnabled: settings.multiTurnEnabled,
+    multiTurnCount: settings.multiTurnCount,
+    maxNewTokens: settings.maxNewTokens,
+    countTokens: (s) => {
+      // Exact upper-bound estimate first; we verify exact tokens right below
+      return tokenCache.get(s) ?? Math.ceil(s.length / 3) + 16;
+    },
+  });
+
+  // Warm exact token count for candidate messages using worker tokenizer
+  const warmCount = async (serialized: string): Promise<number> => {
+    const cached = tokenCache.get(serialized);
+    if (cached !== undefined) return cached;
+    const ids = await encodeAsync(serialized);
+    tokenCache.set(serialized, ids.length);
+    return ids.length;
+  };
+
+  // Re-run buildPrompt iteratively until every candidate evaluated by buildPrompt has exact worker token counts
+  let exactBuilt = promptPreview;
+  for (let iter = 0; iter < 12; iter++) {
+    let missing: string | null = null;
+    exactBuilt = buildPrompt({
+      currentUserMessage: userNode.rawContent,
+      historyOnActiveBranch: historyInputs,
+      systemPrompt: settings.systemPrompt,
+      multiTurnEnabled: settings.multiTurnEnabled,
+      multiTurnCount: settings.multiTurnCount,
+      maxNewTokens: settings.maxNewTokens,
+      countTokens: (s) => {
+        const c = tokenCache.get(s);
+        if (c === undefined && !missing) missing = s;
+        return c ?? Math.ceil(s.length / 3) + 16;
+      },
+      encode: (txt) => {
+        // Only needed if current message itself overflows 2048 tokens
+        void txt;
+        return fullUserTokens;
+      },
+      decode: (ids) => {
+        // Rough byte-preserving slice fallback; only triggered on >2032-token single prompt
+        const ratio = ids.length / Math.max(1, fullUserTokens.length);
+        return userNode.rawContent.slice(0, Math.floor(userNode.rawContent.length * ratio));
+      },
+    });
+    if (!missing) break;
+    await warmCount(missing);
+  }
+
+  const promptIds = await encodeAsync(exactBuilt.serialized);
+  const effectiveMaxNew = Math.max(
+    1,
+    Math.min(settings.maxNewTokens, BORIS2_THINK_MANIFEST.contextLength - promptIds.length)
+  );
+
+  let warning: string | null = null;
+  if (exactBuilt.currentMessageTruncated) {
+    warning = 'Your message exceeded the 2048-token context window and was truncated.';
+  } else if (exactBuilt.droppedHistoryMessages > 0) {
+    warning = `Dropped ${exactBuilt.droppedHistoryMessages} older message(s) to fit the 2048-token context window.`;
+  } else if (exactBuilt.templateMarkersNeutralized) {
+    warning = 'ChatML control markers in input were neutralized to protect prompt structure.';
+  }
+
+  // Create streaming assistant node
+  const asstNode: ChatNode = {
+    id: newId('node'),
+    conversationId: conv.id,
+    parentId: userNodeId,
+    childIds: [],
+    role: 'assistant',
+    rawContent: '',
+    thinking: '',
+    answer: '',
+    status: 'streaming',
+    createdAt: Date.now(),
+  };
+
+  const resAsst = appendNodeToTree(conv, get().nodesById, asstNode);
+  const startNodes = { ...get().nodesById };
+  for (const u of resAsst.updatedNodes) startNodes[u.id] = u;
+
+  activeParser = new ThinkingStreamParser();
+  activeAssistantNodeId = asstNode.id;
+  lastDbPersistMs = Date.now();
+
+  set({
+    conversations: get().conversations.map((c) => (c.id === conv.id ? resAsst.conversation : c)),
+    nodesById: startNodes,
+    isGenerating: true,
+    activeStreamingNodeId: asstNode.id,
+    thinkingStartTimeMs: Date.now(),
+    liveTokensPerSec: 0,
+    liveWarning: warning,
+    runtimeError: null,
+  });
+
+  await saveConversationAndNodes(resAsst.conversation, resAsst.updatedNodes);
+
+  const flushUi = (tps: number) => {
+    if (!activeParser || !activeAssistantNodeId) return;
+    const parsed = activeParser.current();
+    const curNode = get().nodesById[activeAssistantNodeId];
+    if (!curNode) return;
+    const updated: ChatNode = {
+      ...curNode,
+      rawContent: parsed.raw,
+      thinking: parsed.thinking,
+      answer: parsed.answer,
+    };
+    set((s) => ({
+      nodesById: { ...s.nodesById, [updated.id]: updated },
+      liveTokensPerSec: tps,
+    }));
+    const now = Date.now();
+    if (now - lastDbPersistMs > 600) {
+      lastDbPersistMs = now;
+      void saveNodeOnly(updated);
+    }
+  };
+
+  try {
+    const genResult = await inferenceClient.generate(
+      {
+        promptIds,
+        maxNewTokens: effectiveMaxNew,
+        temperature: settings.temperature,
+        topP: settings.topP,
+        stopStrings: BORIS2_THINK_MANIFEST.stopStrings,
+        eosTokenId: BORIS2_THINK_MANIFEST.architecture.eosTokenId,
+      },
+      (ev) => {
+        if (!activeParser) return;
+        if (ev.textDelta) {
+          activeParser.push(ev.textDelta);
+        }
+        if (!rafPending) {
+          rafPending = true;
+          const tps = ev.tokensPerSec;
+          requestAnimationFrame(() => {
+            rafPending = false;
+            flushUi(tps);
+          });
+        }
+      }
+    );
+
+    const finalParsed = activeParser.finalize();
+    const curNode = get().nodesById[asstNode.id];
+    const finalStatus: ChatNode['status'] =
+      genResult.finishReason === 'abort' ? 'interrupted' : 'complete';
+    const finalNode: ChatNode = {
+      ...curNode,
+      rawContent: genResult.cleanText || finalParsed.raw,
+      thinking: finalParsed.thinking,
+      answer: finalParsed.answer || (finalParsed.usedFallbackRaw ? finalParsed.raw : ''),
+      status: finalStatus,
+      metadata: {
+        modelRepo: BORIS2_THINK_MANIFEST.repo,
+        modelRevision: BORIS2_THINK_MANIFEST.commit,
+        backend: genResult.backend,
+        precision: genResult.precision,
+        temperature: settings.temperature,
+        topP: settings.topP,
+        maxNewTokens: effectiveMaxNew,
+        promptTokens: genResult.promptTokens,
+        generatedTokens: genResult.generatedTokens,
+        tokensPerSec: genResult.tokensPerSec,
+        ttftMs: genResult.ttftMs,
+        totalMs: genResult.totalMs,
+        finishReason: genResult.finishReason,
+        multiTurnUsed: settings.multiTurnEnabled,
+        previousMessagesIncluded: exactBuilt.messages.filter((m) => m.role !== 'system').length - 1,
+      },
+    };
+
+    await saveNodeOnly(finalNode);
+    set((s) => ({
+      nodesById: { ...s.nodesById, [finalNode.id]: finalNode },
+      isGenerating: false,
+      activeStreamingNodeId: null,
+      thinkingStartTimeMs: null,
+      liveTokensPerSec: genResult.tokensPerSec,
+    }));
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const curNode = get().nodesById[asstNode.id];
+    const errNode: ChatNode = {
+      ...curNode,
+      status: 'error',
+      errorMessage: msg,
+    };
+    await saveNodeOnly(errNode);
+    set((s) => ({
+      nodesById: { ...s.nodesById, [errNode.id]: errNode },
+      isGenerating: false,
+      activeStreamingNodeId: null,
+      thinkingStartTimeMs: null,
+      runtimeError: msg,
+    }));
+  } finally {
+    activeParser = null;
+    activeAssistantNodeId = null;
+  }
+}

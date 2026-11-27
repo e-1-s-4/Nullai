@@ -1,0 +1,158 @@
+'use client';
+
+import React, { useState } from 'react';
+import Markdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
+import rehypeKatex from 'rehype-katex';
+import rehypeHighlight from 'rehype-highlight';
+import rehypeSanitize, { defaultSchema } from 'rehype-sanitize';
+import { Check, Copy } from 'lucide-react';
+
+// Extend sanitize schema to allow KaTeX & highlight.js class names without raw HTML tags
+const SAFE_SCHEMA = {
+  ...defaultSchema,
+  attributes: {
+    ...defaultSchema.attributes,
+    code: [...(defaultSchema.attributes?.code ?? []), 'className'],
+    span: [...(defaultSchema.attributes?.span ?? []), 'className', 'style', 'aria-hidden'],
+    div: [...(defaultSchema.attributes?.div ?? []), 'className'],
+    math: ['xmlns', 'display'],
+    semantics: [],
+    mrow: [],
+    mi: ['mathvariant'],
+    mo: ['fence', 'separator', 'stretchy', 'symmetric', 'lspace', 'rspace'],
+    mn: [],
+    msup: [],
+    msub: [],
+    msubsup: [],
+    mfrac: ['linethickness'],
+    msqrt: [],
+    mroot: [],
+    mtable: [],
+    mtr: [],
+    mtd: [],
+    mtext: [],
+    annotation: ['encoding'],
+  },
+  tagNames: [
+    ...(defaultSchema.tagNames ?? []),
+    'math',
+    'semantics',
+    'mrow',
+    'mi',
+    'mo',
+    'mn',
+    'msup',
+    'msub',
+    'msubsup',
+    'mfrac',
+    'msqrt',
+    'mroot',
+    'mtable',
+    'mtr',
+    'mtd',
+    'mtext',
+    'annotation',
+  ],
+};
+
+function CodeBlock({ children, className }: { children?: React.ReactNode; className?: string }) {
+  const [copied, setCopied] = useState(false);
+
+  const extractText = (node: React.ReactNode): string => {
+    if (typeof node === 'string') return node;
+    if (Array.isArray(node)) return node.map(extractText).join('');
+    if (React.isValidElement(node)) {
+      return extractText((node.props as { children?: React.ReactNode }).children);
+    }
+    return '';
+  };
+
+  const handleCopy = async () => {
+    const text = extractText(children);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1600);
+    } catch {
+      // ignore clipboard restrictions
+    }
+  };
+
+  const langMatch = /language-([a-zA-Z0-9_-]+)/.exec(className || '');
+
+  return (
+    <div className="my-3 overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-muted)]">
+      <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-1.5 text-xs text-[var(--text-muted)]">
+        <span className="font-mono">{langMatch ? langMatch[1] : 'code'}</span>
+        <button
+          type="button"
+          onClick={handleCopy}
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+          aria-label="Copy code block"
+        >
+          {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+          <span>{copied ? 'Copied' : 'Copy'}</span>
+        </button>
+      </div>
+      <pre className="overflow-x-auto p-3 text-xs leading-relaxed">
+        <code className={className}>{children}</code>
+      </pre>
+    </div>
+  );
+}
+
+export function MarkdownContent({ content }: { content: string }) {
+  return (
+    <div className="null-prose break-words">
+      <Markdown
+        remarkPlugins={[remarkGfm, remarkMath]}
+        rehypePlugins={[
+          [rehypeSanitize, SAFE_SCHEMA],
+          rehypeKatex,
+          [rehypeHighlight, { ignoreMissing: true }],
+        ]}
+        components={{
+          // Never auto-load remote images (prevents tracking requests)
+          img({ src, alt }) {
+            const safeUrl = typeof src === 'string' && /^https?:\/\//i.test(src) ? src : null;
+            if (!safeUrl) {
+              return <span className="text-xs text-[var(--text-muted)]">[Image: {alt || 'omitted'}]</span>;
+            }
+            return (
+              <a
+                href={safeUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-xs text-[var(--text-secondary)] underline"
+              >
+                [External image: {alt || safeUrl}]
+              </a>
+            );
+          },
+          a({ href, children }) {
+            const safe =
+              href && (/^https?:\/\//i.test(href) || href.startsWith('/') || href.startsWith('#'))
+                ? href
+                : '#';
+            return (
+              <a href={safe} target="_blank" rel="noopener noreferrer">
+                {children}
+              </a>
+            );
+          },
+          pre({ children }) {
+            const child = React.Children.only(children) as React.ReactElement<{
+              className?: string;
+              children?: React.ReactNode;
+            }>;
+            return <CodeBlock className={child?.props?.className}>{child?.props?.children}</CodeBlock>;
+          },
+        }}
+      >
+        {content}
+      </Markdown>
+    </div>
+  );
+}

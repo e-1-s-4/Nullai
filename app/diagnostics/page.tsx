@@ -1,0 +1,280 @@
+'use client';
+
+import React, { useState } from 'react';
+import Link from 'next/link';
+import { ArrowLeft, Check, Copy, Play } from 'lucide-react';
+import { ThemeProvider } from '../../components/ThemeProvider';
+import { NullMark } from '../../components/NullMark';
+import { useAppStore } from '../../lib/store/app-store';
+import { inferenceClient } from '../../lib/inference/client';
+import type { BackendKind } from '../../lib/inference/types';
+import type {
+  DiagnosticsBundle,
+  DiagnosticsReport,
+} from '../../lib/inference/worker-protocol';
+
+export default function DiagnosticsPage() {
+  const {
+    hydrated,
+    modelCached,
+    engineStatus,
+    capabilities,
+    loadProgress,
+    isDownloadingOrLoading,
+    downloadAndStart,
+    loadCachedModel,
+  } = useAppStore();
+
+  const [running, setRunning] = useState(false);
+  const [progressMsg, setProgressMsg] = useState<string | null>(null);
+  const [report, setReport] = useState<DiagnosticsReport | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [selectedBackend, setSelectedBackend] = useState<'auto' | BackendKind>('auto');
+
+  const handleRunDiagnostics = async () => {
+    setError(null);
+    setReport(null);
+    setRunning(true);
+    try {
+      // Load engine if not loaded or if user requested a specific backend
+      if (
+        engineStatus.state !== 'ready' ||
+        (selectedBackend !== 'auto' && engineStatus.backend !== selectedBackend)
+      ) {
+        setProgressMsg('Preparing local Boris-2-Think engine…');
+        if (modelCached) {
+          await loadCachedModel(selectedBackend);
+        } else {
+          await downloadAndStart(selectedBackend);
+        }
+      }
+
+      setProgressMsg('Loading local reference fixtures…');
+      const [bundleResp, binResp] = await Promise.all([
+        fetch('/fixtures/diagnostics-fixtures.json'),
+        fetch('/fixtures/full-logits.bin'),
+      ]);
+      if (!bundleResp.ok || !binResp.ok) {
+        throw new Error('Failed to load bundled diagnostics fixtures.');
+      }
+      const bundle = (await bundleResp.json()) as DiagnosticsBundle;
+      const fullLogitsBuf = await binResp.arrayBuffer();
+
+      const res = await inferenceClient.runDiagnostics(
+        bundle,
+        fullLogitsBuf,
+        (msg) => setProgressMsg(msg)
+      );
+      setReport(res);
+      setProgressMsg(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setProgressMsg(null);
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const handleCopyReport = async () => {
+    if (!report) return;
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(report, null, 2));
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // ignore
+    }
+  };
+
+  return (
+    <ThemeProvider>
+      <div className="min-h-dvh bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+        <header className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-3.5">
+          <div className="mx-auto flex max-w-4xl items-center justify-between gap-4">
+            <div className="flex items-center gap-3">
+              <Link
+                href="/"
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              >
+                <ArrowLeft className="h-4 w-4" />
+                <span>Back to chat</span>
+              </Link>
+              <span aria-hidden="true" className="text-[var(--border-strong)]">
+                /
+              </span>
+              <div className="flex items-center gap-2 font-semibold">
+                <NullMark className="h-4 w-4" />
+                <span>Inference Diagnostics</span>
+              </div>
+            </div>
+            <Link
+              href="/about"
+              className="text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            >
+              About &amp; Privacy
+            </Link>
+          </div>
+        </header>
+
+        <main className="mx-auto max-w-4xl space-y-6 px-6 py-8">
+          <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6">
+            <h1 className="text-lg font-semibold">Browser Parity &amp; Hardware Verification</h1>
+            <p className="mt-1.5 text-sm text-[var(--text-secondary)]">
+              Runs the pinned PyTorch FP32 reference fixtures (220 tokenizer strings, teacher-forced
+              logits, full-vocab logits, KV-cache equivalence, greedy generation, stop, abort, and
+              context-limit checks) directly inside your browser&apos;s active inference backend.
+            </p>
+
+            <div className="mt-4 grid gap-4 border-t border-[var(--border-subtle)] pt-4 text-xs sm:grid-cols-3">
+              <div>
+                <div className="text-[var(--text-muted)]">WebGPU API</div>
+                <div className="mt-0.5 font-medium">
+                  {!hydrated ? 'Checking…' : capabilities?.hasWebGpu ? 'Available' : 'Not available'}
+                </div>
+              </div>
+              <div>
+                <div className="text-[var(--text-muted)]">Active Backend</div>
+                <div className="mt-0.5 font-medium">
+                  {engineStatus.backend ?? 'Not loaded'} ({engineStatus.precision})
+                </div>
+              </div>
+              <div>
+                <div className="text-[var(--text-muted)]">OPFS Model Cache</div>
+                <div className="mt-0.5 font-medium">
+                  {modelCached ? 'Verified locally' : 'Not downloaded yet'}
+                </div>
+              </div>
+            </div>
+
+            <div className="mt-5 flex flex-wrap items-center gap-3">
+              <label className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
+                <span>Backend:</span>
+                <select
+                  value={selectedBackend}
+                  onChange={(e) => setSelectedBackend(e.target.value as 'auto' | BackendKind)}
+                  disabled={running || isDownloadingOrLoading}
+                  className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                >
+                  <option value="auto">Auto (WebGPU preferred)</option>
+                  <option value="webgpu">WebGPU only</option>
+                  <option value="wasm-cpu">WASM / CPU fallback</option>
+                </select>
+              </label>
+
+              <button
+                type="button"
+                disabled={running || isDownloadingOrLoading}
+                onClick={() => void handleRunDiagnostics()}
+                className="inline-flex items-center gap-2 rounded-lg bg-[var(--accent)] px-4 py-2 text-xs font-medium text-[var(--accent-fg)] hover:bg-[var(--accent-hover)] disabled:opacity-50"
+              >
+                <Play className="h-3.5 w-3.5" />
+                <span>
+                  {running
+                    ? 'Running diagnostics…'
+                    : modelCached
+                      ? 'Run full parity suite'
+                      : 'Download model & run suite'}
+                </span>
+              </button>
+
+              {report && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopyReport()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)]"
+                >
+                  {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  <span>{copied ? 'Report copied' : 'Copy JSON report'}</span>
+                </button>
+              )}
+            </div>
+
+            {(progressMsg || loadProgress?.message) && (
+              <p className="mt-3 text-xs text-[var(--text-secondary)]">
+                {progressMsg || loadProgress?.message}
+              </p>
+            )}
+            {error && (
+              <p role="alert" className="mt-3 text-xs text-red-600 dark:text-red-400">
+                {error}
+              </p>
+            )}
+          </section>
+
+          {report && (
+            <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-4">
+                <div>
+                  <h2 className="text-base font-semibold">
+                    Result: {report.overallPassed ? 'PASSED' : 'CHECK DETAILS'}
+                  </h2>
+                  <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                    Backend: {report.backend} · Precision: {report.precision} · Tokenizer:{' '}
+                    {report.tokenizerCasesPassed}/{report.tokenizerCasesTotal} · Stop:{' '}
+                    {report.stopBehaviorPassed ? 'PASS' : 'FAIL'} · Abort:{' '}
+                    {report.abortBehaviorPassed ? 'PASS' : 'FAIL'} · Context Limit:{' '}
+                    {report.contextLimitBehaviorPassed ? 'PASS' : 'FAIL'}
+                  </p>
+                </div>
+                {report.adapterInfo && (
+                  <div className="text-right font-mono text-[11px] text-[var(--text-muted)]">
+                    <div>
+                      {report.adapterInfo.vendor || 'unknown'} ·{' '}
+                      {report.adapterInfo.architecture || 'unknown'}
+                    </div>
+                    <div>
+                      fallback={String(Boolean(report.adapterInfo.isFallbackAdapter))} · maxBuf=
+                      {report.adapterInfo.maxStorageBufferBindingSize}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="mt-4 overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-[var(--border-subtle)] text-[var(--text-muted)]">
+                      <th className="py-2 pr-3 font-medium">Fixture</th>
+                      <th className="py-2 pr-3 font-medium">Tok</th>
+                      <th className="py-2 pr-3 font-medium">TF Max Diff</th>
+                      <th className="py-2 pr-3 font-medium">Top-1</th>
+                      <th className="py-2 pr-3 font-medium">Full Logits</th>
+                      <th className="py-2 pr-3 font-medium">Greedy</th>
+                      <th className="py-2 font-medium text-right">tok/s</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border-subtle)] font-mono tabular-nums">
+                    {report.prompts.map((p) => (
+                      <tr key={p.id}>
+                        <td className="py-2 pr-3 font-sans font-medium text-[var(--text-primary)]">
+                          {p.id}
+                        </td>
+                        <td className="py-2 pr-3">{p.tokenizerExact ? 'PASS' : 'FAIL'}</td>
+                        <td className="py-2 pr-3">{p.teacherForcedMaxAbsDiff.toExponential(2)}</td>
+                        <td className="py-2 pr-3">
+                          {(p.teacherForcedTop1Agreement * 100).toFixed(1)}%
+                        </td>
+                        <td className="py-2 pr-3">
+                          {p.fullLogitsMaxAbsDiff !== null
+                            ? p.fullLogitsMaxAbsDiff.toExponential(2)
+                            : '—'}
+                        </td>
+                        <td className="py-2 pr-3">
+                          {p.greedyExactMatch
+                            ? 'EXACT'
+                            : `DIV@${p.firstDivergingStep} (Δ=${p.top1Top2MarginAtDivergence?.toFixed(3)})`}
+                        </td>
+                        <td className="py-2 text-right">{p.tokensPerSec.toFixed(1)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
+        </main>
+      </div>
+    </ThemeProvider>
+  );
+}

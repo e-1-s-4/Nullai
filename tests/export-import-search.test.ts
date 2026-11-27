@@ -1,0 +1,126 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  exportActiveBranchMarkdown,
+  exportConversationsJson,
+  importMarkdownAsLinearConversation,
+  parseAndValidateJsonImport,
+} from '../lib/chat/export-import';
+import {
+  appendNodeToTree,
+  createConversationRecord,
+  type ChatNode,
+} from '../lib/chat/tree';
+import { buildSearchIndex, runSearch, splitHighlightSegments } from '../lib/chat/search';
+
+function sampleTree() {
+  let conv = createConversationRecord('c_orig', 1000);
+  const nodes: Record<string, ChatNode> = {};
+  const apply = (r: { conversation: typeof conv; updatedNodes: ChatNode[] }) => {
+    conv = r.conversation;
+    for (const n of r.updatedNodes) nodes[n.id] = n;
+  };
+  apply(
+    appendNodeToTree(conv, nodes, {
+      id: 'n1',
+      conversationId: 'c_orig',
+      parentId: null,
+      childIds: [],
+      role: 'user',
+      rawContent: 'Tom has 3 boxes with 6 pencils each.',
+      thinking: '',
+      answer: 'Tom has 3 boxes with 6 pencils each.',
+      status: 'complete',
+      createdAt: 1001,
+    })
+  );
+  apply(
+    appendNodeToTree(conv, nodes, {
+      id: 'n2',
+      conversationId: 'c_orig',
+      parentId: 'n1',
+      childIds: [],
+      role: 'assistant',
+      rawContent: '<think>\n3*6=18\n</think>\n\nFinal answer: 18',
+      thinking: '3*6=18',
+      answer: '18',
+      status: 'complete',
+      createdAt: 1002,
+    })
+  );
+  return { conv, nodes };
+}
+
+test('JSON export/import round-trip and collision ID regeneration', () => {
+  const { conv, nodes } = sampleTree();
+  const json = exportConversationsJson([conv], nodes);
+
+  // Import with colliding IDs -> regenerates fresh IDs cleanly
+  const imported = parseAndValidateJsonImport(
+    json,
+    new Set(['c_orig']),
+    new Set(['n1', 'n2'])
+  );
+  assert.equal(imported.conversations.length, 1);
+  assert.equal(imported.nodes.length, 2);
+  assert.notEqual(imported.conversations[0].id, 'c_orig');
+  assert.notEqual(imported.nodes[0].id, 'n1');
+  assert.equal(imported.nodes[1].parentId, imported.nodes[0].id);
+  assert.equal(imported.conversations[0].activeLeafId, imported.nodes[1].id);
+});
+
+test('JSON import rejects prototype pollution, cycles, and broken references', () => {
+  assert.throws(
+    () => parseAndValidateJsonImport('{"__proto__": {"polluted": true}}'),
+    /prototype-pollution/i
+  );
+
+  const { conv, nodes } = sampleTree();
+  // Create a cycle: n1.parentId = n2, n2.childIds = [n1]
+  const cyclicNodes = [
+    { ...nodes.n1, parentId: 'n2' },
+    { ...nodes.n2, childIds: ['n1'] },
+  ];
+  const cyclicBundle = JSON.stringify({
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    app: 'Null AI',
+    conversations: [conv],
+    nodes: cyclicNodes,
+  });
+  assert.throws(() => parseAndValidateJsonImport(cyclicBundle), /Cycle|rootNodeId/);
+
+  // Broken reference
+  const brokenBundle = JSON.stringify({
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    app: 'Null AI',
+    conversations: [conv],
+    nodes: [nodes.n1], // missing n2
+  });
+  assert.throws(() => parseAndValidateJsonImport(brokenBundle), /Broken|Invalid/);
+});
+
+test('Markdown export/import round-trip creates linear conversation', () => {
+  const { conv, nodes } = sampleTree();
+  const md = exportActiveBranchMarkdown(conv, nodes);
+  assert.ok(md.includes('## User'));
+  assert.ok(md.includes('### Thinking'));
+  assert.ok(md.includes('### Answer'));
+
+  const imported = importMarkdownAsLinearConversation(md);
+  assert.equal(imported.nodes.length, 2);
+  assert.equal(imported.nodes[0].role, 'user');
+  assert.equal(imported.nodes[1].role, 'assistant');
+  assert.equal(imported.nodes[1].thinking, '3*6=18');
+  assert.equal(imported.nodes[1].answer, '18');
+});
+
+test('MiniSearch indexes titles, user prompts, and answers with highlights', () => {
+  const { conv, nodes } = sampleTree();
+  const index = buildSearchIndex([conv], nodes);
+  const hits = runSearch(index, 'pencils');
+  assert.ok(hits.length >= 1);
+  const segs = splitHighlightSegments(hits[0].snippet, hits[0].terms);
+  assert.ok(segs.some((s) => s.highlight));
+});

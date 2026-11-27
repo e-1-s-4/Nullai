@@ -1,0 +1,162 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --bg-canvas: #fafafa;
+  --bg-surface: #ffffff;
+  --bg-muted: #f4f4f5;
+  --bg-user-bubble: #f0f1f4;
+  --text-primary: #111318;
+  --text-secondary: #525866;
+  --text-muted: #6b7280;
+  --border-subtle: #e4e4e7;
+  --border-strong: #d4d4d8;
+  --accent: #18181b;
+  --accent-hover: #27272a;
+  --accent-fg: #ffffff;
+  --accent-soft: #f4f4f5;
+}
+
+.dark {
+  --bg-canvas: #0c0d10;
+  --bg-surface: #13151a;
+  --bg-muted: #1a1d24;
+  --bg-user-bubble: #1e212a;
+  --text-primary: #f4f4f5;
+  --text-secondary: #a1a1aa;
+  --text-muted: #8b8d98;
+  --border-subtle: #23262f;
+  --border-strong: #323642;
+  --accent: #f4f4f5;
+  --accent-hover: #e4e4e7;
+  --accent-fg: #0c0d10;
+  --accent-soft: #1e212a;
+}
+
+[data-accent="emerald"] {
+  --accent: #059669;
+  --accent-hover: #047857;
+  --accent-fg: #ffffff;
+  --accent-soft: #ecfdf5;
+}
+.dark[data-accent="emerald"] {
+  --accent: #10b981;
+  --accent-hover: #34d399;
+  --accent-fg: #06281e;
+  --accent-soft: #09251b;
+}
+
+[data-accent="indigo"] {
+  --accent: #4f46e5;
+  --accent-hover: #4338ca;
+  --accent-fg: #ffffff;
+  --accent-soft: #eef2ff;
+}
+.dark[data-accent="indigo"] {
+  --accent: #6366f1;
+  --accent-hover: #818cf8;
+  --accent-fg: #ffffff;
+  --accent-soft: #1a1b36;
+}
+
+[data-accent="amber"] {
+  --accent: #b45309;
+  --accent-hover: #92400e;
+  --accent-fg: #ffffff;
+  --accent-soft: #fffbeb;
+}
+.dark[data-accent="amber"] {
+  --accent: #f59e0b;
+  --accent-hover: #fbbf24;
+  --accent-fg: #1c1202;
+  --accent-soft: #261a06;
+}
+
+html,
+body {
+  height: 100%;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+code,
+pre,
+.font-mono {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+/* Reduced motion compliance */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Markdown & highlight.js prose styles */
+.null-prose {
+  font-size: var(--chat-font-size, 15px);
+  line-height: 1.65;
+  color: var(--text-primary);
+}
+.null-prose p {
+  margin-top: 0.5rem;
+  margin-bottom: 0.5rem;
+}
+.null-prose p:first-child {
+  margin-top: 0;
+}
+.null-prose p:last-child {
+  margin-bottom: 0;
+}
+.null-prose h1,
+.null-prose h2,
+.null-prose h3,
+.null-prose h4 {
+  font-weight: 600;
+  margin-top: 1rem;
+  margin-bottom: 0.4rem;
+  line-height: 1.3;
+}
+.null-prose ul,
+.null-prose ol {
+  margin: 0.5rem 0;
+  padding-left: 1.4rem;
+}
+.null-prose ul {
+  list-style-type: disc;
+}
+.null-prose ol {
+  list-style-type: decimal;
+}
+.null-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.75rem 0;
+  font-size: 0.9em;
+}
+.null-prose th,
+.null-prose td {
+  border: 1px solid var(--border-subtle);
+  padding: 0.4rem 0.65rem;
+  text-align: left;
+}
+.null-prose th {
+  background-color: var(--bg-muted);
+  font-weight: 600;
+}
+.null-prose :not(pre) > code {
+  background-color: var(--bg-muted);
+  padding: 0.12rem 0.35rem;
+  border-radius: 0.25rem;
+  font-size: 0.88em;
+}
+.null-prose a {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}

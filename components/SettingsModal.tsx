@@ -1,0 +1,390 @@
+'use client';
+
+import React, { useEffect, useRef, useState } from 'react';
+import { Trash2, X } from 'lucide-react';
+import { useAppStore } from '../lib/store/app-store';
+import type { AccentId, FontSizeId, ThemeMode } from '../lib/chat/db';
+import { formatBytes } from '../lib/model/manifest';
+
+export function SettingsModal() {
+  const {
+    settingsOpen,
+    setSettingsOpen,
+    settings,
+    updateSettings,
+    modelCached,
+    quotaInfo,
+    engineStatus,
+    clearModelCacheOnly,
+    deleteAllUserData,
+    exportAllJson,
+  } = useAppStore();
+
+  const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
+  const closeBtnRef = useRef<HTMLButtonElement>(null);
+
+  const closeSettings = React.useCallback(() => {
+    setConfirmDeleteAll(false);
+    setSettingsOpen(false);
+  }, [setSettingsOpen]);
+
+  useEffect(() => {
+    if (!settingsOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closeSettings();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [settingsOpen, closeSettings]);
+
+  if (!settingsOpen) return null;
+
+  const isGreedy = settings.temperature === 0;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="settings-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) closeSettings();
+      }}
+    >
+      <div className="flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-4">
+          <h2 id="settings-title" className="text-base font-semibold text-[var(--text-primary)]">
+            Settings
+          </h2>
+          <button
+            ref={closeBtnRef}
+            type="button"
+            onClick={closeSettings}
+            aria-label="Close settings"
+            className="rounded-md p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="flex-1 space-y-6 overflow-y-auto px-5 py-5 text-sm">
+          {/* Appearance */}
+          <section>
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+              Appearance
+            </h3>
+            <div className="mt-3 space-y-3">
+              <div className="flex items-center justify-between gap-4">
+                <span className="text-[var(--text-primary)]">Theme</span>
+                <div className="flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
+                  {(['light', 'dark', 'system'] as ThemeMode[]).map((t) => (
+                    <button
+                      key={t}
+                      type="button"
+                      onClick={() => void updateSettings({ theme: t })}
+                      className={`rounded-md px-3 py-1 text-xs font-medium capitalize ${
+                        settings.theme === t
+                          ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {t}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-4">
+                <span className="text-[var(--text-primary)]">Accent</span>
+                <div className="flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
+                  {(['slate', 'emerald', 'indigo', 'amber'] as AccentId[]).map((a) => (
+                    <button
+                      key={a}
+                      type="button"
+                      onClick={() => void updateSettings({ accent: a })}
+                      className={`rounded-md px-2.5 py-1 text-xs font-medium capitalize ${
+                        settings.accent === a
+                          ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {a}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-4">
+                <span className="text-[var(--text-primary)]">Font size</span>
+                <div className="flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
+                  {(['sm', 'md', 'lg'] as FontSizeId[]).map((fs) => (
+                    <button
+                      key={fs}
+                      type="button"
+                      onClick={() => void updateSettings({ fontSize: fs })}
+                      className={`rounded-md px-3 py-1 text-xs font-medium uppercase ${
+                        settings.fontSize === fs
+                          ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {fs}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </section>
+
+          {/* Generation */}
+          <section className="border-t border-[var(--border-subtle)] pt-5">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+              Generation (FP32)
+            </h3>
+            <div className="mt-3 space-y-4">
+              <div>
+                <label
+                  htmlFor="sys-prompt"
+                  className="block text-sm text-[var(--text-primary)]"
+                >
+                  System prompt (optional)
+                </label>
+                <textarea
+                  id="sys-prompt"
+                  rows={2}
+                  value={settings.systemPrompt}
+                  onChange={(e) => void updateSettings({ systemPrompt: e.target.value })}
+                  placeholder="Leave blank for default Boris-2-Think Q&A behavior…"
+                  className="mt-1.5 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <label
+                    htmlFor="temp-input"
+                    className="flex items-center justify-between text-xs text-[var(--text-primary)]"
+                  >
+                    <span>Temperature</span>
+                    <span className="font-mono tabular-nums text-[var(--text-muted)]">
+                      {settings.temperature === 0 ? '0 (greedy)' : settings.temperature.toFixed(2)}
+                    </span>
+                  </label>
+                  <input
+                    id="temp-input"
+                    type="range"
+                    min={0}
+                    max={1.2}
+                    step={0.05}
+                    value={settings.temperature}
+                    onChange={(e) =>
+                      void updateSettings({ temperature: parseFloat(e.target.value) })
+                    }
+                    className="mt-1.5 w-full accent-[var(--accent)]"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="topp-input"
+                    className={`flex items-center justify-between text-xs ${
+                      isGreedy ? 'text-[var(--text-muted)]' : 'text-[var(--text-primary)]'
+                    }`}
+                  >
+                    <span>Top-p</span>
+                    <span className="font-mono tabular-nums">
+                      {isGreedy ? 'Disabled (greedy)' : settings.topP.toFixed(2)}
+                    </span>
+                  </label>
+                  <input
+                    id="topp-input"
+                    type="range"
+                    min={0.1}
+                    max={1.0}
+                    step={0.05}
+                    disabled={isGreedy}
+                    value={settings.topP}
+                    onChange={(e) =>
+                      void updateSettings({ topP: parseFloat(e.target.value) })
+                    }
+                    className="mt-1.5 w-full accent-[var(--accent)] disabled:opacity-40"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="max-tokens-input"
+                  className="flex items-center justify-between text-xs text-[var(--text-primary)]"
+                >
+                  <span>Max new tokens</span>
+                  <span className="font-mono tabular-nums text-[var(--text-muted)]">
+                    {settings.maxNewTokens}
+                  </span>
+                </label>
+                <input
+                  id="max-tokens-input"
+                  type="range"
+                  min={64}
+                  max={1024}
+                  step={32}
+                  value={settings.maxNewTokens}
+                  onChange={(e) =>
+                    void updateSettings({ maxNewTokens: parseInt(e.target.value, 10) })
+                  }
+                  className="mt-1.5 w-full accent-[var(--accent)]"
+                />
+              </div>
+
+              <label className="flex items-center justify-between gap-4">
+                <span className="text-sm text-[var(--text-primary)]">
+                  Expand thinking by default
+                </span>
+                <input
+                  type="checkbox"
+                  checked={settings.expandThinkingByDefault}
+                  onChange={(e) =>
+                    void updateSettings({ expandThinkingByDefault: e.target.checked })
+                  }
+                  className="h-4 w-4 accent-[var(--accent)]"
+                />
+              </label>
+            </div>
+          </section>
+
+          {/* Experimental Multi-Turn */}
+          <section className="border-t border-[var(--border-subtle)] pt-5">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  Multi-turn context
+                </h3>
+                <span className="text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                  Experimental
+                </span>
+              </div>
+              <input
+                type="checkbox"
+                aria-label="Enable experimental multi-turn context"
+                checked={settings.multiTurnEnabled}
+                onChange={(e) =>
+                  void updateSettings({ multiTurnEnabled: e.target.checked })
+                }
+                className="h-4 w-4 accent-[var(--accent)]"
+              />
+            </div>
+
+            <p className="mt-1.5 text-xs leading-relaxed text-[var(--text-secondary)]">
+              Allows Null AI to include previous messages when answering. Boris-2-Think was
+              primarily trained for single-turn questions, so additional context may reduce answer
+              quality.
+            </p>
+
+            <div className="mt-3 flex items-center justify-between gap-4">
+              <label
+                htmlFor="multiturn-count"
+                className={`text-sm ${
+                  settings.multiTurnEnabled
+                    ? 'text-[var(--text-primary)]'
+                    : 'text-[var(--text-muted)]'
+                }`}
+              >
+                Previous messages to include
+              </label>
+              <input
+                id="multiturn-count"
+                type="number"
+                min={1}
+                max={20}
+                disabled={!settings.multiTurnEnabled}
+                value={settings.multiTurnCount}
+                onChange={(e) =>
+                  void updateSettings({
+                    multiTurnCount: Math.max(1, Math.min(20, parseInt(e.target.value || '1', 10))),
+                  })
+                }
+                className="w-20 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-right font-mono text-sm tabular-nums text-[var(--text-primary)] disabled:opacity-40"
+              />
+            </div>
+          </section>
+
+          {/* Storage & Data */}
+          <section className="border-t border-[var(--border-subtle)] pt-5">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+              Local Storage &amp; Data
+            </h3>
+            <p className="mt-1.5 text-xs text-[var(--text-secondary)]">
+              Backend: {engineStatus.backend ?? 'Not loaded'} · Cache:{' '}
+              {modelCached ? 'Verified in OPFS' : 'Not downloaded'}
+              {quotaInfo?.supported ? ` · ${formatBytes(quotaInfo.usageBytes)} used` : ''}
+            </p>
+
+            <div className="mt-3 flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const json = exportAllJson();
+                  const blob = new Blob([json], { type: 'application/json' });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement('a');
+                  a.href = url;
+                  a.download = `null-ai-backup-${new Date().toISOString().slice(0, 10)}.json`;
+                  a.click();
+                  URL.revokeObjectURL(url);
+                }}
+                className="rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)]"
+              >
+                Export JSON backup
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void clearModelCacheOnly()}
+                className="rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)]"
+              >
+                Clear model cache
+              </button>
+
+              {!confirmDeleteAll ? (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteAll(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-red-300 px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 dark:border-red-900/60 dark:text-red-400 dark:hover:bg-red-950/40"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>Delete all data</span>
+                </button>
+              ) : (
+                <div className="flex w-full items-center justify-between rounded-lg border border-red-300 bg-red-50 p-2.5 text-xs dark:border-red-900/60 dark:bg-red-950/40">
+                  <span className="text-red-900 dark:text-red-200">
+                    Delete all chats, settings, and cached weights?
+                  </span>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteAll(false)}
+                      className="rounded px-2 py-1 text-[var(--text-secondary)] hover:bg-white/60 dark:hover:bg-black/30"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmDeleteAll(false);
+                        void deleteAllUserData();
+                        setSettingsOpen(false);
+                      }}
+                      className="rounded bg-red-600 px-2.5 py-1 font-medium text-white hover:bg-red-700"
+                    >
+                      Confirm delete
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+  );
+}

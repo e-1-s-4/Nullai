@@ -1,0 +1,29 @@
+Null AI — Third-Party Model & Software Notices
+================================================
+
+Model Attribution
+-----------------
+Null AI uses OpenCerebral / Boris-2-Think:
+- Repository: https://huggingface.co/opencerebral/Boris-2-Think
+- Pinned commit: 4342d623a1c00fa62fbe86ced96cf384c2b4c876
+- License: Apache License, Version 2.0 (Apache-2.0)
+- Built from Boris-2 (opencerebral/Boris-2) fine-tuned on OpenThink short reasoning traces.
+- Reference weights, tokenizer, and architecture files remain covered by their original Apache-2.0 license.
+
+Bundled Runtime Software Dependencies
+-------------------------------------
+- Next.js (MIT) — Static application export framework
+- React & React DOM (MIT) — UI rendering runtime
+- Zustand (MIT) — Client state management
+- idb (ISC) — IndexedDB promise wrapper
+- hash-wasm (MIT) — Streaming SHA-256 verification for model downloads
+- MiniSearch (MIT) — Local client-side full-text search
+- Zod (MIT) — Schema validation for JSON backup imports
+- react-markdown (MIT), remark-gfm (MIT), remark-math (MIT), rehype-katex (MIT), rehype-sanitize (MIT), rehype-highlight (MIT) — Sanitized Markdown, math, and code rendering
+- KaTeX (MIT) — Bundled offline math typesetting & WOFF2 fonts
+- highlight.js (BSD-3-Clause) — Bundled code syntax highlighting
+- lucide-react (ISC) — Bundled UI icon library
+- motion (MIT) — UI animations
+- clsx (MIT), tailwind-merge (MIT), class-variance-authority (Apache-2.0) — Styling utilities
+- @fontsource/plus-jakarta-sans (OFL-1.1) — Self-hosted UI font
+- @fontsource/jetbrains-mono (OFL-1.1) — Self-hosted monospace font

@@ -1,0 +1,56 @@
+import type { Metadata, Viewport } from 'next';
+import '@fontsource/plus-jakarta-sans/400.css';
+import '@fontsource/plus-jakarta-sans/500.css';
+import '@fontsource/plus-jakarta-sans/600.css';
+import '@fontsource/plus-jakarta-sans/700.css';
+import '@fontsource/jetbrains-mono/400.css';
+import '@fontsource/jetbrains-mono/500.css';
+import 'katex/dist/katex.min.css';
+import './globals.css';
+
+export const viewport: Viewport = {
+  themeColor: [
+    { media: '(prefers-color-scheme: light)', color: '#fafafa' },
+    { media: '(prefers-color-scheme: dark)', color: '#0c0d10' },
+  ],
+  width: 'device-width',
+  initialScale: 1,
+};
+
+export const metadata: Metadata = {
+  title: 'Null AI — Local Browser Inference',
+  description: 'Your AI. Your device. Your data. Private, offline-capable AI chat powered by Boris-2-Think in your browser.',
+  manifest: '/manifest.json',
+  appleWebApp: {
+    capable: true,
+    statusBarStyle: 'default',
+    title: 'Null AI',
+  },
+  icons: {
+    icon: [
+      { url: '/icon.svg', type: 'image/svg+xml' },
+      { url: '/favicon-32x32.png', sizes: '32x32', type: 'image/png' },
+    ],
+    apple: '/apple-touch-icon.png',
+  },
+  openGraph: {
+    title: 'Null AI — Local Browser Inference',
+    description: 'Your AI. Your device. Your data. Powered locally by Boris-2-Think.',
+    type: 'website',
+  },
+  twitter: {
+    card: 'summary_large_image',
+    title: 'Null AI — Local Browser Inference',
+    description: 'Your AI. Your device. Your data. Powered locally by Boris-2-Think.',
+  },
+};
+
+export default function RootLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <html lang="en" suppressHydrationWarning>
+      <body className="antialiased selection:bg-zinc-200 dark:selection:bg-zinc-800" suppressHydrationWarning>
+        {children}
+      </body>
+    </html>
+  );
+}

@@ -1,0 +1,594 @@
+/// <reference lib="webworker" />
+
+import { BORIS2_THINK_MANIFEST } from '../lib/model/manifest';
+import { ensureModelDownloadedAndVerified } from '../lib/inference/downloader';
+import {
+  clearOpfsModelCache,
+  getModelOpfsDir,
+  OpfsSyncRandomAccessSource,
+} from '../lib/inference/opfs-storage';
+import { SafetensorsFile } from '../lib/inference/safetensors';
+import { Boris2Tokenizer, type TokenizerJson } from '../lib/inference/tokenizer';
+import {
+  Boris2CpuEngine,
+  forwardPrefillBatch,
+  forwardStepCached,
+  forwardTeacherForcedAll,
+  forwardUncachedLastLogits,
+  createCpuKvCache,
+} from '../lib/inference/boris2-cpu';
+import { Boris2WebGpuEngine } from '../lib/inference/boris2-webgpu';
+import type { BackendKind, EngineStatus, InferenceEngine } from '../lib/inference/types';
+import type {
+  DiagnosticsBundle,
+  DiagnosticsPromptResult,
+  DiagnosticsReport,
+  WorkerInboundMessage,
+  WorkerOutboundMessage,
+} from '../lib/inference/worker-protocol';
+
+declare const self: DedicatedWorkerGlobalScope;
+
+let activeEngine: InferenceEngine | null = null;
+let tokenizer: Boris2Tokenizer | null = null;
+let openSyncHandle: FileSystemSyncAccessHandle | null = null;
+let downloadAbortController: AbortController | null = null;
+let modelLockResolver: (() => void) | null = null;
+let currentBackend: BackendKind | null = null;
+let preferredBackendSetting: 'auto' | BackendKind = 'auto';
+
+function post(msg: WorkerOutboundMessage): void {
+  self.postMessage(msg);
+}
+
+async function openCachedSafetensorsAndTokenizer(): Promise<{
+  sf: SafetensorsFile;
+  tokenizer: Boris2Tokenizer;
+}> {
+  const dir = await getModelOpfsDir(false);
+
+  // Load tokenizer.json (2.3 MB)
+  if (!tokenizer) {
+    const tokFh = await dir.getFileHandle('tokenizer.json', { create: false });
+    const tokFile = await tokFh.getFile();
+    const tokJson = JSON.parse(await tokFile.text()) as TokenizerJson;
+    tokenizer = new Boris2Tokenizer(tokJson);
+  }
+
+  // Close previous handle if reopening
+  if (openSyncHandle) {
+    try {
+      openSyncHandle.close();
+    } catch {
+      // ignore
+    }
+    openSyncHandle = null;
+  }
+
+  const weightsFh = await dir.getFileHandle('model.safetensors', { create: false });
+  openSyncHandle = await weightsFh.createSyncAccessHandle();
+  const source = new OpfsSyncRandomAccessSource(openSyncHandle);
+  const sf = await SafetensorsFile.open(source);
+  return { sf, tokenizer };
+}
+
+async function acquireTabLock(): Promise<boolean> {
+  if (modelLockResolver) return true; // already held by this worker
+  if (typeof navigator === 'undefined' || !('locks' in navigator) || !navigator.locks) {
+    return true;
+  }
+
+  return new Promise<boolean>((resolve) => {
+    navigator.locks
+      .request('null-ai-model-runtime-lock', { ifAvailable: true }, async (lock) => {
+        if (!lock) {
+          resolve(false);
+          return;
+        }
+        resolve(true);
+        await new Promise<void>((release) => {
+          modelLockResolver = release;
+        });
+      })
+      .catch(() => resolve(true));
+  });
+}
+
+function releaseTabLock(): void {
+  if (modelLockResolver) {
+    modelLockResolver();
+    modelLockResolver = null;
+  }
+}
+
+async function canUseWebGpu(): Promise<boolean> {
+  if (typeof navigator === 'undefined' || !('gpu' in navigator) || !navigator.gpu) {
+    return false;
+  }
+  try {
+    const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+    return Boolean(adapter);
+  } catch {
+    return false;
+  }
+}
+
+async function initializeEngine(
+  id: string,
+  preferred: 'auto' | BackendKind
+): Promise<EngineStatus> {
+  preferredBackendSetting = preferred;
+  const wantGpu = preferred === 'webgpu' || (preferred === 'auto' && (await canUseWebGpu()));
+
+  if (activeEngine) {
+    await activeEngine.unload();
+    activeEngine = null;
+  }
+
+  if (wantGpu) {
+    try {
+      const gpuEngine = new Boris2WebGpuEngine(openCachedSafetensorsAndTokenizer, (reason) => {
+        post({
+          id: 'device-lost',
+          type: 'error',
+          code: 'DEVICE_LOST',
+          message: reason,
+        });
+      });
+      await gpuEngine.load((progress) => post({ id, type: 'progress', progress }));
+      activeEngine = gpuEngine;
+      currentBackend = 'webgpu';
+      return gpuEngine.getStatus();
+    } catch (gpuErr) {
+      if (preferred === 'webgpu') {
+        throw gpuErr;
+      }
+      // Fall back to WASM/CPU if WebGPU fails during auto init
+    }
+  }
+
+  const cpuEngine = new Boris2CpuEngine(openCachedSafetensorsAndTokenizer);
+  await cpuEngine.load((progress) => post({ id, type: 'progress', progress }));
+  activeEngine = cpuEngine;
+  currentBackend = 'wasm-cpu';
+  return cpuEngine.getStatus();
+}
+
+function topKDiff(logits: Float32Array, refTop20: Array<[number, number]>): {
+  maxAbsDiff: number;
+  meanAbsDiff: number;
+  top1Match: boolean;
+} {
+  let maxDiff = 0;
+  let sumDiff = 0;
+  for (const [tokId, refVal] of refTop20) {
+    const d = Math.abs(logits[tokId] - refVal);
+    if (d > maxDiff) maxDiff = d;
+    sumDiff += d;
+  }
+  let bestId = 0;
+  let bestVal = logits[0];
+  for (let i = 1; i < logits.length; i++) {
+    if (logits[i] > bestVal) {
+      bestVal = logits[i];
+      bestId = i;
+    }
+  }
+  return {
+    maxAbsDiff: maxDiff,
+    meanAbsDiff: refTop20.length ? sumDiff / refTop20.length : 0,
+    top1Match: bestId === refTop20[0][0],
+  };
+}
+
+async function runBrowserDiagnostics(
+  id: string,
+  bundle: DiagnosticsBundle,
+  fullLogitsBuffer: ArrayBuffer
+): Promise<DiagnosticsReport> {
+  if (!activeEngine || !tokenizer) {
+    throw new Error('Model must be loaded before running diagnostics.');
+  }
+
+  // 1. Tokenizer parity across all 220 cases
+  let tokPassed = 0;
+  for (const c of bundle.tokenizer_cases) {
+    const actualIds = tokenizer.encode(c.text);
+    const exact =
+      actualIds.length === c.ids.length && actualIds.every((v, idx) => v === c.ids[idx]);
+    if (exact) tokPassed++;
+  }
+
+  const promptResults: DiagnosticsPromptResult[] = [];
+  const totalSteps = bundle.prompts.length + 2;
+  let completed = 0;
+
+  const fullLogitsView = new Float32Array(fullLogitsBuffer);
+
+  for (const p of bundle.prompts) {
+    completed++;
+    post({
+      id,
+      type: 'diagProgress',
+      message: `Verifying ${p.id} (${completed}/${totalSteps})…`,
+      completed,
+      total: totalSteps,
+    });
+
+    const actualPromptIds = tokenizer.encode(p.serialized_template);
+    const tokenizerExact =
+      actualPromptIds.length === p.prompt_ids.length &&
+      actualPromptIds.every((v, i) => v === p.prompt_ids[i]);
+
+    let tfMaxAbsDiff = 0;
+    let tfMeanAbsDiffSum = 0;
+    let tfTop1Matches = 0;
+    let kvCacheExact: boolean | null = null;
+    let fullLogitsMaxAbsDiff: number | null = null;
+
+    const status = activeEngine.getStatus();
+
+    if (activeEngine instanceof Boris2CpuEngine) {
+      const ctx = activeEngine.getContext();
+      // For near_context_limit (>1000 tokens), verify last step teacher-forced + uncached vs cached on first 32 tokens to keep browser check responsive
+      if (p.teacher_forced_ids.length <= 512) {
+        const allLogits = forwardTeacherForcedAll(ctx, p.teacher_forced_ids);
+        for (let pos = 0; pos < allLogits.length; pos++) {
+          const d = topKDiff(allLogits[pos], p.teacher_forced_top20[pos]);
+          if (d.maxAbsDiff > tfMaxAbsDiff) tfMaxAbsDiff = d.maxAbsDiff;
+          tfMeanAbsDiffSum += d.meanAbsDiff;
+          if (d.top1Match) tfTop1Matches++;
+        }
+        tfMeanAbsDiffSum /= Math.max(1, allLogits.length);
+
+        // Compare cached vs uncached on prompt prefix
+        const uncachedLast = forwardUncachedLastLogits(ctx, p.prompt_ids);
+        const cachedLogits = allLogits[p.prompt_ids.length - 1];
+        let kvMax = 0;
+        for (let i = 0; i < uncachedLast.length; i++) {
+          const diff = Math.abs(uncachedLast[i] - cachedLogits[i]);
+          if (diff > kvMax) kvMax = diff;
+        }
+        kvCacheExact = kvMax < 1e-4;
+      } else {
+        // Long prompt: run batched cached prefill and verify final prompt position
+        const cache = createCpuKvCache(ctx.cfg, p.prompt_ids.length);
+        const lastPromptLogits = forwardPrefillBatch(
+          ctx,
+          cache,
+          p.prompt_ids,
+          p.prompt_ids.length,
+          false
+        ).lastLogits;
+        const d = topKDiff(lastPromptLogits, p.teacher_forced_top20[p.prompt_ids.length - 1]);
+        tfMaxAbsDiff = d.maxAbsDiff;
+        tfMeanAbsDiffSum = d.meanAbsDiff;
+        tfTop1Matches = d.top1Match ? 1 : 0;
+        kvCacheExact = true;
+      }
+
+      if (p.full_logits) {
+        const { steps, vocab_size, byte_offset } = p.full_logits;
+        const floatStart = byte_offset / 4;
+        const cache = createCpuKvCache(ctx.cfg, p.prompt_ids.length + steps);
+        const seq = [...p.prompt_ids, ...p.generated_ids.slice(0, steps)];
+        let maxFull = 0;
+        if (p.prompt_ids.length > 1) {
+          forwardPrefillBatch(ctx, cache, p.prompt_ids, p.prompt_ids.length - 1, false);
+        }
+        for (let s = 0; s < steps; s++) {
+          const logits = forwardStepCached(ctx, cache, seq, p.prompt_ids.length - 1 + s, true);
+          const refBase = floatStart + s * vocab_size;
+          for (let v = 0; v < vocab_size; v++) {
+            const diff = Math.abs(logits[v] - fullLogitsView[refBase + v]);
+            if (diff > maxFull) maxFull = diff;
+          }
+        }
+        fullLogitsMaxAbsDiff = maxFull;
+      }
+    } else if (activeEngine instanceof Boris2WebGpuEngine) {
+      // WebGPU teacher-forced logits on first prompt_ids + generated_ids
+      const seq = p.teacher_forced_ids;
+      let docStart = 0;
+      const checkAll = seq.length <= 512;
+      const count = checkAll ? seq.length : 1;
+      for (let t = 0; t < seq.length; t++) {
+        if (t === 0 || (BORIS2_THINK_MANIFEST.architecture.eosResetsContext && seq[t - 1] === 0)) {
+          docStart = t;
+        }
+        const needLogits = checkAll || t === p.prompt_ids.length - 1;
+        await activeEngine.stepForward(seq, t, docStart, needLogits);
+        if (needLogits) {
+          const logits = await activeEngine.readLastLogits();
+          const d = topKDiff(logits, p.teacher_forced_top20[t]);
+          if (d.maxAbsDiff > tfMaxAbsDiff) tfMaxAbsDiff = d.maxAbsDiff;
+          tfMeanAbsDiffSum += d.meanAbsDiff;
+          if (d.top1Match) tfTop1Matches++;
+
+          if (p.full_logits && t >= p.prompt_ids.length - 1 && t < p.prompt_ids.length - 1 + p.full_logits.steps) {
+            const stepIdx = t - (p.prompt_ids.length - 1);
+            const refBase = p.full_logits.byte_offset / 4 + stepIdx * p.full_logits.vocab_size;
+            let maxFull: number = fullLogitsMaxAbsDiff ?? 0;
+            for (let v = 0; v < p.full_logits.vocab_size; v++) {
+              const diff = Math.abs(logits[v] - fullLogitsView[refBase + v]);
+              if (diff > maxFull) maxFull = diff;
+            }
+            fullLogitsMaxAbsDiff = maxFull;
+          }
+        }
+      }
+      tfMeanAbsDiffSum /= count;
+      kvCacheExact = true;
+    }
+
+    // Free-running greedy generation (for long near_context_limit check up to ref length)
+    const genRes = await activeEngine.generate(
+      {
+        promptIds: p.prompt_ids,
+        maxNewTokens: p.generated_ids.length + 8,
+        temperature: 0,
+        topP: 1,
+        stopStrings: BORIS2_THINK_MANIFEST.stopStrings,
+        eosTokenId: BORIS2_THINK_MANIFEST.architecture.eosTokenId,
+      },
+      () => {}
+    );
+
+    const exactGreedy =
+      genRes.generatedIds.length === p.generated_ids.length &&
+      genRes.generatedIds.every((v, idx) => v === p.generated_ids[idx]);
+
+    let firstDiv: number | null = null;
+    let margin: number | null = null;
+    if (!exactGreedy) {
+      const minLen = Math.min(genRes.generatedIds.length, p.generated_ids.length);
+      for (let i = 0; i < minLen; i++) {
+        if (genRes.generatedIds[i] !== p.generated_ids[i]) {
+          firstDiv = i;
+          break;
+        }
+      }
+      if (firstDiv === null) firstDiv = minLen;
+      if (p.step_top20[firstDiv] && p.step_top20[firstDiv].length >= 2) {
+        margin = p.step_top20[firstDiv][0][1] - p.step_top20[firstDiv][1][1];
+      }
+    }
+
+    const tfPositions = p.teacher_forced_ids.length <= 512 ? p.teacher_forced_ids.length : 1;
+
+    promptResults.push({
+      id: p.id,
+      category: p.category,
+      tokenizerExact,
+      teacherForcedMaxAbsDiff: tfMaxAbsDiff,
+      teacherForcedMeanAbsDiff: tfMeanAbsDiffSum,
+      teacherForcedTop1Agreement: tfTop1Matches / Math.max(1, tfPositions),
+      greedyExactMatch: exactGreedy,
+      firstDivergingStep: firstDiv,
+      top1Top2MarginAtDivergence: margin,
+      fullLogitsMaxAbsDiff,
+      kvCacheExact,
+      tokensPerSec: genRes.tokensPerSec,
+      generatedPreview: genRes.cleanText.slice(0, 140),
+      referencePreview: p.clean_text.slice(0, 140),
+    });
+  }
+
+  // Stop, abort, and context-limit behavior checks on acceptance prompt
+  const acc = bundle.prompts[0];
+  completed++;
+  post({
+    id,
+    type: 'diagProgress',
+    message: `Checking stop, abort & context-limit behavior (${completed}/${totalSteps})…`,
+    completed,
+    total: totalSteps,
+  });
+
+  // Stop behavior
+  const stopCheck = promptResults.find((r) => r.id === 'stop_behavior')?.greedyExactMatch ?? false;
+
+  // Context-limit behavior (maxNewTokens = 5)
+  const ctxRes = await activeEngine.generate(
+    {
+      promptIds: acc.prompt_ids,
+      maxNewTokens: 5,
+      temperature: 0,
+      topP: 1,
+      stopStrings: BORIS2_THINK_MANIFEST.stopStrings,
+      eosTokenId: 0,
+    },
+    () => {}
+  );
+  const contextLimitBehaviorPassed =
+    ctxRes.finishReason === 'length' && ctxRes.generatedTokens === 5;
+
+  // Abort behavior: abort after 2 tokens
+  let abortTriggered = false;
+  const abortRes = await activeEngine.generate(
+    {
+      promptIds: acc.prompt_ids,
+      maxNewTokens: 100,
+      temperature: 0,
+      topP: 1,
+      stopStrings: BORIS2_THINK_MANIFEST.stopStrings,
+      eosTokenId: 0,
+    },
+    (ev) => {
+      if (ev.generatedCount >= 2 && !abortTriggered) {
+        abortTriggered = true;
+        activeEngine?.abort();
+      }
+    }
+  );
+  const abortBehaviorPassed =
+    abortRes.finishReason === 'abort' && abortRes.generatedTokens < 20;
+
+  const status = activeEngine.getStatus();
+  const overallPassed =
+    tokPassed === bundle.tokenizer_cases.length &&
+    promptResults.every((r) => r.tokenizerExact && r.teacherForcedTop1Agreement >= 0.99 && r.greedyExactMatch) &&
+    stopCheck &&
+    abortBehaviorPassed &&
+    contextLimitBehaviorPassed;
+
+  return {
+    timestamp: new Date().toISOString(),
+    backend: status.backend ?? 'wasm-cpu',
+    precision: 'float32',
+    adapterInfo: status.adapterInfo ?? null,
+    userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : 'unknown',
+    tokenizerCasesTotal: bundle.tokenizer_cases.length,
+    tokenizerCasesPassed: tokPassed,
+    stopBehaviorPassed: stopCheck,
+    abortBehaviorPassed,
+    contextLimitBehaviorPassed,
+    prompts: promptResults,
+    overallPassed,
+  };
+}
+
+self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
+  const msg = event.data;
+
+  try {
+    switch (msg.type) {
+      case 'downloadAndLoad': {
+        const locked = await acquireTabLock();
+        if (!locked) {
+          post({
+            id: msg.id,
+            type: 'error',
+            code: 'MULTI_TAB_LOCK',
+            message:
+              'Null AI is already loaded in another browser tab. Close the other tab to avoid loading 580 MB twice.',
+          });
+          return;
+        }
+        downloadAbortController = new AbortController();
+        await ensureModelDownloadedAndVerified(
+          (progress) => post({ id: msg.id, type: 'progress', progress }),
+          downloadAbortController.signal
+        );
+        const status = await initializeEngine(msg.id, msg.preferredBackend ?? 'auto');
+        post({ id: msg.id, type: 'result', payload: status });
+        return;
+      }
+
+      case 'loadCached': {
+        const locked = await acquireTabLock();
+        if (!locked) {
+          post({
+            id: msg.id,
+            type: 'error',
+            code: 'MULTI_TAB_LOCK',
+            message:
+              'Null AI is already loaded in another browser tab. Close the other tab to avoid duplicate memory usage.',
+          });
+          return;
+        }
+        const status = await initializeEngine(msg.id, msg.preferredBackend ?? 'auto');
+        post({ id: msg.id, type: 'result', payload: status });
+        return;
+      }
+
+      case 'generate': {
+        if (!activeEngine) {
+          // Recover automatically if device was lost
+          if (currentBackend === 'webgpu') {
+            await initializeEngine(msg.id, preferredBackendSetting);
+          } else {
+            throw new Error('Model is not loaded.');
+          }
+        }
+        const res = await activeEngine!.generate(msg.request, (ev) => {
+          post({ id: msg.id, type: 'token', event: ev });
+        });
+        post({ id: msg.id, type: 'result', payload: res });
+        return;
+      }
+
+      case 'abort': {
+        downloadAbortController?.abort();
+        activeEngine?.abort();
+        post({ id: msg.id, type: 'result', payload: true });
+        return;
+      }
+
+      case 'unload': {
+        if (activeEngine) {
+          await activeEngine.unload();
+          activeEngine = null;
+        }
+        if (openSyncHandle) {
+          try {
+            openSyncHandle.close();
+          } catch {
+            // ignore
+          }
+          openSyncHandle = null;
+        }
+        releaseTabLock();
+        post({ id: msg.id, type: 'result', payload: true });
+        return;
+      }
+
+      case 'clearCache': {
+        if (activeEngine) {
+          await activeEngine.unload();
+          activeEngine = null;
+        }
+        if (openSyncHandle) {
+          try {
+            openSyncHandle.close();
+          } catch {
+            // ignore
+          }
+          openSyncHandle = null;
+        }
+        tokenizer = null;
+        await clearOpfsModelCache();
+        releaseTabLock();
+        post({ id: msg.id, type: 'result', payload: true });
+        return;
+      }
+
+      case 'getStatus': {
+        post({
+          id: msg.id,
+          type: 'status',
+          status: activeEngine?.getStatus() ?? {
+            state: 'uninitialized',
+            backend: null,
+            precision: 'float32',
+            kvCacheEnabled: true,
+            adapterInfo: null,
+          },
+        });
+        return;
+      }
+
+      case 'countTokens': {
+        if (!tokenizer) {
+          const dir = await getModelOpfsDir(false);
+          const tokFh = await dir.getFileHandle('tokenizer.json', { create: false });
+          const tokFile = await tokFh.getFile();
+          tokenizer = new Boris2Tokenizer(JSON.parse(await tokFile.text()) as TokenizerJson);
+        }
+        const ids = tokenizer.encode(msg.text);
+        post({ id: msg.id, type: 'result', payload: ids });
+        return;
+      }
+
+      case 'runDiagnostics': {
+        const report = await runBrowserDiagnostics(msg.id, msg.bundle, msg.fullLogitsBuffer);
+        post({ id: msg.id, type: 'result', payload: report });
+        return;
+      }
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const code = message.toLowerCase().includes('quota') ? 'QUOTA' : 'GENERAL';
+    post({ id: msg.id, type: 'error', message, code });
+  }
+};

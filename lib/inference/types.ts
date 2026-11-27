@@ -1,0 +1,74 @@
+export type BackendKind = 'webgpu' | 'wasm-cpu';
+export type PrecisionKind = 'float32';
+
+export interface LoadProgress {
+  stage: 'checking' | 'downloading' | 'verifying' | 'loading' | 'ready';
+  file?: string;
+  loadedBytes: number;
+  totalBytes: number;
+  speedBytesPerSec?: number;
+  etaSeconds?: number;
+  message?: string;
+}
+
+export interface GenerateRequest {
+  promptIds: number[];
+  maxNewTokens: number;
+  temperature: number; // 0 = greedy argmax
+  topP: number;
+  repetitionPenalty?: number;
+  stopStrings: string[];
+  eosTokenId: number;
+}
+
+export interface TokenEvent {
+  tokenId: number;
+  textDelta: string;
+  generatedCount: number;
+  tokensPerSec: number;
+}
+
+export type FinishReason = 'stop' | 'length' | 'abort' | 'error';
+
+export interface GenerationResult {
+  generatedIds: number[];
+  rawText: string;
+  cleanText: string;
+  finishReason: FinishReason;
+  stopReasonDetail?: string;
+  promptTokens: number;
+  generatedTokens: number;
+  ttftMs: number;
+  totalMs: number;
+  tokensPerSec: number;
+  backend: BackendKind;
+  precision: PrecisionKind;
+}
+
+export interface AdapterDetails {
+  vendor?: string;
+  architecture?: string;
+  device?: string;
+  description?: string;
+  isFallbackAdapter?: boolean;
+  maxStorageBufferBindingSize?: number;
+  maxBufferSize?: number;
+}
+
+export interface EngineStatus {
+  state: 'uninitialized' | 'loading' | 'ready' | 'generating' | 'error';
+  backend: BackendKind | null;
+  precision: PrecisionKind;
+  kvCacheEnabled: boolean;
+  adapterInfo?: AdapterDetails | null;
+  memoryBytesEstimate?: number;
+  error?: string;
+}
+
+export interface InferenceEngine {
+  load(onProgress: (p: LoadProgress) => void): Promise<void>;
+  generate(req: GenerateRequest, onToken: (t: TokenEvent) => void): Promise<GenerationResult>;
+  abort(): void;
+  unload(): Promise<void>;
+  getStatus(): EngineStatus;
+}

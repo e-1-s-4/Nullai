@@ -1,0 +1,283 @@
+'use client';
+
+import React, { useRef, useState } from 'react';
+import Link from 'next/link';
+import {
+  Activity,
+  Download,
+  Info,
+  Pin,
+  PinOff,
+  Plus,
+  Search,
+  Settings,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import { useAppStore } from '../lib/store/app-store';
+import { usePWAInstall } from '../hooks/use-pwa-install';
+import { NullMark } from './NullMark';
+
+export function Sidebar() {
+  const {
+    conversations,
+    activeConversationId,
+    sidebarOpen,
+    setSidebarOpen,
+    createNewChat,
+    selectConversation,
+    deleteConversation,
+    togglePinConversation,
+    setSearchOpen,
+    setSettingsOpen,
+    exportAllJson,
+    importJsonFile,
+    importMarkdownFile,
+  } = useAppStore();
+
+  const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
+  const [showIosGuide, setShowIosGuide] = useState(false);
+  const [importStatus, setImportStatus] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const handleExportAll = () => {
+    const json = exportAllJson();
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `null-ai-chats-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      if (file.name.endsWith('.md') || file.name.endsWith('.markdown')) {
+        await importMarkdownFile(text);
+        setImportStatus('Imported Markdown chat.');
+      } else {
+        const res = await importJsonFile(text);
+        setImportStatus(`Imported ${res.conversationsAdded} conversation(s).`);
+      }
+      setTimeout(() => setImportStatus(null), 3000);
+    } catch (err) {
+      setImportStatus(err instanceof Error ? err.message : 'Import failed');
+    }
+  };
+
+  if (!sidebarOpen) return null;
+
+  return (
+    <>
+      {/* Mobile backdrop */}
+      <div
+        className="fixed inset-0 z-30 bg-black/40 md:hidden"
+        onClick={() => setSidebarOpen(false)}
+        aria-hidden="true"
+      />
+      <aside
+        aria-label="Conversations sidebar"
+        className="fixed inset-y-0 left-0 z-40 flex w-[264px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] md:static"
+      >
+        <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-3">
+          <Link
+            href="/"
+            className="flex items-center gap-2 text-base font-semibold tracking-tight text-[var(--text-primary)] whitespace-nowrap"
+          >
+            <NullMark className="h-4.5 w-4.5" />
+            <span>Null AI</span>
+          </Link>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setSearchOpen(true)}
+              aria-label="Search conversations (Ctrl+K)"
+              title="Search (Ctrl+K)"
+              className="flex h-8 w-8 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+            >
+              <Search className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setSidebarOpen(false)}
+              aria-label="Close sidebar"
+              className="flex h-8 w-8 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] md:hidden"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        <div className="p-3">
+          <button
+            type="button"
+            onClick={() => {
+              createNewChat();
+              if (window.innerWidth < 768) setSidebarOpen(false);
+            }}
+            className="flex w-full items-center justify-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-sm font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-muted)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+          >
+            <Plus className="h-4 w-4" />
+            <span>New chat</span>
+          </button>
+        </div>
+
+        <nav aria-label="Conversation history" className="flex-1 overflow-y-auto px-2 pb-3">
+          {conversations.length === 0 ? (
+            <p className="px-3 py-6 text-center text-xs text-[var(--text-muted)]">
+              No saved conversations yet. Everything stays on your device.
+            </p>
+          ) : (
+            <ul className="space-y-0.5">
+              {conversations.map((conv) => {
+                const active = conv.id === activeConversationId;
+                return (
+                  <li key={conv.id} className="group relative flex items-center">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        selectConversation(conv.id);
+                        if (window.innerWidth < 768) setSidebarOpen(false);
+                      }}
+                      className={`flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2.5 py-2 pr-14 text-left text-sm transition-colors ${
+                        active
+                          ? 'bg-[var(--bg-muted)] font-medium text-[var(--text-primary)]'
+                          : 'text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {conv.pinned && <Pin className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />}
+                      <span className="truncate">{conv.title}</span>
+                    </button>
+                    <div className="absolute right-1.5 flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+                      <button
+                        type="button"
+                        onClick={() => togglePinConversation(conv.id)}
+                        aria-label={conv.pinned ? `Unpin ${conv.title}` : `Pin ${conv.title}`}
+                        className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                      >
+                        {conv.pinned ? <PinOff className="h-3.5 w-3.5" /> : <Pin className="h-3.5 w-3.5" />}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => deleteConversation(conv.id)}
+                        aria-label={`Delete ${conv.title}`}
+                        className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-red-600 dark:hover:text-red-400"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </nav>
+
+        {importStatus && (
+          <div className="mx-3 mb-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-muted)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)]">
+            {importStatus}
+          </div>
+        )}
+
+        <div className="border-t border-[var(--border-subtle)] p-2.5 text-xs">
+          <div className="mb-1.5 flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="flex flex-1 items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] whitespace-nowrap"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              <span>Import</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleExportAll}
+              disabled={conversations.length === 0}
+              className="flex flex-1 items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] disabled:opacity-40 whitespace-nowrap"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>Export</span>
+            </button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".json,.md,.markdown"
+              onChange={handleImportFile}
+              className="hidden"
+              aria-label="Import conversation file"
+            />
+          </div>
+
+          <div className="flex flex-col gap-0.5">
+            {!isInstalled && isInstallable && (
+              <button
+                type="button"
+                onClick={() => void install()}
+                className="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-left font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)]"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>Install Null AI app</span>
+              </button>
+            )}
+            {!isInstalled && !isInstallable && isIOS && (
+              <button
+                type="button"
+                onClick={() => setShowIosGuide(true)}
+                className="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[var(--text-secondary)] hover:bg-[var(--bg-muted)]"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>Install on iOS</span>
+              </button>
+            )}
+            <Link
+              href="/diagnostics"
+              className="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]"
+            >
+              <Activity className="h-3.5 w-3.5" />
+              <span>Diagnostics</span>
+            </Link>
+            <Link
+              href="/about"
+              className="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]"
+            >
+              <Info className="h-3.5 w-3.5" />
+              <span>About &amp; Privacy</span>
+            </Link>
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              className="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]"
+            >
+              <Settings className="h-3.5 w-3.5" />
+              <span>Settings</span>
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      {showIosGuide && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-sm rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5">
+            <h3 className="text-base font-semibold text-[var(--text-primary)]">Install on iOS</h3>
+            <p className="mt-2 text-sm text-[var(--text-secondary)]">
+              Tap the Safari Share button, then choose <strong>Add to Home Screen</strong>.
+            </p>
+            <button
+              type="button"
+              onClick={() => setShowIosGuide(false)}
+              className="mt-4 w-full rounded-lg bg-[var(--accent)] py-2 text-sm font-medium text-[var(--accent-fg)]"
+            >
+              Close
+            </button>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
