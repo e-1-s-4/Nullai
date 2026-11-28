@@ -10,7 +10,7 @@
 ## 2. Honest Network Boundary Disclosure
 Null AI does **not** claim invisible networking. The following ordinary HTTP metadata occurs outside Null AI's control:
 1. **Static Host Access:** When you open the site for the first time (or check for app updates while online), your static web host (e.g., Cloudflare Pages, Netlify, GitHub Pages) observes standard HTTP request headers (IP address, user-agent, requested URL).
-2. **Initial Model Download:** When you click **Download & start** on the first-run screen, the browser downloads the five pinned **Boris-2-Think** files (`580,995,829` bytes / `554.08 MiB`) directly from Hugging Face (`https://huggingface.co` and its redirect CDN `https://*.hf.co`). Hugging Face observes those file fetch requests.
+2. **Initial Model Download:** When you click **Download and start** on the first-run screen, the browser downloads the five pinned **Boris-2-Think** files (`580,995,829` bytes / `554.08 MiB`) directly from Hugging Face (`https://huggingface.co` and its redirect CDN `https://*.hf.co`). Hugging Face observes those file fetch requests.
 3. **Browser-Managed Traffic:** Browser features (certificate OCSP/CRL checks, extension requests, OS DNS) operate independently of the web app.
 
 Once the five model files are cached and SHA-256 verified in the browser's Origin Private File System (OPFS), Null AI makes **zero** network requests during chat, search, diagnostics, or offline sessions.

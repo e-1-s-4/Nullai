@@ -9,6 +9,8 @@
  *   - gemv_f32(wPtr: i32, xPtr: i32, yPtr: i32, rows: i32, cols: i32)
  *   - gemm_f32(wPtr: i32, xMatPtr: i32, yMatPtr: i32, rows: i32, cols: i32, nTokens: i32)
  *   - argmax_f32(xPtr: i32, len: i32) -> i32
+ *   - attn_qk_f32(qPtr: i32, kBasePtr: i32, kStrideBytes: i32, scoresPtr: i32, winLen: i32, headDim: i32, scale: f32) -> f32
+ *   - attn_v_acc_f32(weightsPtr: i32, vBasePtr: i32, vStrideBytes: i32, outPtr: i32, winLen: i32, headDim: i32)
  */
 
 function uleb(n: number): number[] {
@@ -32,8 +34,28 @@ function section(id: number, body: number[]): number[] {
   return [id, ...uleb(body.length), ...body];
 }
 
+function sleb(n: number): number[] {
+  const out: number[] = [];
+  let more = true;
+  let v = n | 0;
+  while (more) {
+    let byte = v & 0x7f;
+    v >>= 7;
+    if ((v === 0 && (byte & 0x40) === 0) || (v === -1 && (byte & 0x40) !== 0)) {
+      more = false;
+    } else {
+      byte |= 0x80;
+    }
+    out.push(byte);
+  }
+  return out;
+}
+
 const OP_V128_ZERO: number[] = [0xfd, 0x0c, ...Array(16).fill(0)];
 const OP_V128_LOAD: number[] = [0xfd, 0x00, 0x02, 0x00];
+const v128LoadOff = (off: number): number[] => [0xfd, 0x00, 0x02, ...uleb(off)];
+const v128StoreOff = (off: number): number[] => [0xfd, 0x0b, 0x02, ...uleb(off)];
+const OP_F32X4_SPLAT: number[] = [0xfd, 0x13];
 const OP_F32X4_ADD: number[] = [0xfd, ...uleb(228)];
 const OP_F32X4_MUL: number[] = [0xfd, ...uleb(230)];
 const f32x4Extract = (lane: number): number[] => [0xfd, 0x1f, lane];
@@ -533,37 +555,360 @@ function encodeScalarGemmBody(): number[] {
   ];
 }
 
+function encodeSimdAttnQkBody(): number[] {
+  // attn_qk_f32(qPtr=0, kBasePtr=1, kStrideBytes=2, scoresPtr=3, winLen=4, headDim=5, scale=6:f32) -> f32
+  // i32 locals: 7=s, 8=kPtr, 9=sPtr, 10=cBytes, 11=limit4, 12=hdBytes
+  // f32 locals: 13=maxScore, 14=sc, 15=dot
+  // v128 locals: 16..31=qv0..qv15, 32..35=acc0..acc3
+  const loadQ16: number[] = [];
+  for (let k = 0; k < 16; k++) {
+    loadQ16.push(0x20, 0, ...v128LoadOff(k * 16), 0x21, 16 + k);
+  }
+  const dot64Body: number[] = [];
+  for (let k = 0; k < 4; k++) {
+    dot64Body.push(
+      0x20, 16 + k,
+      0x20, 8, ...v128LoadOff(k * 16),
+      ...OP_F32X4_MUL,
+      0x21, 32 + k
+    );
+  }
+  for (let k = 4; k < 16; k++) {
+    const acc = 32 + (k & 3);
+    dot64Body.push(
+      0x20, acc,
+      0x20, 16 + k,
+      0x20, 8, ...v128LoadOff(k * 16),
+      ...OP_F32X4_MUL,
+      ...OP_F32X4_ADD,
+      0x21, acc
+    );
+  }
+
+  return [
+    3,
+    6, 0x7f, // locals 7..12 -> i32
+    3, 0x7d, // locals 13..15 -> f32
+    20, 0x7b, // locals 16..35 -> v128
+
+    // maxScore = -Infinity; s = 0; kPtr = kBasePtr; sPtr = scoresPtr
+    0x43, 0x00, 0x00, 0x80, 0xff, 0x21, 13,
+    0x41, 0, 0x21, 7,
+    0x20, 1, 0x21, 8,
+    0x20, 3, 0x21, 9,
+
+    // if (headDim == 64)
+    0x20, 5, 0x41, ...sleb(64), 0x46,
+    0x04, 0x40,
+      ...loadQ16,
+      0x02, 0x40,
+        0x03, 0x40,
+          0x20, 7, 0x20, 4, 0x4e, 0x0d, 1, // if s >= winLen break
+          ...dot64Body,
+          // acc0 = (acc0 + acc1) + (acc2 + acc3)
+          0x20, 32, 0x20, 33, ...OP_F32X4_ADD,
+          0x20, 34, 0x20, 35, ...OP_F32X4_ADD,
+          ...OP_F32X4_ADD,
+          0x21, 32,
+          // sc = hsum(acc0) * scale
+          ...hsumV128ToF32(32), 0x20, 6, 0x94, 0x22, 14,
+          // *sPtr = sc
+          0x20, 9, 0x20, 14, 0x38, 0x02, 0x00,
+          // if (sc > maxScore) maxScore = sc
+          0x20, 14, 0x20, 13, 0x5e,
+          0x04, 0x40,
+            0x20, 14, 0x21, 13,
+          0x0b,
+          // kPtr += kStrideBytes; sPtr += 4; s += 1
+          0x20, 8, 0x20, 2, 0x6a, 0x21, 8,
+          0x20, 9, 0x41, 4, 0x6a, 0x21, 9,
+          0x20, 7, 0x41, 1, 0x6a, 0x21, 7,
+          0x0c, 0,
+        0x0b,
+      0x0b,
+    0x05,
+      // General headDim path
+      0x20, 5, 0x41, 2, 0x74, 0x21, 12, // hdBytes = headDim << 2
+      0x20, 5, 0x41, ...sleb(-4), 0x71, 0x41, 2, 0x74, 0x21, 11, // limit4 = (headDim & ~3) << 2
+      0x02, 0x40,
+        0x03, 0x40,
+          0x20, 7, 0x20, 4, 0x4e, 0x0d, 1,
+          ...OP_V128_ZERO, 0x21, 32,
+          0x41, 0, 0x21, 10, // cBytes = 0
+          0x02, 0x40,
+            0x03, 0x40,
+              0x20, 10, 0x20, 11, 0x4e, 0x0d, 1,
+              0x20, 32,
+              0x20, 0, 0x20, 10, 0x6a, ...OP_V128_LOAD,
+              0x20, 8, 0x20, 10, 0x6a, ...OP_V128_LOAD,
+              ...OP_F32X4_MUL, ...OP_F32X4_ADD, 0x21, 32,
+              0x20, 10, 0x41, 16, 0x6a, 0x21, 10,
+              0x0c, 0,
+            0x0b,
+          0x0b,
+          ...hsumV128ToF32(32), 0x21, 15,
+          0x02, 0x40,
+            0x03, 0x40,
+              0x20, 10, 0x20, 12, 0x4e, 0x0d, 1,
+              0x20, 15,
+              0x20, 0, 0x20, 10, 0x6a, 0x2a, 0x02, 0x00,
+              0x20, 8, 0x20, 10, 0x6a, 0x2a, 0x02, 0x00,
+              0x94, 0x92, 0x21, 15,
+              0x20, 10, 0x41, 4, 0x6a, 0x21, 10,
+              0x0c, 0,
+            0x0b,
+          0x0b,
+          0x20, 15, 0x20, 6, 0x94, 0x21, 14,
+          0x20, 9, 0x20, 14, 0x38, 0x02, 0x00,
+          0x20, 14, 0x20, 13, 0x5e,
+          0x04, 0x40,
+            0x20, 14, 0x21, 13,
+          0x0b,
+          0x20, 8, 0x20, 2, 0x6a, 0x21, 8,
+          0x20, 9, 0x41, 4, 0x6a, 0x21, 9,
+          0x20, 7, 0x41, 1, 0x6a, 0x21, 7,
+          0x0c, 0,
+        0x0b,
+      0x0b,
+    0x0b,
+    0x20, 13,
+    0x0b,
+  ];
+}
+
+function encodeSimdAttnVAccBody(): number[] {
+  // attn_v_acc_f32(weightsPtr=0, vBasePtr=1, vStrideBytes=2, outPtr=3, winLen=4, headDim=5) -> ()
+  // i32 locals: 6=s, 7=vPtr, 8=wPtr, 9=cBytes, 10=limit4, 11=hdBytes
+  // f32 locals: 12=wf
+  // v128 locals: 13..28=ov0..ov15, 29=wv
+  const zeroOv16: number[] = [];
+  const accOv16: number[] = [];
+  const storeOv16: number[] = [];
+  for (let k = 0; k < 16; k++) {
+    zeroOv16.push(...OP_V128_ZERO, 0x21, 13 + k);
+    accOv16.push(
+      0x20, 13 + k,
+      0x20, 7, ...v128LoadOff(k * 16),
+      0x20, 29,
+      ...OP_F32X4_MUL, ...OP_F32X4_ADD,
+      0x21, 13 + k
+    );
+    storeOv16.push(0x20, 3, 0x20, 13 + k, ...v128StoreOff(k * 16));
+  }
+
+  return [
+    3,
+    6, 0x7f, // locals 6..11 -> i32
+    1, 0x7d, // local 12 -> f32
+    17, 0x7b, // locals 13..29 -> v128
+
+    0x41, 0, 0x21, 6, // s = 0
+    0x20, 1, 0x21, 7, // vPtr = vBasePtr
+    0x20, 0, 0x21, 8, // wPtr = weightsPtr
+
+    0x20, 5, 0x41, ...sleb(64), 0x46,
+    0x04, 0x40,
+      ...zeroOv16,
+      0x02, 0x40,
+        0x03, 0x40,
+          0x20, 6, 0x20, 4, 0x4e, 0x0d, 1,
+          0x20, 8, 0x2a, 0x02, 0x00, ...OP_F32X4_SPLAT, 0x21, 29,
+          ...accOv16,
+          0x20, 7, 0x20, 2, 0x6a, 0x21, 7,
+          0x20, 8, 0x41, 4, 0x6a, 0x21, 8,
+          0x20, 6, 0x41, 1, 0x6a, 0x21, 6,
+          0x0c, 0,
+        0x0b,
+      0x0b,
+      ...storeOv16,
+    0x05,
+      // General headDim path
+      0x20, 5, 0x41, 2, 0x74, 0x21, 11, // hdBytes = headDim << 2
+      0x20, 5, 0x41, ...sleb(-4), 0x71, 0x41, 2, 0x74, 0x21, 10, // limit4 = (headDim & ~3) << 2
+      0x41, 0, 0x21, 9,
+      0x02, 0x40,
+        0x03, 0x40,
+          0x20, 9, 0x20, 11, 0x4e, 0x0d, 1,
+          0x20, 3, 0x20, 9, 0x6a, 0x43, 0, 0, 0, 0, 0x38, 0x02, 0x00,
+          0x20, 9, 0x41, 4, 0x6a, 0x21, 9,
+          0x0c, 0,
+        0x0b,
+      0x0b,
+      0x02, 0x40,
+        0x03, 0x40,
+          0x20, 6, 0x20, 4, 0x4e, 0x0d, 1,
+          0x20, 8, 0x2a, 0x02, 0x00, 0x22, 12, ...OP_F32X4_SPLAT, 0x21, 29,
+          0x41, 0, 0x21, 9,
+          0x02, 0x40,
+            0x03, 0x40,
+              0x20, 9, 0x20, 10, 0x4e, 0x0d, 1,
+              0x20, 3, 0x20, 9, 0x6a,
+              0x20, 3, 0x20, 9, 0x6a, ...OP_V128_LOAD,
+              0x20, 7, 0x20, 9, 0x6a, ...OP_V128_LOAD,
+              0x20, 29, ...OP_F32X4_MUL, ...OP_F32X4_ADD,
+              ...v128StoreOff(0),
+              0x20, 9, 0x41, 16, 0x6a, 0x21, 9,
+              0x0c, 0,
+            0x0b,
+          0x0b,
+          0x02, 0x40,
+            0x03, 0x40,
+              0x20, 9, 0x20, 11, 0x4e, 0x0d, 1,
+              0x20, 3, 0x20, 9, 0x6a,
+              0x20, 3, 0x20, 9, 0x6a, 0x2a, 0x02, 0x00,
+              0x20, 7, 0x20, 9, 0x6a, 0x2a, 0x02, 0x00,
+              0x20, 12, 0x94, 0x92,
+              0x38, 0x02, 0x00,
+              0x20, 9, 0x41, 4, 0x6a, 0x21, 9,
+              0x0c, 0,
+            0x0b,
+          0x0b,
+          0x20, 7, 0x20, 2, 0x6a, 0x21, 7,
+          0x20, 8, 0x41, 4, 0x6a, 0x21, 8,
+          0x20, 6, 0x41, 1, 0x6a, 0x21, 6,
+          0x0c, 0,
+        0x0b,
+      0x0b,
+    0x0b,
+    0x0b,
+  ];
+}
+
+function encodeScalarAttnQkBody(): number[] {
+  // attn_qk_f32(qPtr=0, kBasePtr=1, kStrideBytes=2, scoresPtr=3, winLen=4, headDim=5, scale=6:f32) -> f32
+  // i32 locals: 7=s, 8=kPtr, 9=sPtr, 10=cBytes, 11=hdBytes
+  // f32 locals: 12=maxScore, 13=dot, 14=sc
+  return [
+    2,
+    5, 0x7f, // locals 7..11
+    3, 0x7d, // locals 12..14
+    0x43, 0x00, 0x00, 0x80, 0xff, 0x21, 12,
+    0x20, 5, 0x41, 2, 0x74, 0x21, 11,
+    0x41, 0, 0x21, 7,
+    0x20, 1, 0x21, 8,
+    0x20, 3, 0x21, 9,
+    0x02, 0x40,
+      0x03, 0x40,
+        0x20, 7, 0x20, 4, 0x4e, 0x0d, 1,
+        0x43, 0, 0, 0, 0, 0x21, 13,
+        0x41, 0, 0x21, 10,
+        0x02, 0x40,
+          0x03, 0x40,
+            0x20, 10, 0x20, 11, 0x4e, 0x0d, 1,
+            0x20, 13,
+            0x20, 0, 0x20, 10, 0x6a, 0x2a, 0x02, 0x00,
+            0x20, 8, 0x20, 10, 0x6a, 0x2a, 0x02, 0x00,
+            0x94, 0x92, 0x21, 13,
+            0x20, 10, 0x41, 4, 0x6a, 0x21, 10,
+            0x0c, 0,
+          0x0b,
+        0x0b,
+        0x20, 13, 0x20, 6, 0x94, 0x21, 14,
+        0x20, 9, 0x20, 14, 0x38, 0x02, 0x00,
+        0x20, 14, 0x20, 12, 0x5e,
+        0x04, 0x40,
+          0x20, 14, 0x21, 12,
+        0x0b,
+        0x20, 8, 0x20, 2, 0x6a, 0x21, 8,
+        0x20, 9, 0x41, 4, 0x6a, 0x21, 9,
+        0x20, 7, 0x41, 1, 0x6a, 0x21, 7,
+        0x0c, 0,
+      0x0b,
+    0x0b,
+    0x20, 12,
+    0x0b,
+  ];
+}
+
+function encodeScalarAttnVAccBody(): number[] {
+  // attn_v_acc_f32(weightsPtr=0, vBasePtr=1, vStrideBytes=2, outPtr=3, winLen=4, headDim=5) -> ()
+  // i32 locals: 6=s, 7=vPtr, 8=wPtr, 9=cBytes, 10=hdBytes
+  // f32 locals: 11=wf
+  return [
+    2,
+    5, 0x7f, // locals 6..10
+    1, 0x7d, // local 11
+    0x20, 5, 0x41, 2, 0x74, 0x21, 10,
+    0x41, 0, 0x21, 9,
+    0x02, 0x40,
+      0x03, 0x40,
+        0x20, 9, 0x20, 10, 0x4e, 0x0d, 1,
+        0x20, 3, 0x20, 9, 0x6a, 0x43, 0, 0, 0, 0, 0x38, 0x02, 0x00,
+        0x20, 9, 0x41, 4, 0x6a, 0x21, 9,
+        0x0c, 0,
+      0x0b,
+    0x0b,
+    0x41, 0, 0x21, 6,
+    0x20, 1, 0x21, 7,
+    0x20, 0, 0x21, 8,
+    0x02, 0x40,
+      0x03, 0x40,
+        0x20, 6, 0x20, 4, 0x4e, 0x0d, 1,
+        0x20, 8, 0x2a, 0x02, 0x00, 0x21, 11,
+        0x41, 0, 0x21, 9,
+        0x02, 0x40,
+          0x03, 0x40,
+            0x20, 9, 0x20, 10, 0x4e, 0x0d, 1,
+            0x20, 3, 0x20, 9, 0x6a,
+            0x20, 3, 0x20, 9, 0x6a, 0x2a, 0x02, 0x00,
+            0x20, 7, 0x20, 9, 0x6a, 0x2a, 0x02, 0x00,
+            0x20, 11, 0x94, 0x92,
+            0x38, 0x02, 0x00,
+            0x20, 9, 0x41, 4, 0x6a, 0x21, 9,
+            0x0c, 0,
+          0x0b,
+        0x0b,
+        0x20, 7, 0x20, 2, 0x6a, 0x21, 7,
+        0x20, 8, 0x41, 4, 0x6a, 0x21, 8,
+        0x20, 6, 0x41, 1, 0x6a, 0x21, 6,
+        0x0c, 0,
+      0x0b,
+    0x0b,
+    0x0b,
+  ];
+}
+
 function buildModuleBytes(useSimd: boolean): Uint8Array {
   // Types:
-  // 0: (i32, i32, i32, i32, i32) -> ()        [gemv_f32]
-  // 1: (i32, i32, i32, i32, i32, i32) -> ()   [gemm_f32]
-  // 2: (i32, i32) -> (i32)                    [argmax_f32]
+  // 0: (i32, i32, i32, i32, i32) -> ()               [gemv_f32]
+  // 1: (i32, i32, i32, i32, i32, i32) -> ()          [gemm_f32]
+  // 2: (i32, i32) -> (i32)                           [argmax_f32]
+  // 3: (i32, i32, i32, i32, i32, i32, f32) -> (f32)  [attn_qk_f32]
+  // 4: (i32, i32, i32, i32, i32, i32) -> ()          [attn_v_acc_f32]
   const typeSec = section(1, [
-    3,
+    5,
     0x60, 5, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0,
     0x60, 6, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0,
     0x60, 2, 0x7f, 0x7f, 1, 0x7f,
+    0x60, 7, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7d, 1, 0x7d,
+    0x60, 6, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0,
   ]);
 
-  const funcSec = section(3, [3, 0, 1, 2]);
+  const funcSec = section(3, [5, 0, 1, 2, 3, 4]);
   const memSec = section(5, [1, 0x01, ...uleb(1), ...uleb(16384)]);
   const expSec = section(7, [
-    4,
+    6,
     ...strBytes('memory'), 0x02, 0,
     ...strBytes('gemv_f32'), 0x00, 0,
     ...strBytes('gemm_f32'), 0x00, 1,
     ...strBytes('argmax_f32'), 0x00, 2,
+    ...strBytes('attn_qk_f32'), 0x00, 3,
+    ...strBytes('attn_v_acc_f32'), 0x00, 4,
   ]);
 
   const gemvBody = useSimd ? encodeSimdGemvBody() : encodeScalarGemvBody();
   const gemmBody = useSimd ? encodeSimdGemmBody() : encodeScalarGemmBody();
   const argmaxBody = encodeArgmaxBody();
+  const attnQkBody = useSimd ? encodeSimdAttnQkBody() : encodeScalarAttnQkBody();
+  const attnVAccBody = useSimd ? encodeSimdAttnVAccBody() : encodeScalarAttnVAccBody();
 
   const codeSec = section(10, [
-    3,
+    5,
     ...uleb(gemvBody.length), ...gemvBody,
     ...uleb(gemmBody.length), ...gemmBody,
     ...uleb(argmaxBody.length), ...argmaxBody,
+    ...uleb(attnQkBody.length), ...attnQkBody,
+    ...uleb(attnVAccBody.length), ...attnVAccBody,
   ]);
 
   return new Uint8Array([
@@ -585,6 +930,23 @@ export interface WasmGemvRuntime {
   gemv(wPtr: number, xPtr: number, yPtr: number, rows: number, cols: number): void;
   gemm(wPtr: number, xMatPtr: number, yMatPtr: number, rows: number, cols: number, nTokens: number): void;
   argmax(xPtr: number, len: number): number;
+  attnQk(
+    qPtr: number,
+    kBasePtr: number,
+    kStrideBytes: number,
+    scoresPtr: number,
+    winLen: number,
+    headDim: number,
+    scale: number
+  ): number;
+  attnVAcc(
+    weightsPtr: number,
+    vBasePtr: number,
+    vStrideBytes: number,
+    outPtr: number,
+    winLen: number,
+    headDim: number
+  ): void;
 }
 
 export async function createWasmGemvRuntime(initialBytes = 64 * 1024 * 1024): Promise<WasmGemvRuntime> {
@@ -599,6 +961,23 @@ export async function createWasmGemvRuntime(initialBytes = 64 * 1024 * 1024): Pr
     gemv_f32: (wPtr: number, xPtr: number, yPtr: number, rows: number, cols: number) => void;
     gemm_f32: (wPtr: number, xMatPtr: number, yMatPtr: number, rows: number, cols: number, nTokens: number) => void;
     argmax_f32: (xPtr: number, len: number) => number;
+    attn_qk_f32: (
+      qPtr: number,
+      kBasePtr: number,
+      kStrideBytes: number,
+      scoresPtr: number,
+      winLen: number,
+      headDim: number,
+      scale: number
+    ) => number;
+    attn_v_acc_f32: (
+      weightsPtr: number,
+      vBasePtr: number,
+      vStrideBytes: number,
+      outPtr: number,
+      winLen: number,
+      headDim: number
+    ) => void;
   };
 
   const memory = exports.memory;
@@ -643,6 +1022,12 @@ export async function createWasmGemvRuntime(initialBytes = 64 * 1024 * 1024): Pr
     },
     argmax(xPtr: number, len: number) {
       return exports.argmax_f32(xPtr, len);
+    },
+    attnQk(qPtr, kBasePtr, kStrideBytes, scoresPtr, winLen, headDim, scale) {
+      return exports.attn_qk_f32(qPtr, kBasePtr, kStrideBytes, scoresPtr, winLen, headDim, scale);
+    },
+    attnVAcc(weightsPtr, vBasePtr, vStrideBytes, outPtr, winLen, headDim) {
+      exports.attn_v_acc_f32(weightsPtr, vBasePtr, vStrideBytes, outPtr, winLen, headDim);
     },
   };
 }

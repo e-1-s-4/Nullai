@@ -76,7 +76,11 @@ export function FirstRunScreen() {
           <div>
             <dt className="text-xs text-[var(--text-muted)]">Detected runtime</dt>
             <dd className="mt-0.5 font-medium text-[var(--text-primary)]">
-              {capabilities?.hasWebGpu ? 'WebGPU available' : 'CPU / WASM fallback'}
+              {capabilities?.hasWebGpu
+                ? 'WebGPU available'
+                : capabilities?.hasWebGpuApi
+                  ? 'CPU / WASM (no GPU adapter)'
+                  : 'CPU / WASM fallback'}
             </dd>
           </div>
         </dl>
@@ -215,12 +219,12 @@ export function FirstRunScreen() {
             <ShieldCheck className="h-3.5 w-3.5" />
             Verified SHA-256 weights
           </span>
-          <span aria-hidden="true">·</span>
+          <span aria-hidden="true" className="hidden sm:inline">·</span>
           <span className="inline-flex items-center gap-1.5">
             <WifiOff className="h-3.5 w-3.5" />
             Works offline after setup
           </span>
-          <span aria-hidden="true">·</span>
+          <span aria-hidden="true" className="hidden sm:inline">·</span>
           <span className="font-mono">commit {BORIS2_THINK_MANIFEST.commit.slice(0, 7)}</span>
         </div>
       </div>

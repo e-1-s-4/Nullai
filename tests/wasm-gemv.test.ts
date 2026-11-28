@@ -79,4 +79,83 @@ test('WASM SIMD gemv_f32, gemm_f32, and argmax_f32 match exact JS F32 reference'
   const negVecPtr = rt.allocBytes(4 * 4, 16);
   rt.f32View().set(new Float32Array([-10, -2, -5, -8]), negVecPtr >>> 2);
   assert.equal(rt.argmax(negVecPtr, 4), 1);
+
+  // Test attnQk and attnVAcc for both headDim=64 (fast path) and headDim=13 (general path)
+  for (const hd of [64, 13]) {
+    const winLen = 9;
+    const kd = hd * 2; // simulate GQA stride = 2 heads
+    const kvHeadOffsetFloats = hd;
+    const scale = Math.fround(1 / Math.sqrt(hd));
+
+    const qArr = new Float32Array(hd);
+    const kMat = new Float32Array(winLen * kd);
+    const vMat = new Float32Array(winLen * kd);
+    for (let j = 0; j < hd; j++) qArr[j] = Math.fround(((j * 3) % 7 - 3) * 0.25);
+    for (let s = 0; s < winLen; s++) {
+      for (let j = 0; j < hd; j++) {
+        kMat[s * kd + kvHeadOffsetFloats + j] = Math.fround(((s * 5 + j) % 9 - 4) * 0.125);
+        vMat[s * kd + kvHeadOffsetFloats + j] = Math.fround(((s * 7 - j) % 11 - 5) * 0.125);
+      }
+    }
+
+    const qPtr = rt.allocBytes(hd * 4, 16);
+    const kPtr = rt.allocBytes(kMat.byteLength, 16);
+    const vPtr = rt.allocBytes(vMat.byteLength, 16);
+    const sPtr = rt.allocBytes(winLen * 4, 16);
+    const outPtr = rt.allocBytes(hd * 4, 16);
+
+    const view = rt.f32View();
+    view.set(qArr, qPtr >>> 2);
+    view.set(kMat, kPtr >>> 2);
+    view.set(vMat, vPtr >>> 2);
+
+    const maxScore = rt.attnQk(
+      qPtr,
+      kPtr + kvHeadOffsetFloats * 4,
+      kd * 4,
+      sPtr,
+      winLen,
+      hd,
+      scale
+    );
+
+    const scoresView = view.subarray(sPtr >>> 2, (sPtr >>> 2) + winLen);
+    let expectedMax = -Infinity;
+    for (let s = 0; s < winLen; s++) {
+      let dot = 0;
+      for (let j = 0; j < hd; j++) {
+        dot += qArr[j] * kMat[s * kd + kvHeadOffsetFloats + j];
+      }
+      const sc = dot * scale;
+      if (sc > expectedMax) expectedMax = sc;
+      assert.ok(Math.abs(scoresView[s] - sc) < 1e-4, `attnQk hd=${hd} s=${s}`);
+    }
+    assert.ok(Math.abs(maxScore - expectedMax) < 1e-4, `attnQk maxScore hd=${hd}`);
+
+    // Put normalized weights into sPtr and test attnVAcc
+    const weights = new Float32Array(winLen);
+    let sumExp = 0;
+    for (let s = 0; s < winLen; s++) {
+      const e = Math.exp(scoresView[s] - maxScore);
+      weights[s] = e;
+      sumExp += e;
+    }
+    for (let s = 0; s < winLen; s++) {
+      weights[s] /= sumExp;
+      scoresView[s] = weights[s];
+    }
+
+    rt.attnVAcc(sPtr, vPtr + kvHeadOffsetFloats * 4, kd * 4, outPtr, winLen, hd);
+    const outView = view.subarray(outPtr >>> 2, (outPtr >>> 2) + hd);
+    for (let j = 0; j < hd; j++) {
+      let expected = 0;
+      for (let s = 0; s < winLen; s++) {
+        expected += weights[s] * vMat[s * kd + kvHeadOffsetFloats + j];
+      }
+      assert.ok(
+        Math.abs(outView[j] - expected) < 1e-4,
+        `attnVAcc hd=${hd} j=${j}: expected ${expected}, got ${outView[j]}`
+      );
+    }
+  }
 });

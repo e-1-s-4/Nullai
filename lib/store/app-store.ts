@@ -47,6 +47,7 @@ function newId(prefix: string): string {
 
 export interface BrowserCapabilities {
   hasWebGpu: boolean;
+  hasWebGpuApi: boolean;
   opfsSupported: boolean;
   locksSupported: boolean;
   crossOriginIsolated: boolean;
@@ -113,10 +114,11 @@ export interface AppState {
   importMarkdownFile: (rawMd: string) => Promise<void>;
 }
 
-function detectCapabilities(): BrowserCapabilities {
+async function detectCapabilities(): Promise<BrowserCapabilities> {
   if (typeof navigator === 'undefined') {
     return {
       hasWebGpu: false,
+      hasWebGpuApi: false,
       opfsSupported: false,
       locksSupported: false,
       crossOriginIsolated: false,
@@ -127,8 +129,19 @@ function detectCapabilities(): BrowserCapabilities {
   const ua = navigator.userAgent || '';
   const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
   const isChromium = /Chrome|Edg/i.test(ua) && !/OPR|Opera/i.test(ua);
+  const hasWebGpuApi = 'gpu' in navigator && Boolean(navigator.gpu);
+  let hasWebGpu = false;
+  if (hasWebGpuApi && navigator.gpu) {
+    try {
+      const adapter = await navigator.gpu.requestAdapter();
+      hasWebGpu = Boolean(adapter);
+    } catch {
+      hasWebGpu = false;
+    }
+  }
   return {
-    hasWebGpu: 'gpu' in navigator && Boolean(navigator.gpu),
+    hasWebGpu,
+    hasWebGpuApi,
     opfsSupported: Boolean(navigator.storage && typeof navigator.storage.getDirectory === 'function'),
     locksSupported: 'locks' in navigator && Boolean(navigator.locks),
     crossOriginIsolated: typeof crossOriginIsolated !== 'undefined' ? crossOriginIsolated : false,
@@ -177,8 +190,8 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   async bootstrap() {
     if (get().hydrated) return;
-    const caps = detectCapabilities();
-    const [{ conversations, nodes, settings }, cacheStat, quota] = await Promise.all([
+    const [caps, { conversations, nodes, settings }, cacheStat, quota] = await Promise.all([
+      detectCapabilities(),
       loadAllConversationsAndNodes(),
       checkCachedModelStatus(),
       getStorageQuotaInfo(),
@@ -211,6 +224,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       cacheCorruptOrIncomplete: cacheStat.corruptOrIncomplete,
       partialCacheBytes: cacheStat.partialBytes,
       quotaInfo: quota,
+      sidebarOpen: typeof window !== 'undefined' ? window.innerWidth >= 768 : true,
     });
 
     // If cached weights exist and are intact, load them into the worker automatically on startup

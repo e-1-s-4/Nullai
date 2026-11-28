@@ -56,6 +56,11 @@ export interface Boris2CpuContext {
   yPtr: number; // [32768] max output vector (logits)
   xMatPtr: number; // [PREFILL_CHUNK * 1664] batched GEMM input
   yMatPtr: number; // [PREFILL_CHUNK * 32768] or [PREFILL_CHUNK * 3328] batched GEMM output
+  qMatPtr: number; // [maxPos * qd] WASM attention Q buffer
+  kMatPtr: number; // [maxPos * kd] WASM attention K buffer
+  vMatPtr: number; // [maxPos * kd] WASM attention V buffer
+  attnMatPtr: number; // [maxPos * qd] WASM attention output buffer
+  scoresPtr: number; // [maxPos] WASM attention scores buffer
   ropeCos: Float32Array; // [maxPos * (headDim/2)]
   ropeSin: Float32Array; // [maxPos * (headDim/2)]
   // Reusable JS scratch for single-step forward to avoid per-step GC
@@ -166,12 +171,21 @@ export async function loadBoris2CpuContext(
     report(`layer ${i + 1}/${cfg.numHiddenLayers}`);
   }
 
+  const qd = cfg.numAttentionHeads * cfg.headDim;
+  const kd = cfg.numKeyValueHeads * cfg.headDim;
+  const qkvDim = qd + 2 * kd;
+
   // Scratch buffers
   const xPtr = wasm.allocBytes(Math.max(cfg.intermediateSize * 2, cfg.hiddenSize) * 4, 16);
   const yPtr = wasm.allocBytes(cfg.vocabSize * 4, 16);
   const xMatPtr = wasm.allocBytes(PREFILL_CHUNK * Math.max(cfg.intermediateSize, cfg.hiddenSize) * 4, 16);
   const yMatBytes = Math.max(PREFILL_CHUNK * cfg.intermediateSize * 2, LM_CHUNK * cfg.vocabSize) * 4;
   const yMatPtr = wasm.allocBytes(yMatBytes, 16);
+  const qMatPtr = wasm.allocBytes(cfg.maxPositionEmbeddings * qd * 4, 16);
+  const kMatPtr = wasm.allocBytes(cfg.maxPositionEmbeddings * kd * 4, 16);
+  const vMatPtr = wasm.allocBytes(cfg.maxPositionEmbeddings * kd * 4, 16);
+  const attnMatPtr = wasm.allocBytes(cfg.maxPositionEmbeddings * qd * 4, 16);
+  const scoresPtr = wasm.allocBytes(cfg.maxPositionEmbeddings * 4, 16);
 
   // Precompute RoPE cos/sin table for positions [0..maxPos-1]
   const halfHd = cfg.headDim >>> 1;
@@ -190,10 +204,6 @@ export async function loadBoris2CpuContext(
     }
   }
 
-  const qd = cfg.numAttentionHeads * cfg.headDim;
-  const kd = cfg.numKeyValueHeads * cfg.headDim;
-  const qkvDim = qd + 2 * kd;
-
   report('ready');
 
   return {
@@ -210,6 +220,11 @@ export async function loadBoris2CpuContext(
     yPtr,
     xMatPtr,
     yMatPtr,
+    qMatPtr,
+    kMatPtr,
+    vMatPtr,
+    attnMatPtr,
+    scoresPtr,
     ropeCos,
     ropeSin,
     scratch: {
@@ -684,97 +699,65 @@ export function forwardPrefillBatch(
       }
     }
 
-    // 3. Causal GQA Attention over [docStarts[t] .. t]
+    // 3. Causal GQA Attention over [docStarts[t] .. t] via WASM SIMD kernels
+    const f32 = ctx.wasm.f32View();
+    const qBaseWasm = ctx.qMatPtr >>> 2;
+    const kBaseWasm = ctx.kMatPtr >>> 2;
+    const vBaseWasm = ctx.vMatPtr >>> 2;
+    const aBaseWasm = ctx.attnMatPtr >>> 2;
+    const sBaseWasm = ctx.scoresPtr >>> 2;
+
+    f32.set(qAll, qBaseWasm);
+    f32.set(kCache.subarray(0, nTokens * kd), kBaseWasm);
+    f32.set(vCache.subarray(0, nTokens * kd), vBaseWasm);
+
+    const kStrideBytes = kd * 4;
+    const scoresView = f32.subarray(sBaseWasm, sBaseWasm + nTokens);
+
     for (let t = 0; t < nTokens; t++) {
       const ds = docStarts[t];
       const winLen = t - ds + 1;
-      const qBaseT = t * qd;
-      const aBaseT = t * qd;
+      const qTokByteOff = ctx.qMatPtr + t * qd * 4;
+      const aTokByteOff = ctx.attnMatPtr + t * qd * 4;
+      const dsByteOff = ds * kStrideBytes;
 
       for (let head = 0; head < cfg.numAttentionHeads; head++) {
-        const qOff = qBaseT + head * hd;
-        const aOff = aBaseT + head * hd;
+        const hByteOff = head * hd * 4;
         const kvHead = Math.floor(head / kvRatio);
-        const kvOff = kvHead * hd;
+        const kvByteOff = dsByteOff + kvHead * hd * 4;
 
-        let maxScore = -Infinity;
-        if (hd === 64) {
-          const q0 = qAll[qOff], q1 = qAll[qOff + 1], q2 = qAll[qOff + 2], q3 = qAll[qOff + 3];
-          const q4 = qAll[qOff + 4], q5 = qAll[qOff + 5], q6 = qAll[qOff + 6], q7 = qAll[qOff + 7];
-          for (let s = 0; s < winLen; s++) {
-            const kBase = (ds + s) * kd + kvOff;
-            let dot =
-              q0 * kCache[kBase] +
-              q1 * kCache[kBase + 1] +
-              q2 * kCache[kBase + 2] +
-              q3 * kCache[kBase + 3] +
-              q4 * kCache[kBase + 4] +
-              q5 * kCache[kBase + 5] +
-              q6 * kCache[kBase + 6] +
-              q7 * kCache[kBase + 7];
-            for (let j = 8; j < 64; j += 8) {
-              dot +=
-                qAll[qOff + j] * kCache[kBase + j] +
-                qAll[qOff + j + 1] * kCache[kBase + j + 1] +
-                qAll[qOff + j + 2] * kCache[kBase + j + 2] +
-                qAll[qOff + j + 3] * kCache[kBase + j + 3] +
-                qAll[qOff + j + 4] * kCache[kBase + j + 4] +
-                qAll[qOff + j + 5] * kCache[kBase + j + 5] +
-                qAll[qOff + j + 6] * kCache[kBase + j + 6] +
-                qAll[qOff + j + 7] * kCache[kBase + j + 7];
-            }
-            const sc = dot * scale;
-            scores[s] = sc;
-            if (sc > maxScore) maxScore = sc;
-          }
-        } else {
-          for (let s = 0; s < winLen; s++) {
-            const kBase = (ds + s) * kd + kvOff;
-            let dot = 0;
-            for (let j = 0; j < hd; j++) {
-              dot += qAll[qOff + j] * kCache[kBase + j];
-            }
-            const sc = dot * scale;
-            scores[s] = sc;
-            if (sc > maxScore) maxScore = sc;
-          }
-        }
+        const maxScore = ctx.wasm.attnQk(
+          qTokByteOff + hByteOff,
+          ctx.kMatPtr + kvByteOff,
+          kStrideBytes,
+          ctx.scoresPtr,
+          winLen,
+          hd,
+          scale
+        );
 
         let sumExp = 0;
         for (let s = 0; s < winLen; s++) {
-          const e = Math.exp(scores[s] - maxScore);
-          scores[s] = e;
+          const e = Math.exp(scoresView[s] - maxScore);
+          scoresView[s] = e;
           sumExp += e;
         }
         const invSum = 1.0 / sumExp;
-
-        for (let j = 0; j < hd; j++) attnAll[aOff + j] = 0;
-        if (hd === 64) {
-          for (let s = 0; s < winLen; s++) {
-            const w = scores[s] * invSum;
-            const vBase = (ds + s) * kd + kvOff;
-            for (let j = 0; j < 64; j += 8) {
-              attnAll[aOff + j] += w * vCache[vBase + j];
-              attnAll[aOff + j + 1] += w * vCache[vBase + j + 1];
-              attnAll[aOff + j + 2] += w * vCache[vBase + j + 2];
-              attnAll[aOff + j + 3] += w * vCache[vBase + j + 3];
-              attnAll[aOff + j + 4] += w * vCache[vBase + j + 4];
-              attnAll[aOff + j + 5] += w * vCache[vBase + j + 5];
-              attnAll[aOff + j + 6] += w * vCache[vBase + j + 6];
-              attnAll[aOff + j + 7] += w * vCache[vBase + j + 7];
-            }
-          }
-        } else {
-          for (let s = 0; s < winLen; s++) {
-            const w = scores[s] * invSum;
-            const vBase = (ds + s) * kd + kvOff;
-            for (let j = 0; j < hd; j++) {
-              attnAll[aOff + j] += w * vCache[vBase + j];
-            }
-          }
+        for (let s = 0; s < winLen; s++) {
+          scoresView[s] *= invSum;
         }
+
+        ctx.wasm.attnVAcc(
+          ctx.scoresPtr,
+          ctx.vMatPtr + kvByteOff,
+          kStrideBytes,
+          aTokByteOff + hByteOff,
+          winLen,
+          hd
+        );
       }
     }
+    attnAll.set(f32.subarray(aBaseWasm, aBaseWasm + nTokens * qd));
 
     // 4. Batched O-proj GEMM + residual add (reuse normAll as oProj destination)
     runChunkGemm(layer.oPtr, attnAll, normAll, qd, H);
@@ -977,7 +960,8 @@ export class Boris2CpuEngine implements InferenceEngine {
 
   public async generate(
     req: GenerateRequest,
-    onToken: (t: TokenEvent) => void
+    onToken: (t: TokenEvent) => void,
+    onPrefillLogits?: (logits: Float32Array) => void
   ): Promise<GenerationResult> {
     if (!this.ctx || !this.tokenizer) {
       throw new Error('Engine not loaded');
@@ -1014,6 +998,7 @@ export class Boris2CpuEngine implements InferenceEngine {
           req.promptIds.length,
           false
         ).lastLogits;
+        onPrefillLogits?.(lastLogits);
       }
 
       const decodeStart = performance.now();

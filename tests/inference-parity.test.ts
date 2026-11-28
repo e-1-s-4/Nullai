@@ -74,6 +74,8 @@ test('Gate G2: Boris2CpuEngine matches PyTorch FP32 reference across all 12 fixt
     let top1Ok = 0;
     let totalPos = 0;
 
+    let fullMax: number | null = null;
+    let gen;
     if (p.teacher_forced_ids.length <= 512) {
       const logitsAll = forwardTeacherForcedAll(ctx, p.teacher_forced_ids);
       totalPos = logitsAll.length;
@@ -106,16 +108,62 @@ test('Gate G2: Boris2CpuEngine matches PyTorch FP32 reference across all 12 fixt
         if (d > kvMax) kvMax = d;
       }
       assert.ok(kvMax < 1e-5, `KV cache mismatch on ${p.id}: ${kvMax}`);
+
+      assert.ok(maxDiff < 5e-4, `Teacher-forced maxDiff too high on ${p.id}: ${maxDiff}`);
+      assert.equal(top1Ok, totalPos, `Top-1 agreement failed on ${p.id}: ${top1Ok}/${totalPos}`);
+
+      // Full vocab logits check for designated prompts x 3 steps
+      if (p.full_logits) {
+        const { steps, vocab_size, byte_offset } = p.full_logits;
+        const floatStart = byte_offset / 4;
+        const seq = [...p.prompt_ids, ...p.generated_ids.slice(0, steps)];
+        const cache = createCpuKvCache(ctx.cfg, seq.length);
+        if (p.prompt_ids.length > 1) {
+          forwardPrefillBatch(ctx, cache, p.prompt_ids, p.prompt_ids.length - 1, false);
+        }
+        fullMax = 0;
+        for (let s = 0; s < steps; s++) {
+          const logits = forwardStepCached(ctx, cache, seq, p.prompt_ids.length - 1 + s, true);
+          const refBase = floatStart + s * vocab_size;
+          for (let v = 0; v < vocab_size; v++) {
+            const d = Math.abs(logits[v] - fullLogitsF32[refBase + v]);
+            if (d > fullMax) fullMax = d;
+          }
+        }
+        assert.ok(fullMax < 5e-4, `Full-vocab logits maxDiff too high on ${p.id}: ${fullMax}`);
+      }
+
+      // Free-running greedy generation check
+      gen = await engine.generate(
+        {
+          promptIds: p.prompt_ids,
+          maxNewTokens: p.generated_ids.length + 8,
+          temperature: 0,
+          topP: 1,
+          stopStrings: BORIS2_THINK_MANIFEST.stopStrings,
+          eosTokenId: 0,
+        },
+        () => {}
+      );
     } else {
-      // Long near-context-limit prompt: batched cached prefill & verify last prompt logits
-      const cache = createCpuKvCache(ctx.cfg, p.prompt_ids.length);
-      const lastLogits = forwardPrefillBatch(
-        ctx,
-        cache,
-        p.prompt_ids,
-        p.prompt_ids.length,
-        false
-      ).lastLogits;
+      // Long near-context-limit prompt: single batched prefill + full greedy generation
+      let capturedPrefillLogits: Float32Array | null = null;
+      gen = await engine.generate(
+        {
+          promptIds: p.prompt_ids,
+          maxNewTokens: p.generated_ids.length + 8,
+          temperature: 0,
+          topP: 1,
+          stopStrings: BORIS2_THINK_MANIFEST.stopStrings,
+          eosTokenId: 0,
+        },
+        () => {},
+        (logits) => {
+          capturedPrefillLogits = new Float32Array(logits);
+        }
+      );
+      assert.ok(capturedPrefillLogits, `Missing prefill logits on ${p.id}`);
+      const lastLogits = capturedPrefillLogits!;
       totalPos = 1;
       const refTop20 = p.teacher_forced_top20[p.prompt_ids.length - 1];
       for (const [tid, refVal] of refTop20) {
@@ -133,47 +181,11 @@ test('Gate G2: Boris2CpuEngine matches PyTorch FP32 reference across all 12 fixt
         }
       }
       if (bestId === refTop20[0][0]) top1Ok = 1;
+      assert.ok(maxDiff < 5e-4, `Teacher-forced maxDiff too high on ${p.id}: ${maxDiff}`);
+      assert.equal(top1Ok, totalPos, `Top-1 agreement failed on ${p.id}: ${top1Ok}/${totalPos}`);
     }
 
     const meanDiff = sumDiff / countDiff;
-    assert.ok(maxDiff < 5e-4, `Teacher-forced maxDiff too high on ${p.id}: ${maxDiff}`);
-    assert.equal(top1Ok, totalPos, `Top-1 agreement failed on ${p.id}: ${top1Ok}/${totalPos}`);
-
-    // Full vocab logits check for designated 3 prompts x 3 steps
-    let fullMax: number | null = null;
-    if (p.full_logits) {
-      const { steps, vocab_size, byte_offset } = p.full_logits;
-      const floatStart = byte_offset / 4;
-      const seq = [...p.prompt_ids, ...p.generated_ids.slice(0, steps)];
-      const cache = createCpuKvCache(ctx.cfg, seq.length);
-      if (p.prompt_ids.length > 1) {
-        forwardPrefillBatch(ctx, cache, p.prompt_ids, p.prompt_ids.length - 1, false);
-      }
-      fullMax = 0;
-      for (let s = 0; s < steps; s++) {
-        const logits = forwardStepCached(ctx, cache, seq, p.prompt_ids.length - 1 + s, true);
-        const refBase = floatStart + s * vocab_size;
-        for (let v = 0; v < vocab_size; v++) {
-          const d = Math.abs(logits[v] - fullLogitsF32[refBase + v]);
-          if (d > fullMax) fullMax = d;
-        }
-      }
-      assert.ok(fullMax < 5e-4, `Full-vocab logits maxDiff too high on ${p.id}: ${fullMax}`);
-    }
-
-    // Free-running greedy generation check
-    const gen = await engine.generate(
-      {
-        promptIds: p.prompt_ids,
-        maxNewTokens: p.generated_ids.length + 8,
-        temperature: 0,
-        topP: 1,
-        stopStrings: BORIS2_THINK_MANIFEST.stopStrings,
-        eosTokenId: 0,
-      },
-      () => {}
-    );
-
     assert.deepEqual(
       gen.generatedIds,
       p.generated_ids,

@@ -128,9 +128,15 @@ export default function DiagnosticsPage() {
 
             <div className="mt-4 grid gap-4 border-t border-[var(--border-subtle)] pt-4 text-xs sm:grid-cols-3">
               <div>
-                <div className="text-[var(--text-muted)]">WebGPU API</div>
+                <div className="text-[var(--text-muted)]">WebGPU Adapter</div>
                 <div className="mt-0.5 font-medium">
-                  {!hydrated ? 'Checking…' : capabilities?.hasWebGpu ? 'Available' : 'Not available'}
+                  {!hydrated
+                    ? 'Checking…'
+                    : capabilities?.hasWebGpu
+                      ? 'Available'
+                      : capabilities?.hasWebGpuApi
+                        ? 'No GPU adapter (CPU fallback)'
+                        : 'Not available'}
                 </div>
               </div>
               <div>

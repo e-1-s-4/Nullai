@@ -9,8 +9,8 @@ Because headless sandboxes lack physical GPU drivers (`hasGpu: false`), WebGPU e
 
 ## 2. Step-by-Step Verification
 1. Open the deployed Null AI URL (or `http://localhost:3000` locally).
-2. Click **Open diagnostics** (or navigate directly to `/diagnostics`).
-3. Confirm **WebGPU API** reads `Available`.
+2. Click **Diagnostics** in the sidebar (or navigate directly to `/diagnostics`).
+3. Confirm **WebGPU Adapter** reads `Available`.
 4. Leave **Backend** set to `Auto (WebGPU preferred)` (or explicitly choose `WebGPU only`).
 5. Click **Download model & run suite** (or **Run full parity suite** if already cached).
    - Observe OPFS download progress (`~554.0 MiB` across 5 files) and SHA-256 verification.
