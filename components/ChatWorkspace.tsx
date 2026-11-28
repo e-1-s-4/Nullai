@@ -50,6 +50,9 @@ export function ChatWorkspace() {
     nodesById,
     activeConversationId,
     settings,
+    modelCached,
+    isDownloadingOrLoading,
+    loadProgress,
     engineStatus,
     isGenerating,
     liveTokensPerSec,
@@ -58,6 +61,7 @@ export function ChatWorkspace() {
     sidebarOpen,
     setSidebarOpen,
     setSettingsOpen,
+    loadCachedModel,
     sendPrompt,
     abortLoadOrGeneration,
     updateSettings,
@@ -82,7 +86,7 @@ export function ChatWorkspace() {
     return getActiveBranchNodes(activeConv, nodesById);
   }, [activeConv, nodesById]);
 
-  // Register Service Worker & detect updates safely (never reloads during generation)
+  // Register Service Worker, warm loaded static chunks for immediate offline support, & detect updates safely
   useEffect(() => {
     if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
     navigator.serviceWorker
@@ -97,6 +101,22 @@ export function ChatWorkspace() {
               setSwWaiting(nw);
             }
           });
+        });
+        void navigator.serviceWorker.ready.then((readyReg) => {
+          const activeSw = readyReg.active || navigator.serviceWorker.controller;
+          if (!activeSw) return;
+          const origin = window.location.origin;
+          const warm = () => {
+            const urls = performance
+              .getEntriesByType('resource')
+              .map((e) => e.name)
+              .filter((name) => name.startsWith(`${origin}/_next/static/`));
+            if (urls.length > 0) {
+              activeSw.postMessage({ type: 'CACHE_URLS', urls });
+            }
+          };
+          warm();
+          void document.fonts?.ready?.then(warm);
         });
       })
       .catch(() => {
@@ -249,8 +269,15 @@ export function ChatWorkspace() {
           <button
             type="button"
             onClick={() => {
+              let reloaded = false;
+              const reloadOnce = () => {
+                if (reloaded) return;
+                reloaded = true;
+                window.location.reload();
+              };
+              navigator.serviceWorker?.addEventListener('controllerchange', reloadOnce, { once: true });
               swWaiting.postMessage({ type: 'SKIP_WAITING' });
-              window.location.reload();
+              setTimeout(reloadOnce, 600);
             }}
             className="inline-flex items-center gap-1 font-medium underline"
           >
@@ -297,15 +324,27 @@ export function ChatWorkspace() {
             <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-muted)] px-4 py-2.5">
               <div className="mx-auto flex max-w-[720px] flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="text-[var(--text-secondary)]">
-                  Model not loaded in memory. Load Boris-2-Think to continue this conversation.
+                  {isDownloadingOrLoading
+                    ? loadProgress?.message || 'Loading cached Boris-2-Think weights…'
+                    : modelCached
+                      ? 'Cached model is idle. Load Boris-2-Think into memory to continue this chat.'
+                      : 'Model not downloaded yet. Set up Boris-2-Think to continue this conversation.'}
                 </span>
-                <button
-                  type="button"
-                  onClick={() => useAppStore.getState().createNewChat()}
-                  className="font-medium text-[var(--text-primary)] underline"
-                >
-                  Go to setup
-                </button>
+                {!isDownloadingOrLoading && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (modelCached) {
+                        void loadCachedModel('auto');
+                      } else {
+                        useAppStore.getState().createNewChat();
+                      }
+                    }}
+                    className="font-medium text-[var(--text-primary)] underline"
+                  >
+                    {modelCached ? 'Load cached model' : 'Go to setup'}
+                  </button>
+                )}
               </div>
             </div>
           )}

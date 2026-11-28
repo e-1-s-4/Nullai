@@ -83,15 +83,21 @@ export function MessageItem({
   const [editDraft, setEditDraft] = useState(node.rawContent);
   const [copied, setCopied] = useState(false);
   const isThisStreaming = isGenerating && activeStreamingNodeId === node.id;
+  const hasThinking = node.thinking.trim().length > 0;
+  const hasAnswer = node.answer.trim().length > 0;
+  const defaultThinkingOpen =
+    isThisStreaming ||
+    settings.expandThinkingByDefault ||
+    (node.status !== 'streaming' && hasThinking && !hasAnswer);
 
-  const [prevStreaming, setPrevStreaming] = useState<boolean>(isThisStreaming);
-  const [manualThinkingOpen, setManualThinkingOpen] = useState<boolean | null>(null);
-  if (prevStreaming !== isThisStreaming) {
-    setPrevStreaming(isThisStreaming);
-    setManualThinkingOpen(null);
-  }
+  const [thinkingOverride, setThinkingOverride] = useState<{
+    forStreaming: boolean;
+    open: boolean;
+  } | null>(null);
   const thinkingOpen =
-    manualThinkingOpen ?? (isThisStreaming || settings.expandThinkingByDefault);
+    thinkingOverride && thinkingOverride.forStreaming === isThisStreaming
+      ? thinkingOverride.open
+      : defaultThinkingOpen;
   const [elapsedSec, setElapsedSec] = useState<number>(0);
 
   useEffect(() => {
@@ -183,7 +189,7 @@ export function MessageItem({
                 setIsEditing(true);
               }}
               aria-label="Edit message"
-              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 opacity-0 transition-opacity hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] group-hover:opacity-100 focus-visible:opacity-100 disabled:opacity-30"
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 opacity-100 transition-opacity hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] disabled:opacity-30 md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100"
             >
               <Pencil className="h-3 w-3" />
               <span>Edit</span>
@@ -195,7 +201,6 @@ export function MessageItem({
   }
 
   // Assistant message (unboxed)
-  const hasThinking = node.thinking.trim().length > 0;
   const durationLabel = isThisStreaming
     ? elapsedSec > 0
       ? `Thinking · ${elapsedSec}s`
@@ -216,7 +221,9 @@ export function MessageItem({
           <button
             type="button"
             aria-expanded={thinkingOpen}
-            onClick={() => setManualThinkingOpen(!thinkingOpen)}
+            onClick={() =>
+              setThinkingOverride({ forStreaming: isThisStreaming, open: !thinkingOpen })
+            }
             className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
           >
             <ChevronDown
@@ -245,11 +252,17 @@ export function MessageItem({
 
       {/* Main Answer */}
       <div className="w-full min-w-0">
-        {node.answer ? (
+        {hasAnswer ? (
           <MarkdownContent content={node.answer} />
         ) : node.status === 'streaming' ? (
           <span className="text-sm text-[var(--text-muted)]">Generating…</span>
-        ) : node.rawContent ? (
+        ) : hasThinking ? (
+          <p className="text-xs italic text-[var(--text-muted)]">
+            {node.status === 'interrupted'
+              ? 'Stopped during reasoning before a final answer.'
+              : 'Model ended during reasoning without a final answer.'}
+          </p>
+        ) : node.rawContent.trim().length > 0 && !node.rawContent.includes('<think>') ? (
           <MarkdownContent content={node.rawContent} />
         ) : null}
       </div>

@@ -48,6 +48,14 @@ export default function DiagnosticsPage() {
         } else {
           await downloadAndStart(selectedBackend);
         }
+        const postLoadState = useAppStore.getState();
+        if (postLoadState.runtimeError || postLoadState.engineStatus.state !== 'ready') {
+          throw new Error(
+            postLoadState.runtimeError ||
+              postLoadState.engineStatus.error ||
+              'Failed to initialize inference backend.'
+          );
+        }
       }
 
       setProgressMsg('Loading local reference fixtures…');

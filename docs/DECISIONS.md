@@ -29,7 +29,7 @@
 ## D-005: Prior Assistant Turn Replay Format in Experimental Multi-Turn
 - **Context**: Section 9 specifies replaying prior assistant turns in experimental multi-turn as `<think>\n</think>\n\nFinal answer: {answer}` by default unless Python reference testing shows final-answer-only is strictly better.
 - **Decision**: Follow the specified `<think>\n</think>\n\nFinal answer: {answer}` replay format, verified against the Python reference in `scripts/generate-reference.py` / `docs/INFERENCE.md`.
-- **Status**: Active (pending Python check).
+- **Status**: Active (verified against Python FP32 reference in `docs/INFERENCE.md`).
 
 ## D-006: Client-Side Incremental SHA-256 Verification
 - **Context**: Web Crypto `crypto.subtle.digest` buffers the entire payload in memory, which would force 578.67 MB into the JS heap.

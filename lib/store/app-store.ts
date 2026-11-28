@@ -274,11 +274,18 @@ export const useAppStore = create<AppState>((set, get) => ({
     } catch (err) {
       const e = err as Error & { code?: string };
       await get().refreshStorageStatus();
+      const msg = e.message || 'Failed to download or initialize model.';
       set({
         isDownloadingOrLoading: false,
         loadProgress: null,
         multiTabConflict: e.code === 'MULTI_TAB_LOCK',
-        runtimeError: e.message || 'Failed to download or initialize model.',
+        runtimeError: msg,
+        engineStatus: {
+          ...get().engineStatus,
+          state: 'error',
+          backend: null,
+          error: msg,
+        },
       });
     }
   },
@@ -309,11 +316,18 @@ export const useAppStore = create<AppState>((set, get) => ({
     } catch (err) {
       const e = err as Error & { code?: string };
       await get().refreshStorageStatus();
+      const msg = e.message || 'Failed to load cached model.';
       set({
         isDownloadingOrLoading: false,
         loadProgress: null,
         multiTabConflict: e.code === 'MULTI_TAB_LOCK',
-        runtimeError: e.message || 'Failed to load cached model.',
+        runtimeError: msg,
+        engineStatus: {
+          ...get().engineStatus,
+          state: 'error',
+          backend: null,
+          error: msg,
+        },
       });
     }
   },

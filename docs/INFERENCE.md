@@ -11,7 +11,7 @@
   - `config.json`: `828` bytes, SHA-256 `2f5a564dfc962d84e0eba44e2cd39858d5723d1037406df0be7ed09f4b626211`
   - `tokenizer_config.json`: `382` bytes, SHA-256 `28d766252487e4967c7516480d5b815e8d36aecf6fede2bc27e8edf4a38529a3`
   - `generation_config.json`: `215` bytes, SHA-256 `de921794d98098a8dfc912c654c73ad57d7f63ec701e847c2be1e8d5f2433eba`
-- **Total Download Size:** `580,995,879` bytes (~581.0 MB / 554.08 MiB).
+- **Total Download Size:** `580,996,179` bytes (~581.0 MB / 554.08 MiB).
 
 ### Verified Architecture (`configuration_boris2.py`, `modeling_boris2.py`, `model.safetensors`)
 - `model_type`: `boris2` (`Boris2ForCausalLM`), 144M parameters, native `F32` (plus 4 `I64` n-gram index buffers).

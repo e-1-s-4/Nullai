@@ -67,6 +67,15 @@ test('ThinkingStreamParser property test: splitting at every possible boundary y
     for (const ch of sample) charP.push(ch);
     assert.deepEqual(charP.finalize(), expected);
   }
+
+  // Unterminated <think> stopped by <|im_end|> preserves thinking and leaves answer empty
+  const unclosed = new ThinkingStreamParser();
+  unclosed.push('<think>\n10 + 27 = 37');
+  const finalized = unclosed.finalize();
+  assert.equal(finalized.hasThinkingBlock, true);
+  assert.equal(finalized.isEmptyThinking, false);
+  assert.equal(finalized.thinking, '10 + 27 = 37');
+  assert.equal(finalized.answer, '');
 });
 
 test('Template injection markers are neutralized in user prompts and prior turns', () => {

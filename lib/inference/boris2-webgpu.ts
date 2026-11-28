@@ -428,6 +428,7 @@ export class Boris2WebGpuEngine implements InferenceEngine {
   private pAttn!: GPUComputePipeline;
 
   private aborted = false;
+  private unloading = false;
   private deviceLostCallback?: (reason: string) => void;
   private status: EngineStatus = {
     state: 'uninitialized',
@@ -527,6 +528,7 @@ export class Boris2WebGpuEngine implements InferenceEngine {
       throw new Error('WebGPU is not available in this browser environment.');
     }
 
+    this.unloading = false;
     this.status = { ...this.status, state: 'loading', error: undefined };
 
     try {
@@ -556,12 +558,15 @@ export class Boris2WebGpuEngine implements InferenceEngine {
 
       this.device = await adapter.requestDevice({
         requiredLimits: {
-          maxStorageBufferBindingSize: Math.max(128 * 1024 * 1024, maxStorage),
-          maxBufferSize: Math.max(256 * 1024 * 1024, maxBuf),
+          maxStorageBufferBindingSize: maxStorage,
+          maxBufferSize: maxBuf,
         },
       });
 
       this.device.lost.then((lostInfo) => {
+        if (this.unloading || lostInfo.reason === 'destroyed') {
+          return;
+        }
         const msg = `WebGPU device lost (${lostInfo.reason}): ${lostInfo.message}`;
         this.status = { ...this.status, state: 'error', error: msg };
         this.deviceLostCallback?.(msg);
@@ -1181,6 +1186,7 @@ export class Boris2WebGpuEngine implements InferenceEngine {
   }
 
   public async unload(): Promise<void> {
+    this.unloading = true;
     for (const l of this.layers) {
       l.inputNorm.destroy();
       l.postAttnNorm.destroy();

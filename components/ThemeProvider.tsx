@@ -31,5 +31,16 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     return () => media.removeEventListener('change', applyTheme);
   }, [settings.theme, settings.accent, settings.fontSize]);
 
+  useEffect(() => {
+    const mq = window.matchMedia('(min-width: 768px)');
+    const onChange = (e: MediaQueryListEvent) => {
+      if (!e.matches) {
+        useAppStore.getState().setSidebarOpen(false);
+      }
+    };
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
   return <>{children}</>;
 }

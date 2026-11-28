@@ -168,4 +168,6 @@ docs/                          # Architecture, inference, privacy, decisions & m
 - [`docs/MANUAL_TESTING.md`](docs/MANUAL_TESTING.md) — Desktop Chrome/Edge WebGPU hardware verification steps
 - [`docs/DECISIONS.md`](docs/DECISIONS.md) — Engineering decisions log
 - [`docs/PLAN.md`](docs/PLAN.md) — Implementation plan & verification gates
+- [`docs/PROGRESS.md`](docs/PROGRESS.md) — Hardware record, parity benchmarks & browser measurements
+- [`docs/VERIFICATION.md`](docs/VERIFICATION.md) — Requirement-by-requirement verification matrix
 - [`NOTICE`](NOTICE) — Model attribution and bundled third-party software licenses

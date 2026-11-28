@@ -71,6 +71,14 @@ class InferenceWorkerClient {
           call.reject(err);
         }
       };
+      const terminateOnUnload = () => {
+        if (this.worker) {
+          this.worker.terminate();
+          this.worker = null;
+        }
+      };
+      window.addEventListener('pagehide', terminateOnUnload, { once: true });
+      window.addEventListener('beforeunload', terminateOnUnload, { once: true });
     }
     return this.worker;
   }

@@ -143,11 +143,11 @@ export function MarkdownContent({ content }: { content: string }) {
             );
           },
           pre({ children }) {
-            const child = React.Children.only(children) as React.ReactElement<{
-              className?: string;
-              children?: React.ReactNode;
-            }>;
-            return <CodeBlock className={child?.props?.className}>{child?.props?.children}</CodeBlock>;
+            const first = React.Children.toArray(children)[0];
+            if (React.isValidElement<{ className?: string; children?: React.ReactNode }>(first)) {
+              return <CodeBlock className={first.props?.className}>{first.props?.children}</CodeBlock>;
+            }
+            return <CodeBlock>{children}</CodeBlock>;
           },
         }}
       >

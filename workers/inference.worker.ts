@@ -66,8 +66,16 @@ async function openCachedSafetensorsAndTokenizer(): Promise<{
   }
 
   const weightsFh = await dir.getFileHandle('model.safetensors', { create: false });
-  openSyncHandle = await weightsFh.createSyncAccessHandle();
-  const source = new OpfsSyncRandomAccessSource(openSyncHandle);
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      openSyncHandle = await weightsFh.createSyncAccessHandle();
+      break;
+    } catch (err) {
+      if (attempt === 4) throw err;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+  }
+  const source = new OpfsSyncRandomAccessSource(openSyncHandle!);
   const sf = await SafetensorsFile.open(source);
   return { sf, tokenizer };
 }
@@ -78,20 +86,25 @@ async function acquireTabLock(): Promise<boolean> {
     return true;
   }
 
-  return new Promise<boolean>((resolve) => {
-    navigator.locks
-      .request('null-ai-model-runtime-lock', { ifAvailable: true }, async (lock) => {
-        if (!lock) {
-          resolve(false);
-          return;
-        }
-        resolve(true);
-        await new Promise<void>((release) => {
-          modelLockResolver = release;
-        });
-      })
-      .catch(() => resolve(true));
-  });
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const acquired = await new Promise<boolean>((resolve) => {
+      navigator.locks
+        .request('null-ai-model-runtime-lock', { ifAvailable: true }, async (lock) => {
+          if (!lock) {
+            resolve(false);
+            return;
+          }
+          resolve(true);
+          await new Promise<void>((release) => {
+            modelLockResolver = release;
+          });
+        })
+        .catch(() => resolve(true));
+    });
+    if (acquired) return true;
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  return false;
 }
 
 function releaseTabLock(): void {

@@ -25,7 +25,7 @@ Dedicated Web Worker (workers/inference.worker.ts)
 ## 2. Model Manifest & Storage Layout
 - `lib/model/manifest.ts` defines `BORIS2_THINK_MANIFEST` as the single source of truth for:
   - Repo (`opencerebral/Boris-2-Think`) & pinned commit (`4342d623a1c00fa62fbe86ced96cf384c2b4c876`)
-  - Exact byte lengths and SHA-256 hashes for all 5 model files (`580,995,829` bytes total)
+  - Exact byte lengths and SHA-256 hashes for all 5 model files (`580,996,179` bytes total)
   - ChatML template (`<|im_start|>system/user/assistant`), stop strings (`["<|im_end|>"]`), `eosTokenId: 0`, and context length (`2048`)
 - Files are downloaded into OPFS under `null-ai/models/boris-2-think/<commit>/`:
   - Partial chunks write to `<filename>.part` with HTTP `Range: bytes=<offset>-` resume.

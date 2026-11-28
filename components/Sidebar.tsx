@@ -154,7 +154,7 @@ export function Sidebar() {
                       {conv.pinned && <Pin className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />}
                       <span className="truncate">{conv.title}</span>
                     </button>
-                    <div className="absolute right-1.5 flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+                    <div className="absolute right-1.5 flex items-center gap-0.5 opacity-100 transition-opacity md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100">
                       <button
                         type="button"
                         onClick={() => togglePinConversation(conv.id)}
