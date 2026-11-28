@@ -1,7 +1,7 @@
 /* Null AI Service Worker — caches app shell & static assets only.
    Model weights live in OPFS and are NEVER precached or intercepted here. */
 
-const CACHE_NAME = 'null-ai-shell-v1';
+const CACHE_NAME = 'null-ai-shell-v2';
 const APP_SHELL_URLS = [
   '/',
   '/index.txt',
@@ -19,24 +19,45 @@ const APP_SHELL_URLS = [
   '/fixtures/full-logits.bin',
 ];
 
+function isNonHtmlAssetRequest(req, url) {
+  const dest = req.destination;
+  if (
+    dest === 'script' ||
+    dest === 'style' ||
+    dest === 'worker' ||
+    dest === 'font' ||
+    dest === 'image'
+  ) {
+    return true;
+  }
+  return /\.(?:js|mjs|css|json|wasm|woff2?|ttf|png|svg|ico|bin|txt)$/i.test(url.pathname);
+}
+
+function isHtmlResponse(resp) {
+  const ct = resp.headers.get('content-type') || '';
+  return ct.toLowerCase().includes('text/html');
+}
+
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches
-      .open(CACHE_NAME)
-      .then((cache) =>
-        Promise.allSettled(
-          APP_SHELL_URLS.map((url) =>
-            fetch(url, { cache: 'reload' }).then((resp) => {
-              if (resp.ok) return cache.put(url, resp);
-            })
+    Promise.all([
+      caches
+        .open(CACHE_NAME)
+        .then((cache) =>
+          Promise.allSettled(
+            APP_SHELL_URLS.map((url) =>
+              fetch(url, { cache: 'reload' }).then((resp) => {
+                if (resp.ok) return cache.put(url, resp);
+              })
+            )
           )
-        )
-      )
-      .then(() => {
-        if (!self.registration.active) {
-          return self.skipWaiting();
-        }
-      })
+        ),
+      caches.has('null-ai-shell-v1'),
+    ]).then(([, hadLegacyV1]) => {
+      if (!self.registration.active || hadLegacyV1) {
+        return self.skipWaiting();
+      }
+    })
   );
 });
 
@@ -67,7 +88,7 @@ self.addEventListener('message', (event) => {
               const existing = await cache.match(u);
               if (existing) return;
               const resp = await fetch(u);
-              if (resp.ok && resp.type === 'basic') {
+              if (resp.ok && resp.type === 'basic' && !isHtmlResponse(resp)) {
                 await cache.put(u, resp);
               }
             })
@@ -88,7 +109,12 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Skip range requests or non-HTTP(S)
+  // Never intercept Next.js dev HMR endpoints or hot-update manifests
+  if (url.pathname.startsWith('/_next/webpack-hmr') || url.pathname.includes('hot-update')) {
+    return;
+  }
+
+  // Skip range requests
   if (req.headers.has('range')) return;
 
   // Navigation requests: network-first with offline cache fallback
@@ -96,7 +122,7 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(req)
         .then((resp) => {
-          if (resp.ok) {
+          if (resp.ok && isHtmlResponse(resp)) {
             const copy = resp.clone();
             caches.open(CACHE_NAME).then((c) => c.put(req, copy));
           }
@@ -112,22 +138,26 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Static app assets (_next/static, fonts, fixtures, icons, RSC .txt): cache-first with ignoreSearch offline fallback
+  // Static app assets: cache-first, rejecting mismatched HTML responses for JS/CSS/WASM/JSON
+  const expectNonHtml = isNonHtmlAssetRequest(req, url);
   event.respondWith(
     caches.match(req, { ignoreSearch: false }).then(async (cached) => {
-      if (cached) {
+      if (cached && !(expectNonHtml && isHtmlResponse(cached))) {
         return cached;
       }
       try {
         const resp = await fetch(req);
-        if (resp.ok && resp.type === 'basic') {
+        if (resp.ok && resp.type === 'basic' && !(expectNonHtml && isHtmlResponse(resp))) {
           const copy = resp.clone();
           caches.open(CACHE_NAME).then((c) => c.put(req, copy));
         }
         return resp;
       } catch {
         const ignoreSearchMatch = await caches.match(req, { ignoreSearch: true });
-        return ignoreSearchMatch || new Response('Offline', { status: 503 });
+        if (ignoreSearchMatch && !(expectNonHtml && isHtmlResponse(ignoreSearchMatch))) {
+          return ignoreSearchMatch;
+        }
+        return new Response('Offline', { status: 503 });
       }
     })
   );

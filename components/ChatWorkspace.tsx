@@ -86,9 +86,26 @@ export function ChatWorkspace() {
     return getActiveBranchNodes(activeConv, nodesById);
   }, [activeConv, nodesById]);
 
-  // Register Service Worker, warm loaded static chunks for immediate offline support, & detect updates safely
+  // Register Service Worker in production only; in development, unregister stale SWs so dev chunks stay fresh
   useEffect(() => {
     if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
+    if (process.env.NODE_ENV !== 'production') {
+      void navigator.serviceWorker
+        .getRegistrations()
+        .then((regs) => Promise.all(regs.map((r) => r.unregister())))
+        .catch(() => {});
+      if ('caches' in window) {
+        void caches
+          .keys()
+          .then((keys) =>
+            Promise.all(
+              keys.filter((k) => k.startsWith('null-ai-shell-')).map((k) => caches.delete(k))
+            )
+          )
+          .catch(() => {});
+      }
+      return;
+    }
     navigator.serviceWorker
       .register('/sw.js')
       .then((reg) => {
