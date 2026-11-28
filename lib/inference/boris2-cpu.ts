@@ -9,6 +9,7 @@ import { BORIS2_THINK_MANIFEST, type Boris2ArchitectureConfig } from '../model/m
 import type { SafetensorsFile } from './safetensors';
 import { Boris2Tokenizer } from './tokenizer';
 import { StopStringMatcher } from './stop-matcher';
+import { sampleFromLogits } from './sampling';
 import { createWasmGemvRuntime, type WasmGemvRuntime } from './wasm-gemv';
 import type {
   EngineStatus,
@@ -851,49 +852,240 @@ export function forwardTeacherForcedAll(
   return forwardPrefillBatch(ctx, cache, ids, ids.length, true).allLogits!;
 }
 
-function sampleTopP(logits: Float32Array, temperature: number, topP: number): number {
-  const V = logits.length;
-  const scaled = new Float32Array(V);
-  let maxL = -Infinity;
-  for (let i = 0; i < V; i++) {
-    const v = logits[i] / temperature;
-    scaled[i] = v;
-    if (v > maxL) maxL = v;
+/**
+ * Cooperative async batched prefill used by Boris2CpuEngine.generate so long
+ * prompts (e.g. >1000 tokens) can be aborted mid-prefill without changing any math.
+ */
+async function forwardPrefillBatchAsync(
+  ctx: Boris2CpuContext,
+  cache: CpuKvCache,
+  ids: ArrayLike<number>,
+  nTokens: number,
+  shouldAbort: () => boolean
+): Promise<{ lastLogits: Float32Array; aborted: boolean }> {
+  const { cfg, weights, scratch } = ctx;
+  const H = cfg.hiddenSize;
+  const hd = cfg.headDim;
+  const qd = cfg.numAttentionHeads * hd;
+  const kd = cfg.numKeyValueHeads * hd;
+  const qkvDim = qd + 2 * kd;
+  const inter = cfg.intermediateSize;
+  const scale = 1.0 / Math.sqrt(hd);
+  const kvRatio = cfg.numAttentionHeads / cfg.numKeyValueHeads;
+
+  const docStarts = new Int32Array(nTokens);
+  const positions = new Int32Array(nTokens);
+  let curDocStart = 0;
+  for (let t = 0; t < nTokens; t++) {
+    if (t === 0 || (cfg.eosResetsContext && ids[t - 1] === cfg.eosTokenId)) {
+      curDocStart = t;
+    }
+    docStarts[t] = curDocStart;
+    positions[t] = t - curDocStart;
+  }
+  cache.docStart = curDocStart;
+
+  const hAll = new Float32Array(nTokens * H);
+  for (let t = 0; t < nTokens; t++) {
+    const tid = ids[t];
+    hAll.set(weights.embedTokens.subarray(tid * H, (tid + 1) * H), t * H);
   }
 
-  const probs = new Float32Array(V);
-  let sum = 0;
-  for (let i = 0; i < V; i++) {
-    const p = Math.exp(scaled[i] - maxL);
-    probs[i] = p;
-    sum += p;
-  }
-  const invSum = 1.0 / sum;
-  const indexed: Array<{ id: number; p: number }> = [];
-  for (let i = 0; i < V; i++) {
-    const p = probs[i] * invSum;
-    if (p > 1e-7) indexed.push({ id: i, p });
-  }
-  indexed.sort((a, b) => b.p - a.p);
+  const normAll = new Float32Array(nTokens * H);
+  const qkvAll = new Float32Array(nTokens * qkvDim);
+  const qAll = new Float32Array(nTokens * qd);
+  const attnAll = new Float32Array(nTokens * qd);
+  const mlpAll = new Float32Array(nTokens * inter);
+  const qkvConv = scratch.qkvConv;
+  const ngramBuf = scratch.ngramBuf;
 
-  let cum = 0;
-  let cutoff = indexed.length;
-  for (let i = 0; i < indexed.length; i++) {
-    cum += indexed[i].p;
-    if (cum >= topP) {
-      cutoff = i + 1;
-      break;
+  const runChunkGemm = (
+    wPtr: number,
+    src: Float32Array,
+    dst: Float32Array,
+    inDim: number,
+    outDim: number
+  ) => {
+    for (let offset = 0; offset < nTokens; offset += PREFILL_CHUNK) {
+      const cnt = Math.min(PREFILL_CHUNK, nTokens - offset);
+      const outView = wasmGemmChunk(
+        ctx,
+        wPtr,
+        src.subarray(offset * inDim, (offset + cnt) * inDim),
+        inDim,
+        outDim,
+        cnt
+      );
+      dst.set(outView, offset * outDim);
+    }
+  };
+
+  for (let li = 0; li < cfg.numHiddenLayers; li++) {
+    if (shouldAbort()) {
+      return { lastLogits: new Float32Array(0), aborted: true };
+    }
+    if (li === cfg.ngramInsertAfter) {
+      for (let t = 0; t < nTokens; t++) {
+        const pos = positions[t];
+        computeNgramResidual(
+          ctx,
+          ids[t],
+          t >= 1 ? ids[t - 1] : 0,
+          t >= 2 ? ids[t - 2] : 0,
+          pos >= 1,
+          pos >= 2,
+          ngramBuf
+        );
+        const hBase = t * H;
+        for (let d = 0; d < H; d++) hAll[hBase + d] += ngramBuf[d];
+      }
+    }
+
+    const layer = weights.layers[li];
+
+    for (let t = 0; t < nTokens; t++) {
+      rmsnormInto(hAll, t * H, layer.inputNorm, normAll, t * H, H, cfg.rmsNormEps);
+    }
+    runChunkGemm(layer.qkvPtr, normAll, qkvAll, H, qkvDim);
+
+    const kCache = cache.k[li];
+    const vCache = cache.v[li];
+    for (let t = 0; t < nTokens; t++) {
+      const pos = positions[t];
+      applyCanonAndRope(
+        qkvAll,
+        t * qkvDim,
+        pos >= 1 ? qkvAll : null,
+        (t - 1) * qkvDim,
+        pos >= 2 ? qkvAll : null,
+        (t - 2) * qkvDim,
+        layer.canon,
+        ctx.ropeCos,
+        ctx.ropeSin,
+        pos,
+        cfg,
+        qkvConv,
+        qAll,
+        t * qd,
+        kCache,
+        t * kd,
+        vCache,
+        t * kd
+      );
+    }
+    if (nTokens >= 1) {
+      cache.rawPrev[li].set(qkvAll.subarray((nTokens - 1) * qkvDim, nTokens * qkvDim), 0);
+      if (nTokens >= 2) {
+        cache.rawPrev[li].set(qkvAll.subarray((nTokens - 2) * qkvDim, (nTokens - 1) * qkvDim), qkvDim);
+      }
+    }
+
+    const f32 = ctx.wasm.f32View();
+    const qBaseWasm = ctx.qMatPtr >>> 2;
+    const kBaseWasm = ctx.kMatPtr >>> 2;
+    const vBaseWasm = ctx.vMatPtr >>> 2;
+    const aBaseWasm = ctx.attnMatPtr >>> 2;
+    const sBaseWasm = ctx.scoresPtr >>> 2;
+
+    f32.set(qAll, qBaseWasm);
+    f32.set(kCache.subarray(0, nTokens * kd), kBaseWasm);
+    f32.set(vCache.subarray(0, nTokens * kd), vBaseWasm);
+
+    const kStrideBytes = kd * 4;
+    const scoresView = f32.subarray(sBaseWasm, sBaseWasm + nTokens);
+
+    for (let t = 0; t < nTokens; t++) {
+      const ds = docStarts[t];
+      const winLen = t - ds + 1;
+      const qTokByteOff = ctx.qMatPtr + t * qd * 4;
+      const aTokByteOff = ctx.attnMatPtr + t * qd * 4;
+      const dsByteOff = ds * kStrideBytes;
+
+      for (let head = 0; head < cfg.numAttentionHeads; head++) {
+        const hByteOff = head * hd * 4;
+        const kvHead = Math.floor(head / kvRatio);
+        const kvByteOff = dsByteOff + kvHead * hd * 4;
+
+        const maxScore = ctx.wasm.attnQk(
+          qTokByteOff + hByteOff,
+          ctx.kMatPtr + kvByteOff,
+          kStrideBytes,
+          ctx.scoresPtr,
+          winLen,
+          hd,
+          scale
+        );
+
+        let sumExp = 0;
+        for (let s = 0; s < winLen; s++) {
+          const e = Math.exp(scoresView[s] - maxScore);
+          scoresView[s] = e;
+          sumExp += e;
+        }
+        const invSum = 1.0 / sumExp;
+        for (let s = 0; s < winLen; s++) {
+          scoresView[s] *= invSum;
+        }
+
+        ctx.wasm.attnVAcc(
+          ctx.scoresPtr,
+          ctx.vMatPtr + kvByteOff,
+          kStrideBytes,
+          aTokByteOff + hByteOff,
+          winLen,
+          hd
+        );
+      }
+    }
+    attnAll.set(f32.subarray(aBaseWasm, aBaseWasm + nTokens * qd));
+
+    runChunkGemm(layer.oPtr, attnAll, normAll, qd, H);
+    for (let i = 0; i < nTokens * H; i++) hAll[i] += normAll[i];
+
+    for (let t = 0; t < nTokens; t++) {
+      rmsnormInto(hAll, t * H, layer.postAttnNorm, normAll, t * H, H, cfg.rmsNormEps);
+    }
+
+    const twoInter = 2 * inter;
+    for (let offset = 0; offset < nTokens; offset += PREFILL_CHUNK) {
+      const cnt = Math.min(PREFILL_CHUNK, nTokens - offset);
+      const guView = wasmGemmChunk(
+        ctx,
+        layer.gateUpPtr,
+        normAll.subarray(offset * H, (offset + cnt) * H),
+        H,
+        twoInter,
+        cnt
+      );
+      for (let t = 0; t < cnt; t++) {
+        const guBase = t * twoInter;
+        const mBase = (offset + t) * inter;
+        for (let j = 0; j < inter; j++) {
+          const g = guView[guBase + j];
+          const u = guView[guBase + inter + j];
+          mlpAll[mBase + j] = (g / (1.0 + Math.exp(-g))) * u;
+        }
+      }
+    }
+
+    runChunkGemm(layer.downPtr, mlpAll, normAll, inter, H);
+    for (let i = 0; i < nTokens * H; i++) hAll[i] += normAll[i];
+
+    // Yield periodically on multi-token prefills so worker abort messages can be delivered promptly
+    if (nTokens >= 64 && (li & 7) === 7) {
+      await new Promise((r) => setTimeout(r, 0));
+      if (shouldAbort()) {
+        return { lastLogits: new Float32Array(0), aborted: true };
+      }
     }
   }
 
-  let keptSum = 0;
-  for (let i = 0; i < cutoff; i++) keptSum += indexed[i].p;
-  let r = Math.random() * keptSum;
-  for (let i = 0; i < cutoff; i++) {
-    r -= indexed[i].p;
-    if (r <= 0) return indexed[i].id;
-  }
-  return indexed[0].id;
+  cache.length = nTokens;
+  rmsnormInto(hAll, (nTokens - 1) * H, weights.finalNorm, scratch.normBuf, 0, H, cfg.rmsNormEps);
+  const logitsView = wasmGemv(ctx, weights.lmHeadPtr, scratch.normBuf, 0, H, cfg.vocabSize);
+  const lastLogits = new Float32Array(cfg.vocabSize);
+  lastLogits.set(logitsView);
+  return { lastLogits, aborted: false };
 }
 
 export class Boris2CpuEngine implements InferenceEngine {
@@ -986,33 +1178,44 @@ export class Boris2CpuEngine implements InferenceEngine {
     let emittedClean = '';
 
     try {
-      // Batched Prefill
+      // Batched Prefill (cooperative async so Abort works even on near-context-limit prompts)
       let lastLogits: Float32Array = new Float32Array(0);
       if (this.aborted) {
         finishReason = 'abort';
       } else if (req.promptIds.length > 0) {
-        lastLogits = forwardPrefillBatch(
+        const prefillRes = await forwardPrefillBatchAsync(
           this.ctx,
           cache,
           ids,
           req.promptIds.length,
-          false
-        ).lastLogits;
-        onPrefillLogits?.(lastLogits);
+          () => this.aborted
+        );
+        if (prefillRes.aborted || this.aborted) {
+          finishReason = 'abort';
+        } else {
+          lastLogits = prefillRes.lastLogits;
+          onPrefillLogits?.(lastLogits);
+        }
       }
 
       const decodeStart = performance.now();
 
-      for (let step = 0; step < maxNew && !this.aborted; step++) {
+      for (let step = 0; step < maxNew && !this.aborted && finishReason !== 'abort'; step++) {
         let nextId: number;
-        if (req.temperature <= 0) {
+        const hasRepPenalty = (req.repetitionPenalty ?? 1.0) > 1.0;
+        if (req.temperature <= 0 && !hasRepPenalty) {
           // Use WASM argmax directly
           const yBase = this.ctx.yPtr >>> 2;
           const f32 = this.ctx.wasm.f32View();
           f32.set(lastLogits, yBase);
           nextId = this.ctx.wasm.argmax(this.ctx.yPtr, cfg.vocabSize);
         } else {
-          nextId = sampleTopP(lastLogits, req.temperature, req.topP);
+          nextId = sampleFromLogits(lastLogits, {
+            temperature: req.temperature,
+            topP: req.topP,
+            repetitionPenalty: req.repetitionPenalty,
+            recentTokenIds: ids,
+          });
         }
 
         if (step === 0) {
@@ -1116,6 +1319,7 @@ export class Boris2CpuEngine implements InferenceEngine {
   }
 
   public async unload(): Promise<void> {
+    this.aborted = false;
     this.ctx = null;
     this.tokenizer = null;
     this.status = {

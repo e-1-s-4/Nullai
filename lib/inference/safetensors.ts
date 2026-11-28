@@ -64,7 +64,7 @@ export class SafetensorsFile {
     const parsed = JSON.parse(headerJson) as Record<string, unknown>;
     const tensors: Record<string, TensorMeta> = {};
     for (const [k, v] of Object.entries(parsed)) {
-      if (k === '__metadata__') continue;
+      if (k === '__metadata__' || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
       tensors[k] = v as TensorMeta;
     }
     return new SafetensorsFile(source, headerLength, tensors);
@@ -81,6 +81,14 @@ export class SafetensorsFile {
   public async readTensorRaw(name: string): Promise<Uint8Array> {
     const meta = this.getMeta(name);
     const [start, end] = meta.data_offsets;
+    if (
+      !Number.isInteger(start) ||
+      !Number.isInteger(end) ||
+      start < 0 ||
+      end < start
+    ) {
+      throw new Error(`Invalid tensor data_offsets for ${name}: [${start}, ${end}]`);
+    }
     const len = end - start;
     const absOffset = this.dataStart + start;
     if (absOffset + len > this.source.byteLength) {

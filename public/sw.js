@@ -1,7 +1,7 @@
 /* Null AI Service Worker — caches app shell & static assets only.
    Model weights live in OPFS and are NEVER precached or intercepted here. */
 
-const CACHE_NAME = 'null-ai-shell-v2';
+const CACHE_NAME = 'null-ai-shell-v3';
 const APP_SHELL_URLS = [
   '/',
   '/index.txt',
@@ -9,12 +9,15 @@ const APP_SHELL_URLS = [
   '/diagnostics.txt',
   '/about',
   '/about.txt',
+  '/404.html',
   '/manifest.json',
   '/icon.svg',
   '/pwa-192x192.png',
   '/pwa-512x512.png',
+  '/pwa-maskable-512x512.png',
   '/apple-touch-icon.png',
   '/favicon-32x32.png',
+  '/favicon.ico',
   '/fixtures/diagnostics-fixtures.json',
   '/fixtures/full-logits.bin',
 ];
@@ -52,9 +55,9 @@ self.addEventListener('install', (event) => {
             )
           )
         ),
-      caches.has('null-ai-shell-v1'),
-    ]).then(([, hadLegacyV1]) => {
-      if (!self.registration.active || hadLegacyV1) {
+      caches.keys().then((keys) => keys.some((k) => k === 'null-ai-shell-v1' || k === 'null-ai-shell-v2')),
+    ]).then(([, hadLegacyCache]) => {
+      if (!self.registration.active || hadLegacyCache) {
         return self.skipWaiting();
       }
     })

@@ -151,7 +151,14 @@ export function FirstRunScreen() {
                   : `${loadedBytes}/${totalBytes}`}
               </span>
             </div>
-            <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-[var(--border-subtle)]">
+            <div
+              role="progressbar"
+              aria-label="Model download and verification progress"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={pct}
+              className="mt-2 h-2 w-full overflow-hidden rounded-md bg-[var(--border-subtle)]"
+            >
               <div
                 className="h-full bg-[var(--accent)] transition-all duration-150"
                 style={{ width: `${pct}%` }}

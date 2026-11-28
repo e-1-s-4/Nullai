@@ -71,13 +71,23 @@ class InferenceWorkerClient {
           call.reject(err);
         }
       };
-      const terminateOnUnload = () => {
+      const terminateOnUnload = (ev?: PageTransitionEvent | BeforeUnloadEvent) => {
+        if (ev && 'persisted' in ev && ev.persisted) {
+          return;
+        }
+        window.removeEventListener('pagehide', terminateOnUnload);
+        window.removeEventListener('beforeunload', terminateOnUnload);
+        const err = new Error('Inference worker terminated.');
+        for (const [id, call] of this.pending.entries()) {
+          this.pending.delete(id);
+          call.reject(err);
+        }
         if (this.worker) {
           this.worker.terminate();
           this.worker = null;
         }
       };
-      window.addEventListener('pagehide', terminateOnUnload, { once: true });
+      window.addEventListener('pagehide', terminateOnUnload);
       window.addEventListener('beforeunload', terminateOnUnload, { once: true });
     }
     return this.worker;

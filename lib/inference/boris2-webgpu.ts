@@ -14,6 +14,7 @@ import { BORIS2_THINK_MANIFEST, type Boris2ArchitectureConfig } from '../model/m
 import type { SafetensorsFile } from './safetensors';
 import { Boris2Tokenizer } from './tokenizer';
 import { StopStringMatcher } from './stop-matcher';
+import { sampleFromLogits } from './sampling';
 import type {
   AdapterDetails,
   EngineStatus,
@@ -363,6 +364,19 @@ interface GpuLayerWeights {
   kCache: GPUBuffer;
   vCache: GPUBuffer;
   qkvHist: GPUBuffer;
+  // Pre-baked bind groups for zero per-token allocation
+  bgInputRms: GPUBindGroup;
+  bgQkv: GPUBindGroup;
+  bgCanon: GPUBindGroup;
+  bgRope: GPUBindGroup;
+  bgAttn: GPUBindGroup;
+  bgOProj: GPUBindGroup;
+  bgAddOProj: GPUBindGroup;
+  bgPostRms: GPUBindGroup;
+  bgGateUp: GPUBindGroup;
+  bgSwiglu: GPUBindGroup;
+  bgDown: GPUBindGroup;
+  bgAddDown: GPUBindGroup;
 }
 
 function binarySearchKey(keys: BigInt64Array, rows: Uint32Array, q: bigint, oov: number): number {
@@ -397,24 +411,31 @@ export class Boris2WebGpuEngine implements InferenceEngine {
   private layers: GpuLayerWeights[] = [];
 
   // Scratch GPU buffers
-  private hBuf!: GPUBuffer;
-  private normBuf!: GPUBuffer;
-  private qkvRawBuf!: GPUBuffer;
-  private qkvConvBuf!: GPUBuffer;
-  private qVecBuf!: GPUBuffer;
-  private attnOutBuf!: GPUBuffer;
-  private oProjOutBuf!: GPUBuffer;
-  private gateUpBuf!: GPUBuffer;
-  private mlpActBuf!: GPUBuffer;
-  private downOutBuf!: GPUBuffer;
-  private ngramAddBuf!: GPUBuffer;
-  private logitsBuf!: GPUBuffer;
-  private argmaxCandBuf!: GPUBuffer;
-  private argmaxOutBuf!: GPUBuffer;
-  private argmaxReadBuf!: GPUBuffer;
-  private logitsReadBuf!: GPUBuffer;
-  private uniformBuf!: GPUBuffer;
-  private stepUniformBuf!: GPUBuffer;
+  private hBuf: GPUBuffer | null = null;
+  private normBuf: GPUBuffer | null = null;
+  private qkvRawBuf: GPUBuffer | null = null;
+  private qkvConvBuf: GPUBuffer | null = null;
+  private qVecBuf: GPUBuffer | null = null;
+  private attnOutBuf: GPUBuffer | null = null;
+  private oProjOutBuf: GPUBuffer | null = null;
+  private gateUpBuf: GPUBuffer | null = null;
+  private mlpActBuf: GPUBuffer | null = null;
+  private downOutBuf: GPUBuffer | null = null;
+  private ngramAddBuf: GPUBuffer | null = null;
+  private logitsBuf: GPUBuffer | null = null;
+  private argmaxCandBuf: GPUBuffer | null = null;
+  private argmaxOutBuf: GPUBuffer | null = null;
+  private argmaxReadBuf: GPUBuffer | null = null;
+  private logitsReadBuf: GPUBuffer | null = null;
+  private stepUniformBuf: GPUBuffer | null = null;
+
+  // Immutable parameter uniform buffers & pre-baked global bind groups
+  private paramUniforms: GPUBuffer[] = [];
+  private bgNgramAdd: GPUBindGroup | null = null;
+  private bgFinalRms: GPUBindGroup | null = null;
+  private bgLmHead: GPUBindGroup | null = null;
+  private bgArgmax1: GPUBindGroup | null = null;
+  private bgArgmax2: GPUBindGroup | null = null;
 
   // Pipelines
   private pRmsnorm!: GPUComputePipeline;
@@ -607,52 +628,13 @@ export class Boris2WebGpuEngine implements InferenceEngine {
       report('ngram');
 
       const kd = cfg.numKeyValueHeads * cfg.headDim;
-      const qkvDim = (cfg.numAttentionHeads + 2 * cfg.numKeyValueHeads) * cfg.headDim;
+      const qd = cfg.numAttentionHeads * cfg.headDim;
+      const qkvDim = qd + 2 * kd;
+      const H = cfg.hiddenSize;
+      const inter = cfg.intermediateSize;
       const kvCacheBytes = cfg.maxPositionEmbeddings * kd * 4;
 
-      this.layers = [];
-      for (let i = 0; i < cfg.numHiddenLayers; i++) {
-        const p = `model.layers.${i}`;
-        this.layers.push({
-          inputNorm: this.createBufferFromF32(
-            await sf.readFloat32(`${p}.input_layernorm.weight`),
-            GPUBufferUsage.STORAGE
-          ),
-          postAttnNorm: this.createBufferFromF32(
-            await sf.readFloat32(`${p}.post_attention_layernorm.weight`),
-            GPUBufferUsage.STORAGE
-          ),
-          canon: this.createBufferFromF32(
-            await sf.readFloat32(`${p}.self_attn.canon`),
-            GPUBufferUsage.STORAGE
-          ),
-          qkvProj: this.createBufferFromF32(
-            await sf.readFloat32(`${p}.self_attn.qkv_proj.weight`),
-            GPUBufferUsage.STORAGE
-          ),
-          oProj: this.createBufferFromF32(
-            await sf.readFloat32(`${p}.self_attn.o_proj.weight`),
-            GPUBufferUsage.STORAGE
-          ),
-          gateUpProj: this.createBufferFromF32(
-            await sf.readFloat32(`${p}.mlp.gate_up_proj.weight`),
-            GPUBufferUsage.STORAGE
-          ),
-          downProj: this.createBufferFromF32(
-            await sf.readFloat32(`${p}.mlp.down_proj.weight`),
-            GPUBufferUsage.STORAGE
-          ),
-          kCache: this.createEmptyBuffer(kvCacheBytes, GPUBufferUsage.STORAGE),
-          vCache: this.createEmptyBuffer(kvCacheBytes, GPUBufferUsage.STORAGE),
-          qkvHist: this.createEmptyBuffer(2 * qkvDim * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST),
-        });
-        report(`layer ${i + 1}/${cfg.numHiddenLayers}`);
-      }
-
-      // Scratch buffers
-      const H = cfg.hiddenSize;
-      const qd = cfg.numAttentionHeads * cfg.headDim;
-      const inter = cfg.intermediateSize;
+      // Scratch buffers (allocated before layer bind groups)
       const S = GPUBufferUsage.STORAGE;
       const CD = GPUBufferUsage.COPY_DST;
       const CS = GPUBufferUsage.COPY_SRC;
@@ -673,8 +655,244 @@ export class Boris2WebGpuEngine implements InferenceEngine {
       this.argmaxOutBuf = this.createEmptyBuffer(4, S | CS);
       this.argmaxReadBuf = this.createEmptyBuffer(4, GPUBufferUsage.MAP_READ | CD);
       this.logitsReadBuf = this.createEmptyBuffer(cfg.vocabSize * 4, GPUBufferUsage.MAP_READ | CD);
-      this.uniformBuf = this.createEmptyBuffer(32, GPUBufferUsage.UNIFORM | CD);
       this.stepUniformBuf = this.createEmptyBuffer(48, GPUBufferUsage.UNIFORM | CD);
+
+      const makeConstUniform = (d0: number, d1: number, f0 = 0): GPUBuffer => {
+        const ab = new ArrayBuffer(32);
+        const u32 = new Uint32Array(ab);
+        const f32 = new Float32Array(ab);
+        u32[0] = d0;
+        u32[1] = d1;
+        f32[4] = f0;
+        const buf = this.device!.createBuffer({
+          size: 32,
+          usage: GPUBufferUsage.UNIFORM,
+          mappedAtCreation: true,
+        });
+        new Uint8Array(buf.getMappedRange()).set(new Uint8Array(ab));
+        buf.unmap();
+        this.paramUniforms.push(buf);
+        return buf;
+      };
+
+      const uRmsnorm = makeConstUniform(H, 0, cfg.rmsNormEps);
+      const uQkvMatvec = makeConstUniform(qkvDim, H);
+      const uOProjMatvec = makeConstUniform(H, qd);
+      const uAddHidden = makeConstUniform(H, 0);
+      const uGateUpMatvec = makeConstUniform(2 * inter, H);
+      const uSwiglu = makeConstUniform(inter, 0);
+      const uDownMatvec = makeConstUniform(H, inter);
+      const uLmHeadMatvec = makeConstUniform(cfg.vocabSize, H);
+      const uArgmax1 = makeConstUniform(cfg.vocabSize, 0);
+
+      const dev = this.device!;
+      this.bgNgramAdd = dev.createBindGroup({
+        layout: this.pAddInplace.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: uAddHidden } },
+          { binding: 1, resource: { buffer: this.ngramAddBuf } },
+          { binding: 2, resource: { buffer: this.ngramAddBuf } },
+          { binding: 3, resource: { buffer: this.hBuf } },
+        ],
+      });
+      this.bgFinalRms = dev.createBindGroup({
+        layout: this.pRmsnorm.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: uRmsnorm } },
+          { binding: 1, resource: { buffer: this.hBuf } },
+          { binding: 2, resource: { buffer: this.finalNormGpu } },
+          { binding: 3, resource: { buffer: this.normBuf } },
+        ],
+      });
+      this.bgLmHead = dev.createBindGroup({
+        layout: this.pMatvec.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: uLmHeadMatvec } },
+          { binding: 1, resource: { buffer: this.lmHeadGpu } },
+          { binding: 2, resource: { buffer: this.normBuf } },
+          { binding: 3, resource: { buffer: this.logitsBuf } },
+        ],
+      });
+      this.bgArgmax1 = dev.createBindGroup({
+        layout: this.pArgmax1.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: uArgmax1 } },
+          { binding: 1, resource: { buffer: this.logitsBuf } },
+          { binding: 3, resource: { buffer: this.argmaxCandBuf } },
+        ],
+      });
+      this.bgArgmax2 = dev.createBindGroup({
+        layout: this.pArgmax2.getBindGroupLayout(0),
+        entries: [
+          { binding: 1, resource: { buffer: this.argmaxCandBuf } },
+          { binding: 3, resource: { buffer: this.argmaxOutBuf } },
+        ],
+      });
+
+      this.layers = [];
+      for (let i = 0; i < cfg.numHiddenLayers; i++) {
+        const p = `model.layers.${i}`;
+        const inputNorm = this.createBufferFromF32(
+          await sf.readFloat32(`${p}.input_layernorm.weight`),
+          GPUBufferUsage.STORAGE
+        );
+        const postAttnNorm = this.createBufferFromF32(
+          await sf.readFloat32(`${p}.post_attention_layernorm.weight`),
+          GPUBufferUsage.STORAGE
+        );
+        const canon = this.createBufferFromF32(
+          await sf.readFloat32(`${p}.self_attn.canon`),
+          GPUBufferUsage.STORAGE
+        );
+        const qkvProj = this.createBufferFromF32(
+          await sf.readFloat32(`${p}.self_attn.qkv_proj.weight`),
+          GPUBufferUsage.STORAGE
+        );
+        const oProj = this.createBufferFromF32(
+          await sf.readFloat32(`${p}.self_attn.o_proj.weight`),
+          GPUBufferUsage.STORAGE
+        );
+        const gateUpProj = this.createBufferFromF32(
+          await sf.readFloat32(`${p}.mlp.gate_up_proj.weight`),
+          GPUBufferUsage.STORAGE
+        );
+        const downProj = this.createBufferFromF32(
+          await sf.readFloat32(`${p}.mlp.down_proj.weight`),
+          GPUBufferUsage.STORAGE
+        );
+        const kCache = this.createEmptyBuffer(kvCacheBytes, GPUBufferUsage.STORAGE);
+        const vCache = this.createEmptyBuffer(kvCacheBytes, GPUBufferUsage.STORAGE);
+        const qkvHist = this.createEmptyBuffer(
+          2 * qkvDim * 4,
+          GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+        );
+
+        this.layers.push({
+          inputNorm,
+          postAttnNorm,
+          canon,
+          qkvProj,
+          oProj,
+          gateUpProj,
+          downProj,
+          kCache,
+          vCache,
+          qkvHist,
+          bgInputRms: dev.createBindGroup({
+            layout: this.pRmsnorm.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uRmsnorm } },
+              { binding: 1, resource: { buffer: this.hBuf } },
+              { binding: 2, resource: { buffer: inputNorm } },
+              { binding: 3, resource: { buffer: this.normBuf } },
+            ],
+          }),
+          bgQkv: dev.createBindGroup({
+            layout: this.pMatvec.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uQkvMatvec } },
+              { binding: 1, resource: { buffer: qkvProj } },
+              { binding: 2, resource: { buffer: this.normBuf } },
+              { binding: 3, resource: { buffer: this.qkvRawBuf } },
+            ],
+          }),
+          bgCanon: dev.createBindGroup({
+            layout: this.pCanon.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: this.stepUniformBuf } },
+              { binding: 1, resource: { buffer: this.qkvRawBuf } },
+              { binding: 2, resource: { buffer: canon } },
+              { binding: 3, resource: { buffer: qkvHist } },
+              { binding: 7, resource: { buffer: this.qkvConvBuf } },
+            ],
+          }),
+          bgRope: dev.createBindGroup({
+            layout: this.pRopeKv.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: this.stepUniformBuf } },
+              { binding: 1, resource: { buffer: this.qkvRawBuf } },
+              { binding: 3, resource: { buffer: qkvHist } },
+              { binding: 4, resource: { buffer: this.qVecBuf } },
+              { binding: 5, resource: { buffer: kCache } },
+              { binding: 6, resource: { buffer: vCache } },
+              { binding: 7, resource: { buffer: this.qkvConvBuf } },
+            ],
+          }),
+          bgAttn: dev.createBindGroup({
+            layout: this.pAttn.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: this.stepUniformBuf } },
+              { binding: 4, resource: { buffer: this.qVecBuf } },
+              { binding: 5, resource: { buffer: kCache } },
+              { binding: 6, resource: { buffer: vCache } },
+              { binding: 8, resource: { buffer: this.attnOutBuf } },
+            ],
+          }),
+          bgOProj: dev.createBindGroup({
+            layout: this.pMatvec.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uOProjMatvec } },
+              { binding: 1, resource: { buffer: oProj } },
+              { binding: 2, resource: { buffer: this.attnOutBuf } },
+              { binding: 3, resource: { buffer: this.oProjOutBuf } },
+            ],
+          }),
+          bgAddOProj: dev.createBindGroup({
+            layout: this.pAddInplace.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uAddHidden } },
+              { binding: 1, resource: { buffer: this.oProjOutBuf } },
+              { binding: 2, resource: { buffer: this.oProjOutBuf } },
+              { binding: 3, resource: { buffer: this.hBuf } },
+            ],
+          }),
+          bgPostRms: dev.createBindGroup({
+            layout: this.pRmsnorm.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uRmsnorm } },
+              { binding: 1, resource: { buffer: this.hBuf } },
+              { binding: 2, resource: { buffer: postAttnNorm } },
+              { binding: 3, resource: { buffer: this.normBuf } },
+            ],
+          }),
+          bgGateUp: dev.createBindGroup({
+            layout: this.pMatvec.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uGateUpMatvec } },
+              { binding: 1, resource: { buffer: gateUpProj } },
+              { binding: 2, resource: { buffer: this.normBuf } },
+              { binding: 3, resource: { buffer: this.gateUpBuf } },
+            ],
+          }),
+          bgSwiglu: dev.createBindGroup({
+            layout: this.pSwiglu.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uSwiglu } },
+              { binding: 1, resource: { buffer: this.gateUpBuf } },
+              { binding: 3, resource: { buffer: this.mlpActBuf } },
+            ],
+          }),
+          bgDown: dev.createBindGroup({
+            layout: this.pMatvec.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uDownMatvec } },
+              { binding: 1, resource: { buffer: downProj } },
+              { binding: 2, resource: { buffer: this.mlpActBuf } },
+              { binding: 3, resource: { buffer: this.downOutBuf } },
+            ],
+          }),
+          bgAddDown: dev.createBindGroup({
+            layout: this.pAddInplace.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uAddHidden } },
+              { binding: 1, resource: { buffer: this.downOutBuf } },
+              { binding: 2, resource: { buffer: this.downOutBuf } },
+              { binding: 3, resource: { buffer: this.hBuf } },
+            ],
+          }),
+        });
+        report(`layer ${i + 1}/${cfg.numHiddenLayers}`);
+      }
 
       this.status = {
         state: 'ready',
@@ -692,19 +910,10 @@ export class Boris2WebGpuEngine implements InferenceEngine {
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      await this.unload();
       this.status = { ...this.status, state: 'error', error: msg };
       throw err;
     }
-  }
-
-  private writeUniform(d0: number, d1: number, f0 = 0): void {
-    const ab = new ArrayBuffer(32);
-    const u32 = new Uint32Array(ab);
-    const f32 = new Float32Array(ab);
-    u32[0] = d0;
-    u32[1] = d1;
-    f32[4] = f0;
-    this.device!.queue.writeBuffer(this.uniformBuf, 0, ab);
   }
 
   private writeStepUniform(t: number, docStart: number): void {
@@ -725,7 +934,7 @@ export class Boris2WebGpuEngine implements InferenceEngine {
     f32[9] = pos >= 2 ? 1.0 : 0.0;
     f32[10] = cfg.ropeTheta;
     f32[11] = 1.0 / Math.sqrt(cfg.headDim);
-    this.device!.queue.writeBuffer(this.stepUniformBuf, 0, ab);
+    this.device!.queue.writeBuffer(this.stepUniformBuf!, 0, ab);
   }
 
   private computeNgramVector(i0: number, i1: number, i2: number, m1: boolean, m2: boolean): Float32Array {
@@ -756,76 +965,17 @@ export class Boris2WebGpuEngine implements InferenceEngine {
     return out;
   }
 
-  private dispatchMatvec(
-    wBuf: GPUBuffer,
-    xBuf: GPUBuffer,
-    yBuf: GPUBuffer,
-    rows: number,
-    cols: number
+  private encodeOp(
+    enc: GPUCommandEncoder,
+    pipeline: GPUComputePipeline,
+    bg: GPUBindGroup,
+    wx: number
   ): void {
-    this.writeUniform(rows, cols);
-    const enc = this.device!.createCommandEncoder();
     const pass = enc.beginComputePass();
-    pass.setPipeline(this.pMatvec);
-    pass.setBindGroup(
-      0,
-      this.device!.createBindGroup({
-        layout: this.pMatvec.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: this.uniformBuf } },
-          { binding: 1, resource: { buffer: wBuf } },
-          { binding: 2, resource: { buffer: xBuf } },
-          { binding: 3, resource: { buffer: yBuf } },
-        ],
-      })
-    );
-    pass.dispatchWorkgroups(rows);
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bg);
+    pass.dispatchWorkgroups(wx);
     pass.end();
-    this.device!.queue.submit([enc.finish()]);
-  }
-
-  private dispatchRmsnorm(xBuf: GPUBuffer, wBuf: GPUBuffer, outBuf: GPUBuffer): void {
-    this.writeUniform(this.cfg.hiddenSize, 0, this.cfg.rmsNormEps);
-    const enc = this.device!.createCommandEncoder();
-    const pass = enc.beginComputePass();
-    pass.setPipeline(this.pRmsnorm);
-    pass.setBindGroup(
-      0,
-      this.device!.createBindGroup({
-        layout: this.pRmsnorm.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: this.uniformBuf } },
-          { binding: 1, resource: { buffer: xBuf } },
-          { binding: 2, resource: { buffer: wBuf } },
-          { binding: 3, resource: { buffer: outBuf } },
-        ],
-      })
-    );
-    pass.dispatchWorkgroups(1);
-    pass.end();
-    this.device!.queue.submit([enc.finish()]);
-  }
-
-  private dispatchAddInplace(srcBuf: GPUBuffer, targetBuf: GPUBuffer, len: number): void {
-    this.writeUniform(len, 0);
-    const enc = this.device!.createCommandEncoder();
-    const pass = enc.beginComputePass();
-    pass.setPipeline(this.pAddInplace);
-    pass.setBindGroup(
-      0,
-      this.device!.createBindGroup({
-        layout: this.pAddInplace.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: this.uniformBuf } },
-          { binding: 1, resource: { buffer: srcBuf } },
-          { binding: 2, resource: { buffer: srcBuf } },
-          { binding: 3, resource: { buffer: targetBuf } },
-        ],
-      })
-    );
-    pass.dispatchWorkgroups(Math.ceil(len / 256));
-    pass.end();
-    this.device!.queue.submit([enc.finish()]);
   }
 
   public async stepForward(
@@ -834,7 +984,10 @@ export class Boris2WebGpuEngine implements InferenceEngine {
     docStart: number,
     computeLogits: boolean
   ): Promise<void> {
-    const dev = this.device!;
+    const dev = this.device;
+    if (!dev || !this.hBuf || !this.embedTokensCpu) {
+      throw new Error('WebGPU engine not loaded');
+    }
     const cfg = this.cfg;
     const H = cfg.hiddenSize;
     const qd = cfg.numAttentionHeads * cfg.headDim;
@@ -844,150 +997,66 @@ export class Boris2WebGpuEngine implements InferenceEngine {
     const tokenId = ids[t];
     const pos = t - docStart;
 
-    // Upload embedding vector (2 KB)
-    const embSlice = this.embedTokensCpu!.subarray(tokenId * H, (tokenId + 1) * H);
+    // Upload embedding vector (2 KB), step uniforms (48 B), and optional N-gram residual (2 KB)
+    const embSlice = this.embedTokensCpu.subarray(tokenId * H, (tokenId + 1) * H);
     dev.queue.writeBuffer(this.hBuf, 0, embSlice.buffer, embSlice.byteOffset, embSlice.byteLength);
-
     this.writeStepUniform(t, docStart);
 
+    if (cfg.ngramInsertAfter < cfg.numHiddenLayers) {
+      const ngVec = this.computeNgramVector(
+        tokenId,
+        t >= 1 ? ids[t - 1] : 0,
+        t >= 2 ? ids[t - 2] : 0,
+        pos >= 1,
+        pos >= 2
+      );
+      dev.queue.writeBuffer(this.ngramAddBuf!, 0, ngVec.buffer, ngVec.byteOffset, ngVec.byteLength);
+    }
+
+    const qkvWg = Math.ceil(qkvDim / 256);
+    const addWg = Math.ceil(H / 256);
+    const swigluWg = Math.ceil(inter / 256);
+
+    // Encode all 31 layers (+ optional final head) into ONE CommandEncoder and ONE queue.submit
+    const enc = dev.createCommandEncoder();
+
     for (let li = 0; li < cfg.numHiddenLayers; li++) {
-      if (li === cfg.ngramInsertAfter) {
-        const ngVec = this.computeNgramVector(
-          tokenId,
-          t >= 1 ? ids[t - 1] : 0,
-          t >= 2 ? ids[t - 2] : 0,
-          pos >= 1,
-          pos >= 2
-        );
-        dev.queue.writeBuffer(this.ngramAddBuf, 0, ngVec.buffer, ngVec.byteOffset, ngVec.byteLength);
-        this.dispatchAddInplace(this.ngramAddBuf, this.hBuf, H);
+      if (li === cfg.ngramInsertAfter && this.bgNgramAdd) {
+        this.encodeOp(enc, this.pAddInplace, this.bgNgramAdd, addWg);
       }
 
       const layer = this.layers[li];
 
-      // 1. Input norm + qkv_proj
-      this.dispatchRmsnorm(this.hBuf, layer.inputNorm, this.normBuf);
-      this.dispatchMatvec(layer.qkvProj, this.normBuf, this.qkvRawBuf, qkvDim, H);
-
-      // 2. Canon + RoPE + KV write + Attention
-      const bgCanon = dev.createBindGroup({
-        layout: this.pCanon.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: this.stepUniformBuf } },
-          { binding: 1, resource: { buffer: this.qkvRawBuf } },
-          { binding: 2, resource: { buffer: layer.canon } },
-          { binding: 3, resource: { buffer: layer.qkvHist } },
-          { binding: 7, resource: { buffer: this.qkvConvBuf } },
-        ],
-      });
-      const bgRope = dev.createBindGroup({
-        layout: this.pRopeKv.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: this.stepUniformBuf } },
-          { binding: 1, resource: { buffer: this.qkvRawBuf } },
-          { binding: 3, resource: { buffer: layer.qkvHist } },
-          { binding: 4, resource: { buffer: this.qVecBuf } },
-          { binding: 5, resource: { buffer: layer.kCache } },
-          { binding: 6, resource: { buffer: layer.vCache } },
-          { binding: 7, resource: { buffer: this.qkvConvBuf } },
-        ],
-      });
-      const bgAttn = dev.createBindGroup({
-        layout: this.pAttn.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: this.stepUniformBuf } },
-          { binding: 4, resource: { buffer: this.qVecBuf } },
-          { binding: 5, resource: { buffer: layer.kCache } },
-          { binding: 6, resource: { buffer: layer.vCache } },
-          { binding: 8, resource: { buffer: this.attnOutBuf } },
-        ],
-      });
-
-      const enc = dev.createCommandEncoder();
-      const pass = enc.beginComputePass();
-      pass.setPipeline(this.pCanon);
-      pass.setBindGroup(0, bgCanon);
-      pass.dispatchWorkgroups(Math.ceil(qkvDim / 256));
-
-      pass.setPipeline(this.pRopeKv);
-      pass.setBindGroup(0, bgRope);
-      pass.dispatchWorkgroups(Math.ceil(qkvDim / 256));
-
-      pass.setPipeline(this.pAttn);
-      pass.setBindGroup(0, bgAttn);
-      pass.dispatchWorkgroups(cfg.numAttentionHeads);
-      pass.end();
-      dev.queue.submit([enc.finish()]);
-
-      // 3. o_proj + residual
-      this.dispatchMatvec(layer.oProj, this.attnOutBuf, this.oProjOutBuf, H, qd);
-      this.dispatchAddInplace(this.oProjOutBuf, this.hBuf, H);
-
-      // 4. MLP
-      this.dispatchRmsnorm(this.hBuf, layer.postAttnNorm, this.normBuf);
-      this.dispatchMatvec(layer.gateUpProj, this.normBuf, this.gateUpBuf, 2 * inter, H);
-
-      this.writeUniform(inter, 0);
-      const encMlp = dev.createCommandEncoder();
-      const pMlp = encMlp.beginComputePass();
-      pMlp.setPipeline(this.pSwiglu);
-      pMlp.setBindGroup(
-        0,
-        dev.createBindGroup({
-          layout: this.pSwiglu.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: this.uniformBuf } },
-            { binding: 1, resource: { buffer: this.gateUpBuf } },
-            { binding: 3, resource: { buffer: this.mlpActBuf } },
-          ],
-        })
-      );
-      pMlp.dispatchWorkgroups(Math.ceil(inter / 256));
-      pMlp.end();
-      dev.queue.submit([encMlp.finish()]);
-
-      this.dispatchMatvec(layer.downProj, this.mlpActBuf, this.downOutBuf, H, inter);
-      this.dispatchAddInplace(this.downOutBuf, this.hBuf, H);
+      this.encodeOp(enc, this.pRmsnorm, layer.bgInputRms, 1);
+      this.encodeOp(enc, this.pMatvec, layer.bgQkv, qkvDim);
+      this.encodeOp(enc, this.pCanon, layer.bgCanon, qkvWg);
+      this.encodeOp(enc, this.pRopeKv, layer.bgRope, qkvWg);
+      this.encodeOp(enc, this.pAttn, layer.bgAttn, cfg.numAttentionHeads);
+      this.encodeOp(enc, this.pMatvec, layer.bgOProj, H);
+      this.encodeOp(enc, this.pAddInplace, layer.bgAddOProj, addWg);
+      this.encodeOp(enc, this.pRmsnorm, layer.bgPostRms, 1);
+      this.encodeOp(enc, this.pMatvec, layer.bgGateUp, 2 * inter);
+      this.encodeOp(enc, this.pSwiglu, layer.bgSwiglu, swigluWg);
+      this.encodeOp(enc, this.pMatvec, layer.bgDown, H);
+      this.encodeOp(enc, this.pAddInplace, layer.bgAddDown, addWg);
     }
 
-    if (computeLogits) {
-      this.dispatchRmsnorm(this.hBuf, this.finalNormGpu!, this.normBuf);
-      this.dispatchMatvec(this.lmHeadGpu!, this.normBuf, this.logitsBuf, cfg.vocabSize, H);
+    if (computeLogits && this.bgFinalRms && this.bgLmHead) {
+      this.encodeOp(enc, this.pRmsnorm, this.bgFinalRms, 1);
+      this.encodeOp(enc, this.pMatvec, this.bgLmHead, cfg.vocabSize);
     }
+
+    dev.queue.submit([enc.finish()]);
   }
 
   public async readArgmaxTokenId(): Promise<number> {
-    const dev = this.device!;
-    this.writeUniform(this.cfg.vocabSize, 0);
+    const dev = this.device;
+    if (!dev || !this.bgArgmax1 || !this.bgArgmax2 || !this.argmaxOutBuf || !this.argmaxReadBuf) {
+      throw new Error('WebGPU engine not loaded');
+    }
     const enc = dev.createCommandEncoder();
-    const pass = enc.beginComputePass();
-    pass.setPipeline(this.pArgmax1);
-    pass.setBindGroup(
-      0,
-      dev.createBindGroup({
-        layout: this.pArgmax1.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: this.uniformBuf } },
-          { binding: 1, resource: { buffer: this.logitsBuf } },
-          { binding: 3, resource: { buffer: this.argmaxCandBuf } },
-        ],
-      })
-    );
-    pass.dispatchWorkgroups(128);
-
-    pass.setPipeline(this.pArgmax2);
-    pass.setBindGroup(
-      0,
-      dev.createBindGroup({
-        layout: this.pArgmax2.getBindGroupLayout(0),
-        entries: [
-          { binding: 1, resource: { buffer: this.argmaxCandBuf } },
-          { binding: 3, resource: { buffer: this.argmaxOutBuf } },
-        ],
-      })
-    );
-    pass.dispatchWorkgroups(1);
-    pass.end();
+    this.encodeOp(enc, this.pArgmax1, this.bgArgmax1, 128);
+    this.encodeOp(enc, this.pArgmax2, this.bgArgmax2, 1);
     enc.copyBufferToBuffer(this.argmaxOutBuf, 0, this.argmaxReadBuf, 0, 4);
     dev.queue.submit([enc.finish()]);
 
@@ -998,7 +1067,10 @@ export class Boris2WebGpuEngine implements InferenceEngine {
   }
 
   public async readLastLogits(): Promise<Float32Array> {
-    const dev = this.device!;
+    const dev = this.device;
+    if (!dev || !this.logitsBuf || !this.logitsReadBuf) {
+      throw new Error('WebGPU engine not loaded');
+    }
     const bytes = this.cfg.vocabSize * 4;
     const enc = dev.createCommandEncoder();
     enc.copyBufferToBuffer(this.logitsBuf, 0, this.logitsReadBuf, 0, bytes);
@@ -1047,53 +1119,26 @@ export class Boris2WebGpuEngine implements InferenceEngine {
           docStart = t;
         }
         await this.stepForward(ids, t, docStart, t === req.promptIds.length - 1);
+        if ((t & 15) === 15) {
+          await new Promise((r) => setTimeout(r, 0));
+        }
       }
 
       const decodeStart = performance.now();
 
-      for (let step = 0; step < maxNew && !this.aborted; step++) {
+      for (let step = 0; step < maxNew && !this.aborted && finishReason !== 'abort'; step++) {
         let nextId: number;
-        if (req.temperature <= 0) {
+        const hasRepPenalty = (req.repetitionPenalty ?? 1.0) > 1.0;
+        if (req.temperature <= 0 && !hasRepPenalty) {
           nextId = await this.readArgmaxTokenId();
         } else {
           const logits = await this.readLastLogits();
-          // Top-p sampling on CPU from last position logits only
-          let maxL = -Infinity;
-          const scaled = new Float32Array(logits.length);
-          for (let i = 0; i < logits.length; i++) {
-            const v = logits[i] / req.temperature;
-            scaled[i] = v;
-            if (v > maxL) maxL = v;
-          }
-          const indexed: Array<{ id: number; p: number }> = [];
-          let sum = 0;
-          for (let i = 0; i < scaled.length; i++) {
-            const p = Math.exp(scaled[i] - maxL);
-            sum += p;
-            if (p > 1e-7) indexed.push({ id: i, p });
-          }
-          for (let i = 0; i < indexed.length; i++) indexed[i].p /= sum;
-          indexed.sort((a, b) => b.p - a.p);
-          let cum = 0;
-          let cutoff = indexed.length;
-          for (let i = 0; i < indexed.length; i++) {
-            cum += indexed[i].p;
-            if (cum >= req.topP) {
-              cutoff = i + 1;
-              break;
-            }
-          }
-          let keptSum = 0;
-          for (let i = 0; i < cutoff; i++) keptSum += indexed[i].p;
-          let r = Math.random() * keptSum;
-          nextId = indexed[0].id;
-          for (let i = 0; i < cutoff; i++) {
-            r -= indexed[i].p;
-            if (r <= 0) {
-              nextId = indexed[i].id;
-              break;
-            }
-          }
+          nextId = sampleFromLogits(logits, {
+            temperature: req.temperature,
+            topP: req.topP,
+            repetitionPenalty: req.repetitionPenalty,
+            recentTokenIds: ids,
+          });
         }
 
         if (step === 0) ttftMs = performance.now() - tStart;
@@ -1187,6 +1232,7 @@ export class Boris2WebGpuEngine implements InferenceEngine {
 
   public async unload(): Promise<void> {
     this.unloading = true;
+    this.aborted = false;
     for (const l of this.layers) {
       l.inputNorm.destroy();
       l.postAttnNorm.destroy();
@@ -1200,10 +1246,61 @@ export class Boris2WebGpuEngine implements InferenceEngine {
       l.qkvHist.destroy();
     }
     this.layers = [];
+
+    for (const u of this.paramUniforms) u.destroy();
+    this.paramUniforms = [];
+
+    this.bgNgramAdd = null;
+    this.bgFinalRms = null;
+    this.bgLmHead = null;
+    this.bgArgmax1 = null;
+    this.bgArgmax2 = null;
+
+    const scratch = [
+      this.hBuf,
+      this.normBuf,
+      this.qkvRawBuf,
+      this.qkvConvBuf,
+      this.qVecBuf,
+      this.attnOutBuf,
+      this.oProjOutBuf,
+      this.gateUpBuf,
+      this.mlpActBuf,
+      this.downOutBuf,
+      this.ngramAddBuf,
+      this.logitsBuf,
+      this.argmaxCandBuf,
+      this.argmaxOutBuf,
+      this.argmaxReadBuf,
+      this.logitsReadBuf,
+      this.stepUniformBuf,
+    ];
+    for (const b of scratch) b?.destroy();
+    this.hBuf = null;
+    this.normBuf = null;
+    this.qkvRawBuf = null;
+    this.qkvConvBuf = null;
+    this.qVecBuf = null;
+    this.attnOutBuf = null;
+    this.oProjOutBuf = null;
+    this.gateUpBuf = null;
+    this.mlpActBuf = null;
+    this.downOutBuf = null;
+    this.ngramAddBuf = null;
+    this.logitsBuf = null;
+    this.argmaxCandBuf = null;
+    this.argmaxOutBuf = null;
+    this.argmaxReadBuf = null;
+    this.logitsReadBuf = null;
+    this.stepUniformBuf = null;
+
     this.lmHeadGpu?.destroy();
+    this.lmHeadGpu = null;
     this.finalNormGpu?.destroy();
+    this.finalNormGpu = null;
     this.device?.destroy();
     this.device = null;
+    this.tokenizer = null;
     this.embedTokensCpu = null;
     this.ngramData = null;
     this.status = {

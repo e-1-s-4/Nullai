@@ -107,6 +107,8 @@ export interface AppState {
   setSidebarOpen: (open: boolean) => void;
   setSettingsOpen: (open: boolean) => void;
   setSearchOpen: (open: boolean) => void;
+  dismissRuntimeError: () => void;
+  dismissLiveWarning: () => void;
 
   exportAllJson: () => string;
   exportCurrentMarkdown: () => string | null;
@@ -150,10 +152,19 @@ async function detectCapabilities(): Promise<BrowserCapabilities> {
   };
 }
 
+function sortConversations(list: Conversation[]): Conversation[] {
+  return [...list].sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    return b.updatedAt - a.updatedAt;
+  });
+}
+
 let activeParser: ThinkingStreamParser | null = null;
 let activeAssistantNodeId: string | null = null;
 let rafPending = false;
 let lastDbPersistMs = 0;
+let bootstrapPromise: Promise<void> | null = null;
+let deviceLostUnsub: (() => void) | null = null;
 
 export const useAppStore = create<AppState>((set, get) => ({
   hydrated: false,
@@ -190,46 +201,75 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   async bootstrap() {
     if (get().hydrated) return;
-    const [caps, { conversations, nodes, settings }, cacheStat, quota] = await Promise.all([
-      detectCapabilities(),
-      loadAllConversationsAndNodes(),
-      checkCachedModelStatus(),
-      getStorageQuotaInfo(),
-    ]);
+    if (bootstrapPromise) return bootstrapPromise;
 
-    inferenceClient.onDeviceLost(async (reason) => {
-      set({
-        runtimeError: `WebGPU device lost (${reason}). Re-initializing from local cache…`,
-        engineStatus: { ...get().engineStatus, state: 'loading', error: reason },
-      });
-      try {
-        const status = await inferenceClient.loadCached('auto', (p) => set({ loadProgress: p }));
-        set({ engineStatus: status, runtimeError: null, loadProgress: null });
-      } catch (e) {
+    bootstrapPromise = (async () => {
+      const [caps, { conversations, nodes, settings }, cacheStat, quota] = await Promise.all([
+        detectCapabilities(),
+        loadAllConversationsAndNodes(),
+        checkCachedModelStatus(),
+        getStorageQuotaInfo(),
+      ]);
+
+      deviceLostUnsub?.();
+      deviceLostUnsub = inferenceClient.onDeviceLost(async (reason) => {
+        const cur = get();
+        if (cur.isDownloadingOrLoading || cur.isGenerating) {
+          set({
+            runtimeError: `WebGPU device lost (${reason}).`,
+            engineStatus: { ...cur.engineStatus, state: 'error', backend: null, error: reason },
+          });
+          return;
+        }
         set({
-          runtimeError: e instanceof Error ? e.message : String(e),
-          engineStatus: { ...get().engineStatus, state: 'error' },
+          runtimeError: `WebGPU device lost (${reason}). Re-initializing from local cache…`,
+          isDownloadingOrLoading: true,
+          engineStatus: { ...cur.engineStatus, state: 'loading', backend: null, error: reason },
         });
+        try {
+          const status = await inferenceClient.loadCached('auto', (p) => set({ loadProgress: p }));
+          set({
+            engineStatus: status,
+            isDownloadingOrLoading: false,
+            runtimeError: null,
+            loadProgress: null,
+          });
+        } catch (e) {
+          set({
+            isDownloadingOrLoading: false,
+            loadProgress: null,
+            runtimeError: e instanceof Error ? e.message : String(e),
+            engineStatus: { ...get().engineStatus, state: 'error', backend: null },
+          });
+        }
+      });
+
+      const sortedConvs = sortConversations(conversations);
+      set({
+        hydrated: true,
+        conversations: sortedConvs,
+        nodesById: nodes,
+        activeConversationId: sortedConvs[0]?.id ?? null,
+        settings,
+        capabilities: caps,
+        modelCached: cacheStat.ready,
+        cacheCorruptOrIncomplete: cacheStat.corruptOrIncomplete,
+        partialCacheBytes: cacheStat.partialBytes,
+        quotaInfo: quota,
+        sidebarOpen: typeof window !== 'undefined' ? window.innerWidth >= 768 : true,
+      });
+
+      // If cached weights exist and are intact, load them into the worker automatically on startup
+      if (cacheStat.ready) {
+        void get().loadCachedModel('auto');
       }
-    });
+    })();
 
-    set({
-      hydrated: true,
-      conversations,
-      nodesById: nodes,
-      activeConversationId: conversations[0]?.id ?? null,
-      settings,
-      capabilities: caps,
-      modelCached: cacheStat.ready,
-      cacheCorruptOrIncomplete: cacheStat.corruptOrIncomplete,
-      partialCacheBytes: cacheStat.partialBytes,
-      quotaInfo: quota,
-      sidebarOpen: typeof window !== 'undefined' ? window.innerWidth >= 768 : true,
-    });
-
-    // If cached weights exist and are intact, load them into the worker automatically on startup
-    if (cacheStat.ready) {
-      void get().loadCachedModel('auto');
+    try {
+      await bootstrapPromise;
+    } catch (err) {
+      bootstrapPromise = null;
+      throw err;
     }
   },
 
@@ -358,6 +398,16 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (get().isGenerating) await inferenceClient.abort();
     await inferenceClient.clearCache();
     await clearAllIdbData();
+    if (typeof window !== 'undefined' && 'caches' in window) {
+      try {
+        const keys = await caches.keys();
+        await Promise.all(
+          keys.filter((k) => k.startsWith('null-ai-shell-')).map((k) => caches.delete(k))
+        );
+      } catch {
+        // ignore cache storage cleanup failure
+      }
+    }
     await get().refreshStorageStatus();
     set({
       conversations: [],
@@ -374,6 +424,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       },
       loadProgress: null,
       runtimeError: null,
+      liveWarning: null,
     });
   },
 
@@ -406,12 +457,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!conv) return;
     const updated: Conversation = { ...conv, pinned: !conv.pinned };
     await saveConversationOnly(updated);
-    const next = get()
-      .conversations.map((c) => (c.id === id ? updated : c))
-      .sort((a, b) => {
-        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-        return b.updatedAt - a.updatedAt;
-      });
+    const next = sortConversations(
+      get().conversations.map((c) => (c.id === id ? updated : c))
+    );
     set({ conversations: next });
   },
 
@@ -449,9 +497,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     const nextNodes = { ...get().nodesById };
     for (const u of resUser.updatedNodes) nextNodes[u.id] = u;
 
-    const nextConvs = isNew
-      ? [resUser.conversation, ...get().conversations]
-      : get().conversations.map((c) => (c.id === conv!.id ? resUser.conversation : c));
+    const nextConvs = sortConversations(
+      isNew
+        ? [resUser.conversation, ...get().conversations]
+        : get().conversations.map((c) => (c.id === conv!.id ? resUser.conversation : c))
+    );
 
     set({
       conversations: nextConvs,
@@ -489,7 +539,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     for (const u of res.updatedNodes) nextNodes[u.id] = u;
 
     set({
-      conversations: get().conversations.map((c) => (c.id === conv.id ? res.conversation : c)),
+      conversations: sortConversations(
+        get().conversations.map((c) => (c.id === conv.id ? res.conversation : c))
+      ),
       nodesById: nextNodes,
     });
     await saveConversationAndNodes(res.conversation, res.updatedNodes);
@@ -532,6 +584,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   setSearchOpen(open: boolean) {
     set({ searchOpen: open });
   },
+  dismissRuntimeError() {
+    set({ runtimeError: null });
+  },
+  dismissLiveWarning() {
+    set({ liveWarning: null });
+  },
 
   exportAllJson() {
     return exportConversationsJson(get().conversations, get().nodesById);
@@ -557,10 +615,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const convNodes = nodes.filter((n) => n.conversationId === c.id);
       await saveConversationAndNodes(c, convNodes);
     }
-    const merged = [...conversations, ...get().conversations].sort((a, b) => {
-      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-      return b.updatedAt - a.updatedAt;
-    });
+    const merged = sortConversations([...conversations, ...get().conversations]);
     set({
       conversations: merged,
       nodesById: nextNodes,
@@ -581,7 +636,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     for (const n of nodes) nextNodes[n.id] = n;
     await saveConversationAndNodes(conversation, nodes);
     set({
-      conversations: [conversation, ...get().conversations],
+      conversations: sortConversations([conversation, ...get().conversations]),
       nodesById: nextNodes,
       activeConversationId: conversation.id,
     });
@@ -602,95 +657,7 @@ async function runGenerationBeneathUserNode(
   const branch = getActiveBranchNodes({ ...conv, activeLeafId: userNodeId }, get().nodesById);
   const priorNodes = branch.slice(0, -1); // exclude current userNode
 
-  // Token counting cache via worker
-  const tokenCache = new Map<string, number>();
-  const encodeAsync = async (s: string) => inferenceClient.encodeText(s);
-
-  // Pre-compute prompt variants with worker tokenizer
-  // Since buildPrompt expects synchronous countTokens, pre-encode candidate combinations or compute exact count via worker
-  const historyInputs = priorNodes.map((n) => ({
-    role: n.role,
-    text: n.role === 'user' ? n.rawContent : n.answer || n.rawContent,
-  }));
-
-  // First pre-encode the full candidate strings that buildPrompt might evaluate
-  const maxPrev = settings.multiTurnEnabled ? Math.max(0, settings.multiTurnCount) : 0;
-  const candidateSlices: number[] = [];
-  for (let drop = 0; drop <= Math.min(maxPrev, historyInputs.length); drop++) {
-    candidateSlices.push(drop);
-  }
-
-  // Evaluate synchronously after warming cache via buildPrompt helper loop
-  const fullUserTokens = await encodeAsync(userNode.rawContent);
-  const promptPreview = buildPrompt({
-    currentUserMessage: userNode.rawContent,
-    historyOnActiveBranch: historyInputs,
-    systemPrompt: settings.systemPrompt,
-    multiTurnEnabled: settings.multiTurnEnabled,
-    multiTurnCount: settings.multiTurnCount,
-    maxNewTokens: settings.maxNewTokens,
-    countTokens: (s) => {
-      // Exact upper-bound estimate first; we verify exact tokens right below
-      return tokenCache.get(s) ?? Math.ceil(s.length / 3) + 16;
-    },
-  });
-
-  // Warm exact token count for candidate messages using worker tokenizer
-  const warmCount = async (serialized: string): Promise<number> => {
-    const cached = tokenCache.get(serialized);
-    if (cached !== undefined) return cached;
-    const ids = await encodeAsync(serialized);
-    tokenCache.set(serialized, ids.length);
-    return ids.length;
-  };
-
-  // Re-run buildPrompt iteratively until every candidate evaluated by buildPrompt has exact worker token counts
-  let exactBuilt = promptPreview;
-  for (let iter = 0; iter < 12; iter++) {
-    let missing: string | null = null;
-    exactBuilt = buildPrompt({
-      currentUserMessage: userNode.rawContent,
-      historyOnActiveBranch: historyInputs,
-      systemPrompt: settings.systemPrompt,
-      multiTurnEnabled: settings.multiTurnEnabled,
-      multiTurnCount: settings.multiTurnCount,
-      maxNewTokens: settings.maxNewTokens,
-      countTokens: (s) => {
-        const c = tokenCache.get(s);
-        if (c === undefined && !missing) missing = s;
-        return c ?? Math.ceil(s.length / 3) + 16;
-      },
-      encode: (txt) => {
-        // Only needed if current message itself overflows 2048 tokens
-        void txt;
-        return fullUserTokens;
-      },
-      decode: (ids) => {
-        // Rough byte-preserving slice fallback; only triggered on >2032-token single prompt
-        const ratio = ids.length / Math.max(1, fullUserTokens.length);
-        return userNode.rawContent.slice(0, Math.floor(userNode.rawContent.length * ratio));
-      },
-    });
-    if (!missing) break;
-    await warmCount(missing);
-  }
-
-  const promptIds = await encodeAsync(exactBuilt.serialized);
-  const effectiveMaxNew = Math.max(
-    1,
-    Math.min(settings.maxNewTokens, BORIS2_THINK_MANIFEST.contextLength - promptIds.length)
-  );
-
-  let warning: string | null = null;
-  if (exactBuilt.currentMessageTruncated) {
-    warning = 'Your message exceeded the 2048-token context window and was truncated.';
-  } else if (exactBuilt.droppedHistoryMessages > 0) {
-    warning = `Dropped ${exactBuilt.droppedHistoryMessages} older message(s) to fit the 2048-token context window.`;
-  } else if (exactBuilt.templateMarkersNeutralized) {
-    warning = 'ChatML control markers in input were neutralized to protect prompt structure.';
-  }
-
-  // Create streaming assistant node
+  // Create streaming assistant node early so any prompt/tokenizer error is also recorded on it cleanly
   const asstNode: ChatNode = {
     id: newId('node'),
     conversationId: conv.id,
@@ -711,43 +678,117 @@ async function runGenerationBeneathUserNode(
   activeParser = new ThinkingStreamParser();
   activeAssistantNodeId = asstNode.id;
   lastDbPersistMs = Date.now();
+  const thinkingStartMs = Date.now();
+  let thinkingEndedMs: number | null = null;
+  let pendingDbPersist: Promise<void> = Promise.resolve();
 
   set({
-    conversations: get().conversations.map((c) => (c.id === conv.id ? resAsst.conversation : c)),
+    conversations: sortConversations(
+      get().conversations.map((c) => (c.id === conv.id ? resAsst.conversation : c))
+    ),
     nodesById: startNodes,
     isGenerating: true,
     activeStreamingNodeId: asstNode.id,
-    thinkingStartTimeMs: Date.now(),
+    thinkingStartTimeMs: thinkingStartMs,
     liveTokensPerSec: 0,
-    liveWarning: warning,
+    liveWarning: null,
     runtimeError: null,
   });
 
-  await saveConversationAndNodes(resAsst.conversation, resAsst.updatedNodes);
-
-  const flushUi = (tps: number) => {
-    if (!activeParser || !activeAssistantNodeId) return;
-    const parsed = activeParser.current();
-    const curNode = get().nodesById[activeAssistantNodeId];
-    if (!curNode) return;
-    const updated: ChatNode = {
-      ...curNode,
-      rawContent: parsed.raw,
-      thinking: parsed.thinking,
-      answer: parsed.answer,
-    };
-    set((s) => ({
-      nodesById: { ...s.nodesById, [updated.id]: updated },
-      liveTokensPerSec: tps,
-    }));
-    const now = Date.now();
-    if (now - lastDbPersistMs > 600) {
-      lastDbPersistMs = now;
-      void saveNodeOnly(updated);
-    }
-  };
-
   try {
+    await saveConversationAndNodes(resAsst.conversation, resAsst.updatedNodes);
+
+    const tokenCache = new Map<string, number>();
+    const encodeAsync = async (s: string) => inferenceClient.encodeText(s);
+
+    const historyInputs = priorNodes.map((n) => ({
+      role: n.role,
+      text: n.role === 'user' ? n.rawContent : n.answer || n.rawContent,
+    }));
+
+    const warmCount = async (serialized: string): Promise<number> => {
+      const cached = tokenCache.get(serialized);
+      if (cached !== undefined) return cached;
+      const ids = await encodeAsync(serialized);
+      tokenCache.set(serialized, ids.length);
+      return ids.length;
+    };
+
+    // Re-run buildPrompt iteratively until every candidate evaluated by buildPrompt has exact worker token counts
+    let exactBuilt = buildPrompt({
+      currentUserMessage: userNode.rawContent,
+      historyOnActiveBranch: historyInputs,
+      systemPrompt: settings.systemPrompt,
+      multiTurnEnabled: settings.multiTurnEnabled,
+      multiTurnCount: settings.multiTurnCount,
+      maxNewTokens: settings.maxNewTokens,
+      countTokens: (s) => tokenCache.get(s) ?? Math.ceil(s.length / 3) + 16,
+    });
+
+    for (let iter = 0; iter < 32; iter++) {
+      let missing: string | null = null;
+      exactBuilt = buildPrompt({
+        currentUserMessage: userNode.rawContent,
+        historyOnActiveBranch: historyInputs,
+        systemPrompt: settings.systemPrompt,
+        multiTurnEnabled: settings.multiTurnEnabled,
+        multiTurnCount: settings.multiTurnCount,
+        maxNewTokens: settings.maxNewTokens,
+        countTokens: (s) => {
+          const c = tokenCache.get(s);
+          if (c === undefined && !missing) missing = s;
+          return c ?? Math.ceil(s.length / 3) + 16;
+        },
+      });
+      if (!missing) break;
+      await warmCount(missing);
+    }
+
+    const promptIds = await encodeAsync(exactBuilt.serialized);
+    const effectiveMaxNew = Math.max(
+      1,
+      Math.min(settings.maxNewTokens, BORIS2_THINK_MANIFEST.contextLength - promptIds.length)
+    );
+
+    let warning: string | null = null;
+    if (exactBuilt.currentMessageTruncated) {
+      warning = 'Your message exceeded the 2048-token context window and was truncated.';
+    } else if (exactBuilt.droppedHistoryMessages > 0) {
+      warning = `Dropped ${exactBuilt.droppedHistoryMessages} older message(s) to fit the 2048-token context window.`;
+    } else if (exactBuilt.templateMarkersNeutralized) {
+      warning = 'ChatML control markers in input were neutralized to protect prompt structure.';
+    }
+    if (warning) {
+      set({ liveWarning: warning });
+    }
+
+    const flushUi = (tps: number) => {
+      if (!activeParser || !activeAssistantNodeId) return;
+      const parsed = activeParser.current();
+      if (thinkingEndedMs === null && parsed.answer.length > 0 && parsed.thinking.length > 0) {
+        thinkingEndedMs = Date.now();
+      }
+      const curNode = get().nodesById[activeAssistantNodeId];
+      if (!curNode) return;
+      const updated: ChatNode = {
+        ...curNode,
+        rawContent: parsed.raw,
+        thinking: parsed.thinking,
+        answer: parsed.answer,
+      };
+      set((s) => ({
+        nodesById: { ...s.nodesById, [updated.id]: updated },
+        liveTokensPerSec: tps,
+      }));
+      const now = Date.now();
+      if (now - lastDbPersistMs > 600) {
+        lastDbPersistMs = now;
+        pendingDbPersist = pendingDbPersist
+          .then(() => saveNodeOnly(updated))
+          .catch(() => {});
+      }
+    };
+
     const genResult = await inferenceClient.generate(
       {
         promptIds,
@@ -773,10 +814,23 @@ async function runGenerationBeneathUserNode(
       }
     );
 
+    await pendingDbPersist;
+
     const finalParsed = activeParser.finalize();
     const curNode = get().nodesById[asstNode.id];
     const finalStatus: ChatNode['status'] =
-      genResult.finishReason === 'abort' ? 'interrupted' : 'complete';
+      genResult.finishReason === 'abort'
+        ? 'interrupted'
+        : genResult.finishReason === 'error'
+          ? 'error'
+          : 'complete';
+    const thinkingDurationMs =
+      thinkingEndedMs !== null
+        ? Math.max(0, thinkingEndedMs - thinkingStartMs)
+        : finalParsed.thinking.trim()
+          ? genResult.totalMs
+          : undefined;
+
     const finalNode: ChatNode = {
       ...curNode,
       rawContent: genResult.cleanText || finalParsed.raw,
@@ -796,6 +850,7 @@ async function runGenerationBeneathUserNode(
         tokensPerSec: genResult.tokensPerSec,
         ttftMs: genResult.ttftMs,
         totalMs: genResult.totalMs,
+        ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
         finishReason: genResult.finishReason,
         multiTurnUsed: settings.multiTurnEnabled,
         previousMessagesIncluded: exactBuilt.messages.filter((m) => m.role !== 'system').length - 1,
@@ -811,6 +866,7 @@ async function runGenerationBeneathUserNode(
       liveTokensPerSec: genResult.tokensPerSec,
     }));
   } catch (err) {
+    await pendingDbPersist;
     const msg = err instanceof Error ? err.message : String(err);
     const curNode = get().nodesById[asstNode.id];
     const errNode: ChatNode = {

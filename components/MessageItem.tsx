@@ -137,6 +137,17 @@ export function MessageItem({
               id={`edit-${node.id}`}
               value={editDraft}
               onChange={(e) => setEditDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && editDraft.trim() && !isGenerating) {
+                  e.preventDefault();
+                  setIsEditing(false);
+                  void editUserNode(node.id, editDraft);
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setIsEditing(false);
+                  setEditDraft(node.rawContent);
+                }
+              }}
               rows={3}
               className="w-full resize-y bg-transparent text-sm text-[var(--text-primary)] focus:outline-none"
             />
@@ -181,19 +192,30 @@ export function MessageItem({
             onNext={() => void switchBranch(node.id, 1)}
           />
           {!isEditing && (
-            <button
-              type="button"
-              disabled={isGenerating}
-              onClick={() => {
-                setEditDraft(node.rawContent);
-                setIsEditing(true);
-              }}
-              aria-label="Edit message"
-              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 opacity-100 transition-opacity hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] disabled:opacity-30 md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100"
-            >
-              <Pencil className="h-3 w-3" />
-              <span>Edit</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={handleCopy}
+                aria-label="Copy message"
+                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 opacity-100 transition-opacity hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100"
+              >
+                {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                <span>{copied ? 'Copied' : 'Copy'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={isGenerating}
+                onClick={() => {
+                  setEditDraft(node.rawContent);
+                  setIsEditing(true);
+                }}
+                aria-label="Edit message"
+                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 opacity-100 transition-opacity hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] disabled:opacity-30 md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100"
+              >
+                <Pencil className="h-3 w-3" />
+                <span>Edit</span>
+              </button>
+            </>
           )}
         </div>
       </article>
@@ -201,12 +223,13 @@ export function MessageItem({
   }
 
   // Assistant message (unboxed)
+  const recordedThinkMs = node.metadata?.thinkingDurationMs ?? node.metadata?.totalMs;
   const durationLabel = isThisStreaming
     ? elapsedSec > 0
       ? `Thinking · ${elapsedSec}s`
       : 'Thinking…'
-    : node.metadata?.totalMs
-      ? `Thought for ${Math.max(1, Math.round(node.metadata.totalMs / 1000))}s`
+    : recordedThinkMs
+      ? `Thought for ${Math.max(1, Math.round(recordedThinkMs / 1000))}s`
       : 'Reasoning';
 
   return (
@@ -235,7 +258,7 @@ export function MessageItem({
           </button>
 
           {thinkingOpen && (
-            <div className="mt-2 border-l border-[var(--border-subtle)] pl-3.5 text-xs leading-relaxed text-[var(--text-secondary)]">
+            <div className="mt-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--text-secondary)]">
               {hasThinking ? (
                 <p className="whitespace-pre-wrap">{node.thinking}</p>
               ) : (
@@ -279,9 +302,18 @@ export function MessageItem({
         </p>
       )}
       {node.status === 'error' && (
-        <p role="alert" className="mt-2 text-xs text-red-600 dark:text-red-400">
-          Error: {node.errorMessage || 'Generation failed.'}
-        </p>
+        <div role="alert" className="mt-2 flex flex-wrap items-center gap-2 text-xs text-red-600 dark:text-red-400">
+          <span>Error: {node.errorMessage || 'Generation failed.'}</span>
+          <button
+            type="button"
+            disabled={isGenerating}
+            onClick={() => void regenerateAssistantNode(node.id)}
+            className="inline-flex items-center gap-1 rounded border border-red-300 px-2 py-0.5 font-medium text-red-700 hover:bg-red-50 disabled:opacity-40 dark:border-red-900/60 dark:text-red-300 dark:hover:bg-red-950/40"
+          >
+            <RotateCcw className="h-3 w-3" />
+            <span>Retry</span>
+          </button>
+        </div>
       )}
 
       {/* Action & metadata bar */}

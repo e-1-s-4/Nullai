@@ -106,7 +106,11 @@ export function exportConversationsJson(
 function makeFreshId(prefix: string, used: Set<string>): string {
   let id: string;
   do {
-    id = `${prefix}_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36).slice(-4)}`;
+    const rand =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID().replace(/-/g, '').slice(0, 12)
+        : `${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36).slice(-4)}`;
+    id = `${prefix}_${rand}`;
   } while (used.has(id));
   used.add(id);
   return id;
@@ -199,6 +203,25 @@ export function parseAndValidateJsonImport(
         throw new Error(`Invalid activeLeafId ${conv.activeLeafId} in conversation ${conv.id}`);
       }
     }
+    for (const [pk, ck] of Object.entries(conv.selectedChildByParent)) {
+      if (FORBIDDEN_KEYS.has(pk) || FORBIDDEN_KEYS.has(ck)) {
+        throw new Error(`Forbidden key in selectedChildByParent for conversation ${conv.id}`);
+      }
+      const child = nodeMap.get(ck);
+      if (!child || child.conversationId !== conv.id) {
+        throw new Error(`Invalid selectedChildByParent target ${ck} in conversation ${conv.id}`);
+      }
+      if (pk === ROOT_KEY) {
+        if (child.parentId !== null || !conv.rootNodeIds.includes(ck)) {
+          throw new Error(`Invalid root selection ${ck} in conversation ${conv.id}`);
+        }
+      } else {
+        const parent = nodeMap.get(pk);
+        if (!parent || parent.conversationId !== conv.id || child.parentId !== pk) {
+          throw new Error(`Invalid parent/child selection ${pk} -> ${ck} in conversation ${conv.id}`);
+        }
+      }
+    }
   }
 
   // Collision-safe ID remapping
@@ -221,8 +244,8 @@ export function parseAndValidateJsonImport(
   const outConvs: Conversation[] = bundle.conversations.map((c) => {
     const selected: Record<string, string> = {};
     for (const [pk, ck] of Object.entries(c.selectedChildByParent)) {
-      const mappedPk = pk === ROOT_KEY ? ROOT_KEY : nodeIdMap.get(pk) ?? pk;
-      const mappedCk = nodeIdMap.get(ck) ?? ck;
+      const mappedPk = pk === ROOT_KEY ? ROOT_KEY : nodeIdMap.get(pk)!;
+      const mappedCk = nodeIdMap.get(ck)!;
       selected[mappedPk] = mappedCk;
     }
     return {

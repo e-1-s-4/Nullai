@@ -15,7 +15,7 @@ const SAFE_SCHEMA = {
   attributes: {
     ...defaultSchema.attributes,
     code: [...(defaultSchema.attributes?.code ?? []), 'className'],
-    span: [...(defaultSchema.attributes?.span ?? []), 'className', 'style', 'aria-hidden'],
+    span: [...(defaultSchema.attributes?.span ?? []), 'className', 'aria-hidden'],
     div: [...(defaultSchema.attributes?.div ?? []), 'className'],
     math: ['xmlns', 'display'],
     semantics: [],
@@ -133,9 +133,22 @@ export function MarkdownContent({ content }: { content: string }) {
           },
           a({ href, children }) {
             const safe =
-              href && (/^https?:\/\//i.test(href) || href.startsWith('/') || href.startsWith('#'))
+              href &&
+              (/^https?:\/\//i.test(href) ||
+                (href.startsWith('/') && !href.startsWith('//')) ||
+                href.startsWith('#'))
                 ? href
-                : '#';
+                : null;
+            if (!safe) {
+              return (
+                <span className="text-[var(--text-muted)]" title="Blocked unsafe link">
+                  {children}
+                </span>
+              );
+            }
+            if (safe.startsWith('#')) {
+              return <a href={safe}>{children}</a>;
+            }
             return (
               <a href={safe} target="_blank" rel="noopener noreferrer">
                 {children}

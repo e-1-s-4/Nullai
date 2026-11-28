@@ -26,27 +26,28 @@ export default function AboutPage() {
   return (
     <ThemeProvider>
       <div className="min-h-dvh bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-        <header className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-3.5">
+        <header className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3.5 sm:px-6">
           <div className="mx-auto flex max-w-3xl items-center justify-between gap-4">
-            <div className="flex items-center gap-3">
+            <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
               <Link
                 href="/"
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               >
                 <ArrowLeft className="h-4 w-4" />
-                <span>Back to chat</span>
+                <span className="hidden sm:inline">Back to chat</span>
+                <span className="sm:hidden">Chat</span>
               </Link>
               <span aria-hidden="true" className="text-[var(--border-strong)]">
                 /
               </span>
-              <div className="flex items-center gap-2 font-semibold">
-                <NullMark className="h-4 w-4" />
-                <span>About &amp; Privacy</span>
+              <div className="flex min-w-0 items-center gap-2 truncate font-semibold">
+                <NullMark className="h-4 w-4 shrink-0" />
+                <span className="truncate">About &amp; Privacy</span>
               </div>
             </div>
             <Link
               href="/diagnostics"
-              className="text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              className="shrink-0 whitespace-nowrap text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
             >
               Diagnostics
             </Link>

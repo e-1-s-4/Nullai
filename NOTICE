@@ -24,6 +24,6 @@ Bundled Runtime Software Dependencies
 - highlight.js (BSD-3-Clause) — Bundled code syntax highlighting
 - lucide-react (ISC) — Bundled UI icon library
 - motion (MIT) — UI animations
-- clsx (MIT), tailwind-merge (MIT), class-variance-authority (Apache-2.0) — Styling utilities
+- clsx (MIT), tailwind-merge (MIT) — Styling utilities
 - @fontsource/plus-jakarta-sans (OFL-1.1) — Self-hosted UI font
 - @fontsource/jetbrains-mono (OFL-1.1) — Self-hosted monospace font

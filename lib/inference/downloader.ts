@@ -27,8 +27,29 @@ async function hashOpfsFile(handle: FileSystemSyncAccessHandle): Promise<string>
   return hasher.digest('hex');
 }
 
-async function sleep(ms: number): Promise<void> {
-  await new Promise((r) => setTimeout(r, ms));
+class HttpStatusError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string
+  ) {
+    super(message);
+    this.name = 'HttpStatusError';
+  }
+}
+
+async function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) throw new Error('Download aborted');
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('Download aborted'));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 async function downloadSingleFileWithResume(
@@ -74,8 +95,17 @@ async function downloadSingleFileWithResume(
     let downloaded = access.getSize();
     if (downloaded > spec.sizeBytes) {
       access.truncate(0);
+      access.flush();
       downloaded = 0;
     }
+
+    onProgress({
+      stage: 'downloading',
+      file: spec.path,
+      loadedBytes: baseCompletedBytes + downloaded,
+      totalBytes: totalManifestBytes,
+      message: downloaded > 0 ? `Resuming ${spec.path}…` : `Downloading ${spec.path}`,
+    });
 
     let attempt = 0;
     let lastSampleTime = performance.now();
@@ -94,14 +124,24 @@ async function downloadSingleFileWithResume(
         }
 
         const resp = await fetch(spec.url, { headers, signal });
+        if (resp.status === 416 && downloaded > 0) {
+          // Stale or mismatched partial byte offset; reset cleanly from 0 and retry
+          access.truncate(0);
+          access.flush();
+          downloaded = 0;
+          lastSampleBytes = 0;
+          throw new Error(`HTTP 416 Range Not Satisfiable for ${spec.path}; restarting cleanly`);
+        }
         if (!resp.ok && resp.status !== 206) {
-          throw new Error(`HTTP ${resp.status} downloading ${spec.path}`);
+          throw new HttpStatusError(resp.status, `HTTP ${resp.status} downloading ${spec.path}`);
         }
 
         if (resp.status === 200 && downloaded > 0) {
           // Server ignored Range header; restart cleanly from 0
           access.truncate(0);
+          access.flush();
           downloaded = 0;
+          lastSampleBytes = 0;
         }
 
         const reader = resp.body?.getReader();
@@ -112,7 +152,7 @@ async function downloadSingleFileWithResume(
         } else {
           while (true) {
             if (signal.aborted) {
-              await reader.cancel();
+              await reader.cancel().catch(() => {});
               throw new Error('Download aborted');
             }
             const { done, value } = await reader.read();
@@ -151,6 +191,13 @@ async function downloadSingleFileWithResume(
         attempt = 0;
       } catch (err) {
         if (signal.aborted) throw err;
+        if (err instanceof HttpStatusError) {
+          const nonRetryable4xx =
+            err.status >= 400 && err.status < 500 && err.status !== 408 && err.status !== 429;
+          if (nonRetryable4xx) {
+            throw err;
+          }
+        }
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.includes('QuotaExceededError') || msg.toLowerCase().includes('quota')) {
           throw new Error(
@@ -161,7 +208,7 @@ async function downloadSingleFileWithResume(
         if (attempt > MAX_RETRIES) {
           throw new Error(`Failed downloading ${spec.path} after ${MAX_RETRIES} retries: ${msg}`);
         }
-        await sleep(1000 * Math.pow(2, attempt - 1));
+        await sleepAbortable(1000 * Math.pow(2, attempt - 1), signal);
       }
     }
 
@@ -190,6 +237,11 @@ async function downloadSingleFileWithResume(
     }
     access.flush();
   } finally {
+    try {
+      access.flush();
+    } catch {
+      // ignore flush error during teardown
+    }
     access.close();
   }
 

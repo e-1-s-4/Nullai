@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect } from 'react';
+import { MotionConfig } from 'motion/react';
 import { useAppStore } from '../lib/store/app-store';
 
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
@@ -42,5 +43,5 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     return () => mq.removeEventListener('change', onChange);
   }, []);
 
-  return <>{children}</>;
+  return <MotionConfig reducedMotion="user">{children}</MotionConfig>;
 }

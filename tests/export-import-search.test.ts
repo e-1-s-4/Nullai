@@ -99,6 +99,20 @@ test('JSON import rejects prototype pollution, cycles, and broken references', (
     nodes: [nodes.n1], // missing n2
   });
   assert.throws(() => parseAndValidateJsonImport(brokenBundle), /Broken|Invalid/);
+
+  // Broken selectedChildByParent target
+  const badSelectionConv = {
+    ...conv,
+    selectedChildByParent: { ...conv.selectedChildByParent, n1: 'missing_child' },
+  };
+  const badSelectionBundle = JSON.stringify({
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    app: 'Null AI',
+    conversations: [badSelectionConv],
+    nodes: [nodes.n1, nodes.n2],
+  });
+  assert.throws(() => parseAndValidateJsonImport(badSelectionBundle), /Invalid selectedChildByParent/);
 });
 
 test('Markdown export/import round-trip creates linear conversation', () => {

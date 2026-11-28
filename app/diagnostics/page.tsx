@@ -37,6 +37,10 @@ export default function DiagnosticsPage() {
     setReport(null);
     setRunning(true);
     try {
+      if (selectedBackend === 'webgpu' && capabilities && !capabilities.hasWebGpu) {
+        throw new Error('No WebGPU adapter found.');
+      }
+
       // Load engine if not loaded or if user requested a specific backend
       if (
         engineStatus.state !== 'ready' ||
@@ -98,29 +102,31 @@ export default function DiagnosticsPage() {
   return (
     <ThemeProvider>
       <div className="min-h-dvh bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-        <header className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-3.5">
+        <header className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3.5 sm:px-6">
           <div className="mx-auto flex max-w-4xl items-center justify-between gap-4">
-            <div className="flex items-center gap-3">
+            <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
               <Link
                 href="/"
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               >
                 <ArrowLeft className="h-4 w-4" />
-                <span>Back to chat</span>
+                <span className="hidden sm:inline">Back to chat</span>
+                <span className="sm:hidden">Chat</span>
               </Link>
               <span aria-hidden="true" className="text-[var(--border-strong)]">
                 /
               </span>
-              <div className="flex items-center gap-2 font-semibold">
-                <NullMark className="h-4 w-4" />
-                <span>Inference Diagnostics</span>
+              <div className="flex min-w-0 items-center gap-2 truncate font-semibold">
+                <NullMark className="h-4 w-4 shrink-0" />
+                <span className="truncate">Inference Diagnostics</span>
               </div>
             </div>
             <Link
               href="/about"
-              className="text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              className="shrink-0 whitespace-nowrap text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
             >
-              About &amp; Privacy
+              <span className="hidden sm:inline">About &amp; Privacy</span>
+              <span className="sm:hidden">About</span>
             </Link>
           </div>
         </header>
@@ -150,7 +156,9 @@ export default function DiagnosticsPage() {
               <div>
                 <div className="text-[var(--text-muted)]">Active Backend</div>
                 <div className="mt-0.5 font-medium">
-                  {engineStatus.backend ?? 'Not loaded'} ({engineStatus.precision})
+                  {engineStatus.backend
+                    ? `${engineStatus.backend} (${engineStatus.precision})`
+                    : 'Not loaded'}
                 </div>
               </div>
               <div>

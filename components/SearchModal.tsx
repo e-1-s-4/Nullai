@@ -15,10 +15,13 @@ export function SearchModal() {
   } = useAppStore();
 
   const [query, setQuery] = useState('');
+  const [selectedIdx, setSelectedIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const prevFocusRef = useRef<HTMLElement | null>(null);
 
   const closeSearch = React.useCallback(() => {
     setQuery('');
+    setSelectedIdx(0);
     setSearchOpen(false);
   }, [setSearchOpen]);
 
@@ -32,6 +35,7 @@ export function SearchModal() {
           setSearchOpen(true);
         }
       } else if (e.key === 'Escape' && searchOpen) {
+        e.preventDefault();
         closeSearch();
       }
     };
@@ -41,7 +45,13 @@ export function SearchModal() {
 
   useEffect(() => {
     if (searchOpen) {
-      setTimeout(() => inputRef.current?.focus(), 20);
+      prevFocusRef.current = document.activeElement as HTMLElement | null;
+      const t = setTimeout(() => inputRef.current?.focus(), 20);
+      return () => clearTimeout(t);
+    }
+    if (prevFocusRef.current) {
+      prevFocusRef.current.focus();
+      prevFocusRef.current = null;
     }
   }, [searchOpen]);
 
@@ -54,6 +64,8 @@ export function SearchModal() {
     if (!index || !query.trim()) return [];
     return runSearch(index, query);
   }, [index, query]);
+
+  const activeIdx = hits.length > 0 ? Math.min(selectedIdx, hits.length - 1) : 0;
 
   if (!searchOpen) return null;
 
@@ -74,7 +86,27 @@ export function SearchModal() {
             ref={inputRef}
             type="search"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setSelectedIdx(0);
+            }}
+            onKeyDown={(e) => {
+              if (hits.length === 0) return;
+              if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                setSelectedIdx((i) => (i + 1) % hits.length);
+              } else if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                setSelectedIdx((i) => (i - 1 + hits.length) % hits.length);
+              } else if (e.key === 'Enter') {
+                e.preventDefault();
+                const hit = hits[activeIdx];
+                if (hit) {
+                  selectConversation(hit.conversationId);
+                  closeSearch();
+                }
+              }
+            }}
             placeholder="Search titles, prompts, and answers…"
             aria-label="Search query"
             className="flex-1 bg-transparent text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
@@ -99,18 +131,22 @@ export function SearchModal() {
               No matches found for &ldquo;{query}&rdquo;.
             </p>
           ) : (
-            <ul className="space-y-1">
-              {hits.map((hit) => {
+            <ul role="listbox" aria-label="Search results" className="space-y-1">
+              {hits.map((hit, idx) => {
                 const segs = splitHighlightSegments(hit.snippet, hit.terms);
+                const selected = idx === activeIdx;
                 return (
                   <li key={hit.id}>
                     <button
                       type="button"
+                      onMouseEnter={() => setSelectedIdx(idx)}
                       onClick={() => {
                         selectConversation(hit.conversationId);
                         closeSearch();
                       }}
-                      className="w-full rounded-lg px-3 py-2.5 text-left hover:bg-[var(--bg-muted)]"
+                      className={`w-full rounded-lg px-3 py-2.5 text-left transition-colors ${
+                        selected ? 'bg-[var(--bg-muted)]' : 'hover:bg-[var(--bg-muted)]'
+                      }`}
                     >
                       <div className="flex items-center justify-between gap-2 text-xs">
                         <span className="truncate font-medium text-[var(--text-primary)]">
@@ -121,16 +157,16 @@ export function SearchModal() {
                         </span>
                       </div>
                       <p className="mt-1 text-xs text-[var(--text-secondary)]">
-                        {segs.map((seg, idx) =>
+                        {segs.map((seg, segIdx) =>
                           seg.highlight ? (
                             <mark
-                              key={idx}
+                              key={segIdx}
                               className="rounded bg-amber-200/70 px-0.5 text-[var(--text-primary)] dark:bg-amber-500/30"
                             >
                               {seg.text}
                             </mark>
                           ) : (
-                            <React.Fragment key={idx}>{seg.text}</React.Fragment>
+                            <React.Fragment key={segIdx}>{seg.text}</React.Fragment>
                           )
                         )}
                       </p>

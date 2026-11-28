@@ -21,7 +21,9 @@ export function SettingsModal() {
   } = useAppStore();
 
   const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
+  const prevFocusRef = useRef<HTMLElement | null>(null);
 
   const closeSettings = React.useCallback(() => {
     setConfirmDeleteAll(false);
@@ -29,12 +31,45 @@ export function SettingsModal() {
   }, [setSettingsOpen]);
 
   useEffect(() => {
-    if (!settingsOpen) return;
+    if (!settingsOpen) {
+      if (prevFocusRef.current) {
+        prevFocusRef.current.focus();
+        prevFocusRef.current = null;
+      }
+      return;
+    }
+    prevFocusRef.current = document.activeElement as HTMLElement | null;
+    const focusTimer = setTimeout(() => closeBtnRef.current?.focus(), 10);
+
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') closeSettings();
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeSettings();
+        return;
+      }
+      if (e.key === 'Tab' && dialogRef.current) {
+        const focusable = Array.from(
+          dialogRef.current.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+          )
+        );
+        if (focusable.length === 0) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    return () => {
+      clearTimeout(focusTimer);
+      window.removeEventListener('keydown', onKey);
+    };
   }, [settingsOpen, closeSettings]);
 
   if (!settingsOpen) return null;
@@ -51,7 +86,10 @@ export function SettingsModal() {
         if (e.target === e.currentTarget) closeSettings();
       }}
     >
-      <div className="flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+      <div
+        ref={dialogRef}
+        className="flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]"
+      >
         <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-4">
           <h2 id="settings-title" className="text-base font-semibold text-[var(--text-primary)]">
             Settings
@@ -70,7 +108,7 @@ export function SettingsModal() {
         <div className="flex-1 space-y-6 overflow-y-auto px-5 py-5 text-sm">
           {/* Appearance */}
           <section>
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+            <h3 className="text-xs font-semibold text-[var(--text-muted)]">
               Appearance
             </h3>
             <div className="mt-3 space-y-3">
@@ -82,7 +120,7 @@ export function SettingsModal() {
                       key={t}
                       type="button"
                       onClick={() => void updateSettings({ theme: t })}
-                      className={`rounded-md px-3 py-1 text-xs font-medium capitalize ${
+                      className={`rounded-md px-3 py-1 text-xs font-medium capitalize whitespace-nowrap ${
                         settings.theme === t
                           ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
                           : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
@@ -102,7 +140,7 @@ export function SettingsModal() {
                       key={a}
                       type="button"
                       onClick={() => void updateSettings({ accent: a })}
-                      className={`rounded-md px-2.5 py-1 text-xs font-medium capitalize ${
+                      className={`rounded-md px-2.5 py-1 text-xs font-medium capitalize whitespace-nowrap ${
                         settings.accent === a
                           ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
                           : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
@@ -117,18 +155,22 @@ export function SettingsModal() {
               <div className="flex items-center justify-between gap-4">
                 <span className="text-[var(--text-primary)]">Font size</span>
                 <div className="flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
-                  {(['sm', 'md', 'lg'] as FontSizeId[]).map((fs) => (
+                  {([
+                    ['sm', 'Small'],
+                    ['md', 'Medium'],
+                    ['lg', 'Large'],
+                  ] as Array<[FontSizeId, string]>).map(([fs, label]) => (
                     <button
                       key={fs}
                       type="button"
                       onClick={() => void updateSettings({ fontSize: fs })}
-                      className={`rounded-md px-3 py-1 text-xs font-medium uppercase ${
+                      className={`rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap ${
                         settings.fontSize === fs
                           ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
                           : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                       }`}
                     >
-                      {fs}
+                      {label}
                     </button>
                   ))}
                 </div>
@@ -138,7 +180,7 @@ export function SettingsModal() {
 
           {/* Generation */}
           <section className="border-t border-[var(--border-subtle)] pt-5">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+            <h3 className="text-xs font-semibold text-[var(--text-muted)]">
               Generation (FP32)
             </h3>
             <div className="mt-3 space-y-4">
@@ -256,7 +298,7 @@ export function SettingsModal() {
           <section className="border-t border-[var(--border-subtle)] pt-5">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                <h3 className="text-xs font-semibold text-[var(--text-muted)]">
                   Multi-turn context
                 </h3>
                 <span className="text-[11px] font-medium text-amber-700 dark:text-amber-400">
@@ -310,8 +352,8 @@ export function SettingsModal() {
 
           {/* Storage & Data */}
           <section className="border-t border-[var(--border-subtle)] pt-5">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-              Local Storage &amp; Data
+            <h3 className="text-xs font-semibold text-[var(--text-muted)]">
+              Local storage &amp; data
             </h3>
             <p className="mt-1.5 text-xs text-[var(--text-secondary)]">
               Backend: {engineStatus.backend ?? 'Not loaded'} · Cache:{' '}

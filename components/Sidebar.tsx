@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import {
   Activity,
@@ -40,6 +40,21 @@ export function Sidebar() {
   const [showIosGuide, setShowIosGuide] = useState(false);
   const [importStatus, setImportStatus] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (showIosGuide) {
+        setShowIosGuide(false);
+        return;
+      }
+      if (sidebarOpen && window.innerWidth < 768) {
+        setSidebarOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [showIosGuide, sidebarOpen, setSidebarOpen]);
 
   const handleExportAll = () => {
     const json = exportAllJson();
@@ -141,6 +156,7 @@ export function Sidebar() {
                   <li key={conv.id} className="group relative flex items-center">
                     <button
                       type="button"
+                      aria-current={active ? 'page' : undefined}
                       onClick={() => {
                         selectConversation(conv.id);
                         if (window.innerWidth < 768) setSidebarOpen(false);
@@ -262,9 +278,19 @@ export function Sidebar() {
       </aside>
 
       {showIosGuide && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="ios-guide-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowIosGuide(false);
+          }}
+        >
           <div className="w-full max-w-sm rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5">
-            <h3 className="text-base font-semibold text-[var(--text-primary)]">Install on iOS</h3>
+            <h3 id="ios-guide-title" className="text-base font-semibold text-[var(--text-primary)]">
+              Install on iOS
+            </h3>
             <p className="mt-2 text-sm text-[var(--text-secondary)]">
               Tap the Safari Share button, then choose <strong>Add to Home Screen</strong>.
             </p>

@@ -20,32 +20,32 @@
 
 Command:
 ```bash
-./node_modules/.bin/tsx --test tests/inference-parity.test.ts
+npm run test:parity
 ```
 
 Observed results across all 12 reference fixtures (`public/fixtures/diagnostics-fixtures.json` & `public/fixtures/full-logits.bin`, KV cache enabled, greedy `temperature = 0`):
 
-- **Model Load Time (cold from `.cache/boris2/model.safetensors`)**: `998 ms`
+- **Model Load Time (cold from `.cache/boris2/model.safetensors`)**: `1,394 ms`
 
 | Fixture | Teacher-Forced Max Diff | Teacher-Forced Mean Diff | Full-Vocab Max Diff (3 steps) | Greedy Tokens | Speed (`tok/s`) | Status |
 |---|---|---|---|---|---|---|
-| `acceptance` | `9.20e-5` | `8.89e-6` | `1.40e-4` | `44/44` (EXACT) | `16.7` | PASS |
-| `basic_arithmetic` | `8.77e-5` | `1.09e-5` | `9.10e-5` | `28/28` (EXACT) | `18.5` | PASS |
-| `multi_step_arithmetic` | `2.14e-4` | `9.54e-6` | — | `56/56` (EXACT) | `17.1` | PASS |
-| `word_problem` | `8.01e-5` | `9.67e-6` | — | `56/56` (EXACT) | `16.9` | PASS |
-| `simple_logic` | `1.17e-4` | `9.53e-6` | — | `31/31` (EXACT) | `17.0` | PASS |
-| `factual` | `1.16e-4` | `1.04e-5` | — | `22/22` (EXACT) | `18.5` | PASS |
-| `short_prompt` | `8.96e-5` | `1.04e-5` | — | `28/28` (EXACT) | `18.9` | PASS |
-| `long_prompt` | `1.40e-4` | `1.01e-5` | — | `103/103` (EXACT) | `14.2` | PASS |
-| `near_context_limit` (`1683` prompt tok) | `1.13e-4` | `3.42e-5` | — | `22/22` (EXACT) | `3.8` | PASS |
-| `empty_think_cause_effect` | `8.39e-5` | `8.24e-6` | `6.25e-5` | `37/37` (EXACT) | `18.8` | PASS |
-| `empty_think_reading` | `8.96e-5` | `8.14e-6` | — | `37/37` (EXACT) | `17.6` | PASS |
-| `stop_behavior` | `9.39e-5` | `1.10e-5` | — | `39/39` (EXACT) | `17.7` | PASS |
+| `acceptance` | `9.20e-5` | `8.89e-6` | `1.40e-4` | `44/44` (EXACT) | `17.0` | PASS |
+| `basic_arithmetic` | `8.77e-5` | `1.09e-5` | `9.10e-5` | `28/28` (EXACT) | `15.9` | PASS |
+| `multi_step_arithmetic` | `2.14e-4` | `9.54e-6` | — | `56/56` (EXACT) | `13.9` | PASS |
+| `word_problem` | `8.01e-5` | `9.67e-6` | — | `56/56` (EXACT) | `12.8` | PASS |
+| `simple_logic` | `1.17e-4` | `9.53e-6` | — | `31/31` (EXACT) | `14.5` | PASS |
+| `factual` | `1.16e-4` | `1.04e-5` | — | `22/22` (EXACT) | `16.7` | PASS |
+| `short_prompt` | `8.96e-5` | `1.04e-5` | — | `28/28` (EXACT) | `17.2` | PASS |
+| `long_prompt` | `1.40e-4` | `1.01e-5` | — | `103/103` (EXACT) | `12.3` | PASS |
+| `near_context_limit` (`1683` prompt tok) | `1.13e-4` | `3.42e-5` | — | `22/22` (EXACT) | `3.6` | PASS |
+| `empty_think_cause_effect` | `8.39e-5` | `8.24e-6` | `6.25e-5` | `37/37` (EXACT) | `15.4` | PASS |
+| `empty_think_reading` | `8.96e-5` | `8.14e-6` | — | `37/37` (EXACT) | `17.1` | PASS |
+| `stop_behavior` | `9.39e-5` | `1.10e-5` | — | `39/39` (EXACT) | `17.9` | PASS |
 
 - **Additional Parity Checks**:
   - KV-cached vs uncached equivalence (`kvMax < 1e-5`): **PASS** across all fixtures.
   - Stop string `<|im_end|>`, `maxNewTokens = 5` length limit (`finishReason === 'length'`), and cooperative mid-stream abort (`finishReason === 'abort'`): **PASS**.
-  - Total parity runtime: `218,463 ms`.
+  - Total parity runtime: `218,903 ms`.
 
 ---
 
@@ -62,8 +62,8 @@ Measured in Headless Chromium inside Web Worker (`workers/inference.worker.ts`) 
 
 ## 4. Known Defects Fixed During Verification
 
-1. **WebGPU `device.lost` & Adapter Buffer Limit Guard (`lib/inference/boris2-webgpu.ts`)**: Guarded `device.lost` against normal `unload()` destruction (`reason === 'destroyed'`) and removed `Math.max(128MiB, ...)` clamping on `requestDevice` limits.
-2. **Reload Lock & OPFS Sync Handle Race (`lib/inference/client.ts`, `workers/inference.worker.ts`)**: Terminated worker cleanly on `pagehide`/`beforeunload` and added `5 × 200 ms` retry loops around `createSyncAccessHandle()` and `navigator.locks`.
-3. **Offline First-Visit Navigation & Font Caching (`public/sw.js`, `components/ChatWorkspace.tsx`)**: Added first-install `skipWaiting()`, precached `/index.txt`, `/diagnostics.txt`, `/about.txt`, added `ignoreSearch: true` offline fallback for Next.js RSC `.txt?_rsc=` fetches, and re-warmed `_next/static/*` resources after `document.fonts.ready`.
-4. **Unclosed `<think>` Display Edge Case (`components/MessageItem.tsx`)**: Kept `<think>` expanded by default and rendered a muted status note when generation ends inside `<think>` without a final answer, avoiding passing raw `<think>` tags into `rehype-sanitize`.
-5. **Diagnostics Backend-Switch Error Reporting (`lib/store/app-store.ts`, `app/diagnostics/page.tsx`)**: Reset `engineStatus` to `'error'` on load failure and checked `runtimeError` so `"WebGPU only"` accurately surfaces `"No WebGPU adapter found."`.
+1. **WebGPU Command Submission & Resource Cleanup (`lib/inference/boris2-webgpu.ts`)**: Pre-baked per-layer/global `GPUBindGroup`s and immutable param uniform buffers to issue 1 command encoder + 1 `queue.submit()` per decoded token, added cooperative yields during long prefills, and ensured full buffer cleanup on load failure and unload.
+2. **Worker Queue Serialization, Lock Cleanup & WebGPU Fail-Fast (`workers/inference.worker.ts`, `lib/inference/client.ts`, `app/diagnostics/page.tsx`)**: Serialized worker operations without blocking `abort`/`getStatus`/`countTokens`, prevented tab-lock leaks on load failure, rejected explicit `webgpu` selection before downloading 581 MB when no adapter exists, and preserved browser bfcache on persisted `pagehide`.
+3. **Downloader & Parser Resilience (`lib/inference/downloader.ts`, `lib/inference/safetensors.ts`)**: Fast-failed non-416 HTTP 4xx errors, handled HTTP `416` range mismatches cleanly, flushed OPFS handles in `finally`, and rejected negative/inverted/out-of-bounds safetensors `data_offsets` and prototype-pollution tensor keys.
+4. **Chat Store, Prompt Error Handling & Streaming Durability (`lib/store/app-store.ts`)**: Added StrictMode-safe bootstrap deduplication, wrapped prompt tokenization in `try/catch` (removing silent fallback shims), serialized streaming node saves, mapped `finishReason === 'error'` to `status: 'error'`, and added inline retry & `<think>` duration formatting (`components/MessageItem.tsx`).
+5. **Security, Accessibility & Mobile Polish (`components/MarkdownContent.tsx`, `components/SettingsModal.tsx`, `components/SearchModal.tsx`, `components/Sidebar.tsx`, `public/sw.js`, `public/_headers`)**: Blocked protocol-relative `//` Markdown links and rendered rejected links as inert spans, removed inline `style` from sanitized HTML schema, added Settings focus trapping/restoration and `Ctrl+K` Search keyboard navigation, fixed mobile headers on `/about` and `/diagnostics`, and updated `sw.js` cache versioning (`null-ai-shell-v3`).

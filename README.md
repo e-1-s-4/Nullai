@@ -104,20 +104,16 @@ npm run build
 ### Unit Tests
 
 ```bash
-./node_modules/.bin/tsx --test \
-  tests/db-migration.test.ts \
-  tests/tokenizer.test.ts \
-  tests/wasm-gemv.test.ts \
-  tests/prompt-and-stream.test.ts \
-  tests/tree.test.ts \
-  tests/export-import-search.test.ts
+npm test
 ```
+
+Runs all 7 unit test suites (`tests/db-migration.test.ts`, `tests/tokenizer.test.ts`, `tests/wasm-gemv.test.ts`, `tests/prompt-and-stream.test.ts`, `tests/tree.test.ts`, `tests/export-import-search.test.ts`, and `tests/sampling.test.ts`).
 
 ### PyTorch FP32 Reference Parity Suite (Gate G2)
 Downloads the pinned model files into `.cache/boris2/` (verified against SHA-256) and validates teacher-forced logits, full-vocab logits, greedy token output, stop strings, context-limit behavior, and abort handling against reference fixtures in `fixtures/`:
 
 ```bash
-./node_modules/.bin/tsx --test tests/inference-parity.test.ts
+npm run test:parity
 ```
 
 To regenerate reference fixtures from PyTorch in an isolated Python virtual environment using pinned dependencies (`scripts/requirements.lock`):

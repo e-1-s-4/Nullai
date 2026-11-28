@@ -66,6 +66,8 @@ export function ChatWorkspace() {
     abortLoadOrGeneration,
     updateSettings,
     exportCurrentMarkdown,
+    dismissRuntimeError,
+    dismissLiveWarning,
   } = useAppStore();
 
   const isOnline = useOnlineStatus();
@@ -224,6 +226,7 @@ export function ChatWorkspace() {
               type="button"
               onClick={() => setSidebarOpen(true)}
               aria-label="Open sidebar"
+              aria-expanded={sidebarOpen}
               className="hidden h-8 w-8 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] md:flex"
             >
               <PanelLeft className="h-4 w-4" />
@@ -233,6 +236,7 @@ export function ChatWorkspace() {
             type="button"
             onClick={() => setSidebarOpen(true)}
             aria-label="Open menu"
+            aria-expanded={sidebarOpen}
             className="flex h-8 w-8 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] md:hidden"
           >
             <Menu className="h-4 w-4" />
@@ -242,10 +246,10 @@ export function ChatWorkspace() {
           </span>
         </div>
 
-        <div className="flex items-center gap-3 text-xs text-[var(--text-secondary)]">
+        <div className="flex items-center gap-2 sm:gap-3 text-xs text-[var(--text-secondary)]">
           <span className="hidden truncate sm:inline">{statusLabel}</span>
           {isGenerating && liveTokensPerSec > 0 && (
-            <span className="font-mono tabular-nums text-[var(--text-muted)]">
+            <span className="font-mono tabular-nums text-[var(--text-muted)] whitespace-nowrap">
               {liveTokensPerSec.toFixed(1)} tok/s
             </span>
           )}
@@ -255,10 +259,10 @@ export function ChatWorkspace() {
               onClick={handleExportCurrentMd}
               aria-label="Export conversation as Markdown"
               title="Export Markdown"
-              className="hidden items-center gap-1 rounded-md border border-[var(--border-subtle)] px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] sm:inline-flex whitespace-nowrap"
+              className="inline-flex h-8 items-center gap-1 rounded-md border border-[var(--border-subtle)] px-2 sm:px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] whitespace-nowrap"
             >
               <Download className="h-3.5 w-3.5" />
-              <span>Markdown</span>
+              <span className="hidden sm:inline">Markdown</span>
             </button>
           )}
           <button
@@ -429,7 +433,7 @@ export function ChatWorkspace() {
               <button
                 type="button"
                 onClick={jumpToLatest}
-                className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] shadow-sm hover:bg-[var(--bg-muted)]"
+                className="pointer-events-auto inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] shadow-sm hover:bg-[var(--bg-muted)]"
               >
                 <ArrowDown className="h-3.5 w-3.5" />
                 <span>Jump to latest</span>
@@ -440,10 +444,31 @@ export function ChatWorkspace() {
           {/* Composer */}
           <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-4 py-3">
             <div className="mx-auto w-full max-w-[720px]">
-              {(liveWarning || runtimeError) && (
-                <p className="mb-2 text-xs text-amber-700 dark:text-amber-400">
-                  {runtimeError || liveWarning}
-                </p>
+              {(runtimeError || liveWarning) && (
+                <div
+                  role={runtimeError ? 'alert' : 'status'}
+                  className={`mb-2 flex items-start justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${
+                    runtimeError
+                      ? 'border-red-300 bg-red-50 text-red-900 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200'
+                      : 'border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200'
+                  }`}
+                >
+                  <span>
+                    <strong>{runtimeError ? 'Error: ' : 'Notice: '}</strong>
+                    {runtimeError || liveWarning}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Dismiss notice"
+                    onClick={() => {
+                      if (runtimeError) dismissRuntimeError();
+                      else dismissLiveWarning();
+                    }}
+                    className="shrink-0 rounded p-0.5 opacity-80 hover:opacity-100"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               )}
 
               <form

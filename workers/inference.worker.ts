@@ -36,9 +36,28 @@ let downloadAbortController: AbortController | null = null;
 let modelLockResolver: (() => void) | null = null;
 let currentBackend: BackendKind | null = null;
 let preferredBackendSetting: 'auto' | BackendKind = 'auto';
+let wasWebGpuLost = false;
+let operationQueue: Promise<void> = Promise.resolve();
 
 function post(msg: WorkerOutboundMessage): void {
   self.postMessage(msg);
+}
+
+function enqueueExclusive(fn: () => Promise<void>): Promise<void> {
+  const next = operationQueue.then(fn, fn);
+  operationQueue = next.catch(() => {});
+  return next;
+}
+
+function closeOpenSyncHandle(): void {
+  if (openSyncHandle) {
+    try {
+      openSyncHandle.close();
+    } catch {
+      // ignore
+    }
+    openSyncHandle = null;
+  }
 }
 
 async function openCachedSafetensorsAndTokenizer(): Promise<{
@@ -56,14 +75,7 @@ async function openCachedSafetensorsAndTokenizer(): Promise<{
   }
 
   // Close previous handle if reopening
-  if (openSyncHandle) {
-    try {
-      openSyncHandle.close();
-    } catch {
-      // ignore
-    }
-    openSyncHandle = null;
-  }
+  closeOpenSyncHandle();
 
   const weightsFh = await dir.getFileHandle('model.safetensors', { create: false });
   for (let attempt = 0; attempt < 5; attempt++) {
@@ -76,8 +88,13 @@ async function openCachedSafetensorsAndTokenizer(): Promise<{
     }
   }
   const source = new OpfsSyncRandomAccessSource(openSyncHandle!);
-  const sf = await SafetensorsFile.open(source);
-  return { sf, tokenizer };
+  try {
+    const sf = await SafetensorsFile.open(source);
+    return { sf, tokenizer };
+  } catch (err) {
+    closeOpenSyncHandle();
+    throw err;
+  }
 }
 
 async function acquireTabLock(): Promise<boolean> {
@@ -131,16 +148,23 @@ async function initializeEngine(
   preferred: 'auto' | BackendKind
 ): Promise<EngineStatus> {
   preferredBackendSetting = preferred;
+  wasWebGpuLost = false;
   const wantGpu = preferred === 'webgpu' || (preferred === 'auto' && (await canUseWebGpu()));
 
   if (activeEngine) {
     await activeEngine.unload();
     activeEngine = null;
   }
+  currentBackend = null;
+  closeOpenSyncHandle();
 
   if (wantGpu) {
     try {
       const gpuEngine = new Boris2WebGpuEngine(openCachedSafetensorsAndTokenizer, (reason) => {
+        wasWebGpuLost = true;
+        activeEngine = null;
+        currentBackend = null;
+        closeOpenSyncHandle();
         post({
           id: 'device-lost',
           type: 'error',
@@ -153,6 +177,7 @@ async function initializeEngine(
       currentBackend = 'webgpu';
       return gpuEngine.getStatus();
     } catch (gpuErr) {
+      closeOpenSyncHandle();
       if (preferred === 'webgpu') {
         throw gpuErr;
       }
@@ -160,11 +185,16 @@ async function initializeEngine(
     }
   }
 
-  const cpuEngine = new Boris2CpuEngine(openCachedSafetensorsAndTokenizer);
-  await cpuEngine.load((progress) => post({ id, type: 'progress', progress }));
-  activeEngine = cpuEngine;
-  currentBackend = 'wasm-cpu';
-  return cpuEngine.getStatus();
+  try {
+    const cpuEngine = new Boris2CpuEngine(openCachedSafetensorsAndTokenizer);
+    await cpuEngine.load((progress) => post({ id, type: 'progress', progress }));
+    activeEngine = cpuEngine;
+    currentBackend = 'wasm-cpu';
+    return cpuEngine.getStatus();
+  } catch (cpuErr) {
+    closeOpenSyncHandle();
+    throw cpuErr;
+  }
 }
 
 function topKDiff(logits: Float32Array, refTop20: Array<[number, number]>): {
@@ -199,7 +229,7 @@ async function runBrowserDiagnostics(
   bundle: DiagnosticsBundle,
   fullLogitsBuffer: ArrayBuffer
 ): Promise<DiagnosticsReport> {
-  if (!activeEngine || !tokenizer) {
+  if (!activeEngine || activeEngine.getStatus().state !== 'ready' || !tokenizer) {
     throw new Error('Model must be loaded before running diagnostics.');
   }
 
@@ -464,104 +494,17 @@ async function runBrowserDiagnostics(
 self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
   const msg = event.data;
 
+  const postError = (err: unknown) => {
+    const message = err instanceof Error ? err.message : String(err);
+    const code = message.toLowerCase().includes('quota') ? 'QUOTA' : 'GENERAL';
+    post({ id: msg.id, type: 'error', message, code });
+  };
+
   try {
     switch (msg.type) {
-      case 'downloadAndLoad': {
-        const locked = await acquireTabLock();
-        if (!locked) {
-          post({
-            id: msg.id,
-            type: 'error',
-            code: 'MULTI_TAB_LOCK',
-            message:
-              'Null AI is already loaded in another browser tab. Close the other tab to avoid loading 580 MB twice.',
-          });
-          return;
-        }
-        downloadAbortController = new AbortController();
-        await ensureModelDownloadedAndVerified(
-          (progress) => post({ id: msg.id, type: 'progress', progress }),
-          downloadAbortController.signal
-        );
-        const status = await initializeEngine(msg.id, msg.preferredBackend ?? 'auto');
-        post({ id: msg.id, type: 'result', payload: status });
-        return;
-      }
-
-      case 'loadCached': {
-        const locked = await acquireTabLock();
-        if (!locked) {
-          post({
-            id: msg.id,
-            type: 'error',
-            code: 'MULTI_TAB_LOCK',
-            message:
-              'Null AI is already loaded in another browser tab. Close the other tab to avoid duplicate memory usage.',
-          });
-          return;
-        }
-        const status = await initializeEngine(msg.id, msg.preferredBackend ?? 'auto');
-        post({ id: msg.id, type: 'result', payload: status });
-        return;
-      }
-
-      case 'generate': {
-        if (!activeEngine) {
-          // Recover automatically if device was lost
-          if (currentBackend === 'webgpu') {
-            await initializeEngine(msg.id, preferredBackendSetting);
-          } else {
-            throw new Error('Model is not loaded.');
-          }
-        }
-        const res = await activeEngine!.generate(msg.request, (ev) => {
-          post({ id: msg.id, type: 'token', event: ev });
-        });
-        post({ id: msg.id, type: 'result', payload: res });
-        return;
-      }
-
       case 'abort': {
         downloadAbortController?.abort();
         activeEngine?.abort();
-        post({ id: msg.id, type: 'result', payload: true });
-        return;
-      }
-
-      case 'unload': {
-        if (activeEngine) {
-          await activeEngine.unload();
-          activeEngine = null;
-        }
-        if (openSyncHandle) {
-          try {
-            openSyncHandle.close();
-          } catch {
-            // ignore
-          }
-          openSyncHandle = null;
-        }
-        releaseTabLock();
-        post({ id: msg.id, type: 'result', payload: true });
-        return;
-      }
-
-      case 'clearCache': {
-        if (activeEngine) {
-          await activeEngine.unload();
-          activeEngine = null;
-        }
-        if (openSyncHandle) {
-          try {
-            openSyncHandle.close();
-          } catch {
-            // ignore
-          }
-          openSyncHandle = null;
-        }
-        tokenizer = null;
-        await clearOpfsModelCache();
-        releaseTabLock();
         post({ id: msg.id, type: 'result', payload: true });
         return;
       }
@@ -572,7 +515,7 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
           type: 'status',
           status: activeEngine?.getStatus() ?? {
             state: 'uninitialized',
-            backend: null,
+            backend: currentBackend,
             precision: 'float32',
             kvCacheEnabled: true,
             adapterInfo: null,
@@ -593,15 +536,131 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
         return;
       }
 
+      case 'downloadAndLoad': {
+        await enqueueExclusive(async () => {
+          const locked = await acquireTabLock();
+          if (!locked) {
+            post({
+              id: msg.id,
+              type: 'error',
+              code: 'MULTI_TAB_LOCK',
+              message:
+                'Null AI is already loaded in another browser tab. Close the other tab to avoid loading 580 MB twice.',
+            });
+            return;
+          }
+          let succeeded = false;
+          downloadAbortController = new AbortController();
+          try {
+            if ((msg.preferredBackend ?? 'auto') === 'webgpu' && !(await canUseWebGpu())) {
+              throw new Error('No WebGPU adapter found.');
+            }
+            await ensureModelDownloadedAndVerified(
+              (progress) => post({ id: msg.id, type: 'progress', progress }),
+              downloadAbortController.signal
+            );
+            const status = await initializeEngine(msg.id, msg.preferredBackend ?? 'auto');
+            succeeded = true;
+            post({ id: msg.id, type: 'result', payload: status });
+          } finally {
+            downloadAbortController = null;
+            if (!succeeded && !activeEngine) {
+              releaseTabLock();
+            }
+          }
+        });
+        return;
+      }
+
+      case 'loadCached': {
+        await enqueueExclusive(async () => {
+          const locked = await acquireTabLock();
+          if (!locked) {
+            post({
+              id: msg.id,
+              type: 'error',
+              code: 'MULTI_TAB_LOCK',
+              message:
+                'Null AI is already loaded in another browser tab. Close the other tab to avoid duplicate memory usage.',
+            });
+            return;
+          }
+          let succeeded = false;
+          try {
+            const status = await initializeEngine(msg.id, msg.preferredBackend ?? 'auto');
+            succeeded = true;
+            post({ id: msg.id, type: 'result', payload: status });
+          } finally {
+            if (!succeeded && !activeEngine) {
+              releaseTabLock();
+            }
+          }
+        });
+        return;
+      }
+
+      case 'generate': {
+        await enqueueExclusive(async () => {
+          if (!activeEngine || activeEngine.getStatus().state !== 'ready') {
+            if (wasWebGpuLost || currentBackend === 'webgpu') {
+              await initializeEngine(msg.id, preferredBackendSetting);
+            } else {
+              throw new Error('Model is not loaded.');
+            }
+          }
+          const res = await activeEngine!.generate(msg.request, (ev) => {
+            post({ id: msg.id, type: 'token', event: ev });
+          });
+          post({ id: msg.id, type: 'result', payload: res });
+        });
+        return;
+      }
+
+      case 'unload': {
+        downloadAbortController?.abort();
+        activeEngine?.abort();
+        await enqueueExclusive(async () => {
+          if (activeEngine) {
+            await activeEngine.unload();
+            activeEngine = null;
+          }
+          currentBackend = null;
+          wasWebGpuLost = false;
+          closeOpenSyncHandle();
+          releaseTabLock();
+          post({ id: msg.id, type: 'result', payload: true });
+        });
+        return;
+      }
+
+      case 'clearCache': {
+        downloadAbortController?.abort();
+        activeEngine?.abort();
+        await enqueueExclusive(async () => {
+          if (activeEngine) {
+            await activeEngine.unload();
+            activeEngine = null;
+          }
+          currentBackend = null;
+          wasWebGpuLost = false;
+          closeOpenSyncHandle();
+          tokenizer = null;
+          await clearOpfsModelCache();
+          releaseTabLock();
+          post({ id: msg.id, type: 'result', payload: true });
+        });
+        return;
+      }
+
       case 'runDiagnostics': {
-        const report = await runBrowserDiagnostics(msg.id, msg.bundle, msg.fullLogitsBuffer);
-        post({ id: msg.id, type: 'result', payload: report });
+        await enqueueExclusive(async () => {
+          const report = await runBrowserDiagnostics(msg.id, msg.bundle, msg.fullLogitsBuffer);
+          post({ id: msg.id, type: 'result', payload: report });
+        });
         return;
       }
     }
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    const code = message.toLowerCase().includes('quota') ? 'QUOTA' : 'GENERAL';
-    post({ id: msg.id, type: 'error', message, code });
+    postError(err);
   }
 };
