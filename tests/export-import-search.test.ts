@@ -138,3 +138,43 @@ test('MiniSearch indexes titles, user prompts, and answers with highlights', () 
   const segs = splitHighlightSegments(hits[0].snippet, hits[0].terms);
   assert.ok(segs.some((s) => s.highlight));
 });
+
+test('JSON import rejects orphan root nodes and Markdown import clamps long titles for JSON round-trip', () => {
+  const { conv, nodes } = sampleTree();
+  const orphanRoot: ChatNode = {
+    id: 'orphan_root',
+    conversationId: conv.id,
+    parentId: null,
+    childIds: [],
+    role: 'user',
+    rawContent: 'Hidden orphan root',
+    thinking: '',
+    answer: 'Hidden orphan root',
+    status: 'complete',
+    createdAt: 1003,
+  };
+  const orphanBundle = JSON.stringify({
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    app: 'Null AI',
+    conversations: [conv],
+    nodes: [nodes.n1, nodes.n2, orphanRoot],
+  });
+  assert.throws(() => parseAndValidateJsonImport(orphanBundle), /Orphan root node/);
+
+  const longTitle = 'A'.repeat(420);
+  const longMd = `# ${longTitle}\n\n## User\n\nHi\n\n## Assistant\n\n### Answer\n\nHello`;
+  const mdImported = importMarkdownAsLinearConversation(longMd);
+  assert.equal(mdImported.conversation.title.length, 300);
+
+  const reExported = exportConversationsJson([mdImported.conversation], {
+    [mdImported.nodes[0].id]: mdImported.nodes[0],
+    [mdImported.nodes[1].id]: mdImported.nodes[1],
+  });
+  const roundTripped = parseAndValidateJsonImport(reExported);
+  assert.equal(roundTripped.conversations[0].title.length, 300);
+
+  const segs = splitHighlightSegments('pencils and pen', ['pen', 'pencils']);
+  const highlighted = segs.filter((s) => s.highlight).map((s) => s.text);
+  assert.deepEqual(highlighted, ['pencils', 'pen']);
+});

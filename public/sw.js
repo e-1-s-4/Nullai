@@ -1,13 +1,14 @@
 /* Null AI Service Worker — caches app shell & static assets only.
    Model weights live in OPFS and are NEVER precached or intercepted here. */
 
-const CACHE_NAME = 'null-ai-shell-v3';
+const CACHE_NAME = 'null-ai-shell-v4';
 const APP_SHELL_URLS = [
   '/',
+  '/index.html',
   '/index.txt',
-  '/diagnostics',
+  '/diagnostics.html',
   '/diagnostics.txt',
-  '/about',
+  '/about.html',
   '/about.txt',
   '/404.html',
   '/manifest.json',
@@ -55,7 +56,7 @@ self.addEventListener('install', (event) => {
             )
           )
         ),
-      caches.keys().then((keys) => keys.some((k) => k === 'null-ai-shell-v1' || k === 'null-ai-shell-v2')),
+      caches.keys().then((keys) => keys.some((k) => k.startsWith('null-ai-shell-') && k !== CACHE_NAME)),
     ]).then(([, hadLegacyCache]) => {
       if (!self.registration.active || hadLegacyCache) {
         return self.skipWaiting();
@@ -134,7 +135,12 @@ self.addEventListener('fetch', (event) => {
         .catch(async () => {
           const cached = await caches.match(req, { ignoreSearch: true });
           if (cached) return cached;
-          const root = await caches.match('/');
+          const cleanPath = url.pathname.replace(/\/$/, '');
+          if (cleanPath && !cleanPath.endsWith('.html')) {
+            const htmlMatch = await caches.match(`${cleanPath}.html`);
+            if (htmlMatch) return htmlMatch;
+          }
+          const root = (await caches.match('/index.html')) || (await caches.match('/'));
           return root || new Response('Offline', { status: 503 });
         })
     );

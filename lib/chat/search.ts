@@ -109,9 +109,10 @@ export function splitHighlightSegments(
   terms: string[]
 ): Array<{ text: string; highlight: boolean }> {
   if (!terms.length || !text) return [{ text, highlight: false }];
-  const escaped = terms
-    .filter(Boolean)
-    .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const uniqueSorted = Array.from(
+    new Set(terms.map((t) => t.trim()).filter(Boolean))
+  ).sort((a, b) => b.length - a.length);
+  const escaped = uniqueSorted.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
   if (!escaped.length) return [{ text, highlight: false }];
   const re = new RegExp(`(${escaped.join('|')})`, 'gi');
   const parts = text.split(re);
@@ -119,6 +120,6 @@ export function splitHighlightSegments(
     .filter((p) => p.length > 0)
     .map((p) => ({
       text: p,
-      highlight: terms.some((t) => t.toLowerCase() === p.toLowerCase()),
+      highlight: uniqueSorted.some((t) => t.toLowerCase() === p.toLowerCase()),
     }));
 }

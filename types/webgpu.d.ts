@@ -73,6 +73,7 @@ interface GPUCommandEncoder {
 
 interface GPUQueue {
   submit(commandBuffers: ReadonlyArray<GPUCommandBuffer>): void;
+  onSubmittedWorkDone(): Promise<void>;
   writeBuffer(
     buffer: GPUBuffer,
     bufferOffset: number,

@@ -31,7 +31,7 @@ export default function AboutPage() {
             <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
               <Link
                 href="/"
-                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                className="inline-flex min-h-10 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-1.5 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
               >
                 <ArrowLeft className="h-4 w-4" />
                 <span className="hidden sm:inline">Back to chat</span>
@@ -47,7 +47,7 @@ export default function AboutPage() {
             </div>
             <Link
               href="/diagnostics"
-              className="shrink-0 whitespace-nowrap text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              className="inline-flex min-h-10 shrink-0 items-center whitespace-nowrap rounded-md px-2 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
             >
               Diagnostics
             </Link>

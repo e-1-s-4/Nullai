@@ -219,15 +219,15 @@ export function ChatWorkspace() {
   return (
     <div className="flex min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]">
       {/* Top Workspace Header */}
-      <header className="flex h-13 shrink-0 items-center justify-between gap-4 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4">
-        <div className="flex min-w-0 items-center gap-3">
+      <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4">
+        <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
           {!sidebarOpen && (
             <button
               type="button"
               onClick={() => setSidebarOpen(true)}
               aria-label="Open sidebar"
               aria-expanded={sidebarOpen}
-              className="hidden h-8 w-8 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] md:flex"
+              className="hidden h-10 w-10 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] md:flex"
             >
               <PanelLeft className="h-4 w-4" />
             </button>
@@ -237,7 +237,7 @@ export function ChatWorkspace() {
             onClick={() => setSidebarOpen(true)}
             aria-label="Open menu"
             aria-expanded={sidebarOpen}
-            className="flex h-8 w-8 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] md:hidden"
+            className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] md:hidden"
           >
             <Menu className="h-4 w-4" />
           </button>
@@ -259,7 +259,7 @@ export function ChatWorkspace() {
               onClick={handleExportCurrentMd}
               aria-label="Export conversation as Markdown"
               title="Export Markdown"
-              className="inline-flex h-8 items-center gap-1 rounded-md border border-[var(--border-subtle)] px-2 sm:px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] whitespace-nowrap"
+              className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] whitespace-nowrap"
             >
               <Download className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">Markdown</span>
@@ -269,7 +269,7 @@ export function ChatWorkspace() {
             type="button"
             onClick={() => setSettingsOpen(true)}
             aria-label="Open settings"
-            className="flex h-8 w-8 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]"
+            className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
           >
             <Settings className="h-4 w-4" />
           </button>
@@ -332,7 +332,7 @@ export function ChatWorkspace() {
                   type="button"
                   onClick={() => void updateSettings({ limitationsDismissed: true })}
                   aria-label="Dismiss limitations notice"
-                  className="shrink-0 rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -504,7 +504,7 @@ export function ChatWorkspace() {
                     type="button"
                     onClick={() => void abortLoadOrGeneration()}
                     aria-label="Stop generation"
-                    className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-red-600 px-3 text-xs font-medium text-white hover:bg-red-700"
+                    className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-lg bg-red-600 px-3.5 text-xs font-medium text-white hover:bg-red-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-600 whitespace-nowrap"
                   >
                     <Square className="h-3.5 w-3.5 fill-current" />
                     <span>Stop</span>
@@ -514,20 +514,22 @@ export function ChatWorkspace() {
                     type="submit"
                     disabled={!isModelReady || !composerText.trim()}
                     aria-label="Send message"
-                    className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-40"
+                    className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
                   >
                     <ArrowUp className="h-4 w-4" />
                   </button>
                 )}
               </form>
 
-              <div className="mt-1.5 flex items-center justify-between px-1 text-[11px] text-[var(--text-muted)]">
+              <div className="mt-1.5 flex items-center justify-between gap-2 px-1 text-[11px] text-[var(--text-muted)]">
                 <span>
                   {settings.multiTurnEnabled
                     ? `Experimental multi-turn (last ${settings.multiTurnCount} msgs)`
                     : 'Single-turn mode · Answers generated locally'}
                 </span>
-                <span>Enter to send · Shift+Enter newline · Ctrl+K search</span>
+                <span className="hidden sm:inline whitespace-nowrap">
+                  Enter to send · Shift+Enter newline · Ctrl+K search
+                </span>
               </div>
             </div>
           </div>

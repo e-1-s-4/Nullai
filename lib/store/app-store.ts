@@ -95,6 +95,7 @@ export interface AppState {
 
   createNewChat: () => void;
   selectConversation: (id: string) => void;
+  renameConversation: (id: string, title: string) => Promise<void>;
   deleteConversation: (id: string) => Promise<void>;
   togglePinConversation: (id: string) => Promise<void>;
 
@@ -135,8 +136,14 @@ async function detectCapabilities(): Promise<BrowserCapabilities> {
   let hasWebGpu = false;
   if (hasWebGpuApi && navigator.gpu) {
     try {
-      const adapter = await navigator.gpu.requestAdapter();
-      hasWebGpu = Boolean(adapter);
+      const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+      const minStorage = 67_108_864;
+      hasWebGpu = Boolean(
+        adapter &&
+          adapter.limits.maxStorageBufferBindingSize >= minStorage &&
+          adapter.limits.maxBufferSize >= minStorage &&
+          adapter.limits.maxComputeInvocationsPerWorkgroup >= 256
+      );
     } catch {
       hasWebGpu = false;
     }
@@ -436,7 +443,24 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ activeConversationId: id, liveWarning: null });
   },
 
+  async renameConversation(id: string, title: string) {
+    const clean = title.trim().slice(0, 300);
+    if (!clean) return;
+    const conv = get().conversations.find((c) => c.id === id);
+    if (!conv || conv.title === clean) return;
+    const updated: Conversation = { ...conv, title: clean };
+    await saveConversationOnly(updated);
+    set({
+      conversations: get().conversations.map((c) => (c.id === id ? updated : c)),
+    });
+  },
+
   async deleteConversation(id: string) {
+    const activeStreamId = get().activeStreamingNodeId;
+    const activeStreamNode = activeStreamId ? get().nodesById[activeStreamId] : undefined;
+    if (get().isGenerating && activeStreamNode?.conversationId === id) {
+      await inferenceClient.abort();
+    }
     await deleteConversationFromDb(id);
     const nextConvs = get().conversations.filter((c) => c.id !== id);
     const nextNodes = { ...get().nodesById };
@@ -445,10 +469,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     const activeId =
       get().activeConversationId === id ? (nextConvs[0]?.id ?? null) : get().activeConversationId;
+    const deletedActiveStream = activeStreamNode?.conversationId === id;
     set({
       conversations: nextConvs,
       nodesById: nextNodes,
       activeConversationId: activeId,
+      ...(deletedActiveStream
+        ? { isGenerating: false, activeStreamingNodeId: null, thinkingStartTimeMs: null }
+        : {}),
     });
   },
 
@@ -695,6 +723,9 @@ async function runGenerationBeneathUserNode(
     runtimeError: null,
   });
 
+  let checkpointTimer: ReturnType<typeof setInterval> | null = null;
+  let lastTps = 0;
+
   try {
     await saveConversationAndNodes(resAsst.conversation, resAsst.updatedNodes);
 
@@ -784,10 +815,15 @@ async function runGenerationBeneathUserNode(
       if (now - lastDbPersistMs > 600) {
         lastDbPersistMs = now;
         pendingDbPersist = pendingDbPersist
-          .then(() => saveNodeOnly(updated))
+          .then(() => (get().nodesById[updated.id] ? saveNodeOnly(updated) : undefined))
           .catch(() => {});
       }
     };
+
+    // Fallback timer ensures background tabs (where rAF pauses) still checkpoint partial output
+    checkpointTimer = setInterval(() => {
+      flushUi(lastTps);
+    }, 1200);
 
     const genResult = await inferenceClient.generate(
       {
@@ -800,6 +836,7 @@ async function runGenerationBeneathUserNode(
       },
       (ev) => {
         if (!activeParser) return;
+        lastTps = ev.tokensPerSec;
         if (ev.textDelta) {
           activeParser.push(ev.textDelta);
         }
@@ -814,10 +851,18 @@ async function runGenerationBeneathUserNode(
       }
     );
 
+    if (checkpointTimer) {
+      clearInterval(checkpointTimer);
+      checkpointTimer = null;
+    }
     await pendingDbPersist;
 
     const finalParsed = activeParser.finalize();
     const curNode = get().nodesById[asstNode.id];
+    if (!curNode) {
+      return;
+    }
+
     const finalStatus: ChatNode['status'] =
       genResult.finishReason === 'abort'
         ? 'interrupted'
@@ -859,31 +904,58 @@ async function runGenerationBeneathUserNode(
 
     await saveNodeOnly(finalNode);
     set((s) => ({
-      nodesById: { ...s.nodesById, [finalNode.id]: finalNode },
+      nodesById: s.nodesById[finalNode.id]
+        ? { ...s.nodesById, [finalNode.id]: finalNode }
+        : s.nodesById,
       isGenerating: false,
       activeStreamingNodeId: null,
       thinkingStartTimeMs: null,
       liveTokensPerSec: genResult.tokensPerSec,
     }));
   } catch (err) {
+    if (checkpointTimer) {
+      clearInterval(checkpointTimer);
+      checkpointTimer = null;
+    }
     await pendingDbPersist;
     const msg = err instanceof Error ? err.message : String(err);
     const curNode = get().nodesById[asstNode.id];
-    const errNode: ChatNode = {
-      ...curNode,
-      status: 'error',
-      errorMessage: msg,
-    };
-    await saveNodeOnly(errNode);
-    set((s) => ({
-      nodesById: { ...s.nodesById, [errNode.id]: errNode },
-      isGenerating: false,
-      activeStreamingNodeId: null,
-      thinkingStartTimeMs: null,
-      runtimeError: msg,
-    }));
+    if (curNode) {
+      const errNode: ChatNode = {
+        ...curNode,
+        status: 'error',
+        errorMessage: msg,
+      };
+      await saveNodeOnly(errNode);
+      set((s) => ({
+        nodesById: s.nodesById[errNode.id]
+          ? { ...s.nodesById, [errNode.id]: errNode }
+          : s.nodesById,
+        isGenerating: false,
+        activeStreamingNodeId: null,
+        thinkingStartTimeMs: null,
+        runtimeError: msg,
+      }));
+    } else {
+      set({
+        isGenerating: false,
+        activeStreamingNodeId: null,
+        thinkingStartTimeMs: null,
+      });
+    }
   } finally {
+    if (checkpointTimer) {
+      clearInterval(checkpointTimer);
+    }
+    rafPending = false;
     activeParser = null;
     activeAssistantNodeId = null;
+    if (get().activeStreamingNodeId === asstNode.id) {
+      set({
+        isGenerating: false,
+        activeStreamingNodeId: null,
+        thinkingStartTimeMs: null,
+      });
+    }
   }
 }

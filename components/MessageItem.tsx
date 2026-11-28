@@ -1,6 +1,7 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   Check,
   ChevronDown,
@@ -35,7 +36,7 @@ function BranchSwitcher({
         onClick={onPrev}
         disabled={disabled}
         aria-label="Previous branch"
-        className="rounded p-1 hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] disabled:opacity-40"
+        className="inline-flex h-8 w-8 items-center justify-center rounded-md hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
       >
         <ChevronLeft className="h-3.5 w-3.5" />
       </button>
@@ -47,7 +48,7 @@ function BranchSwitcher({
         onClick={onNext}
         disabled={disabled}
         aria-label="Next branch"
-        className="rounded p-1 hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] disabled:opacity-40"
+        className="inline-flex h-8 w-8 items-center justify-center rounded-md hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
       >
         <ChevronRight className="h-3.5 w-3.5" />
       </button>
@@ -82,6 +83,7 @@ export function MessageItem({
   const [isEditing, setIsEditing] = useState(false);
   const [editDraft, setEditDraft] = useState(node.rawContent);
   const [copied, setCopied] = useState(false);
+  const editTextareaRef = useRef<HTMLTextAreaElement>(null);
   const isThisStreaming = isGenerating && activeStreamingNodeId === node.id;
   const hasThinking = node.thinking.trim().length > 0;
   const hasAnswer = node.answer.trim().length > 0;
@@ -99,6 +101,18 @@ export function MessageItem({
       ? thinkingOverride.open
       : defaultThinkingOpen;
   const [elapsedSec, setElapsedSec] = useState<number>(0);
+
+  useEffect(() => {
+    if (!isEditing) return;
+    const t = setTimeout(() => {
+      const el = editTextareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(el.value.length, el.value.length);
+      }
+    }, 10);
+    return () => clearTimeout(t);
+  }, [isEditing]);
 
   useEffect(() => {
     if (!isThisStreaming || !thinkingStartTimeMs) return;
@@ -135,6 +149,7 @@ export function MessageItem({
             </label>
             <textarea
               id={`edit-${node.id}`}
+              ref={editTextareaRef}
               value={editDraft}
               onChange={(e) => setEditDraft(e.target.value)}
               onKeyDown={(e) => {
@@ -158,7 +173,7 @@ export function MessageItem({
                   setIsEditing(false);
                   setEditDraft(node.rawContent);
                 }}
-                className="rounded-md px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)]"
+                className="min-h-9 rounded-md px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
               >
                 Cancel
               </button>
@@ -169,7 +184,7 @@ export function MessageItem({
                   setIsEditing(false);
                   void editUserNode(node.id, editDraft);
                 }}
-                className="rounded-md bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-[var(--accent-fg)] hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                className="min-h-9 rounded-md bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-[var(--accent-fg)] hover:bg-[var(--accent-hover)] disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
               >
                 Save &amp; submit
               </button>
@@ -197,9 +212,9 @@ export function MessageItem({
                 type="button"
                 onClick={handleCopy}
                 aria-label="Copy message"
-                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 opacity-100 transition-opacity hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100"
+                className="inline-flex min-h-8 items-center gap-1 rounded-md px-2 py-1 opacity-100 transition-opacity hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100"
               >
-                {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
                 <span>{copied ? 'Copied' : 'Copy'}</span>
               </button>
               <button
@@ -210,9 +225,9 @@ export function MessageItem({
                   setIsEditing(true);
                 }}
                 aria-label="Edit message"
-                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 opacity-100 transition-opacity hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] disabled:opacity-30 md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100"
+                className="inline-flex min-h-8 items-center gap-1 rounded-md px-2 py-1 opacity-100 transition-opacity hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] disabled:opacity-30 focus-visible:outline-2 focus-visible:outline-[var(--accent)] md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100"
               >
-                <Pencil className="h-3 w-3" />
+                <Pencil className="h-3.5 w-3.5" />
                 <span>Edit</span>
               </button>
             </>
@@ -235,9 +250,18 @@ export function MessageItem({
   return (
     <article
       aria-label="Assistant response"
-      aria-live={isThisStreaming ? 'polite' : 'off'}
+      aria-live="off"
       className="group flex flex-col items-start"
     >
+      <span className="sr-only" aria-live="polite">
+        {isThisStreaming
+          ? 'Generating local response'
+          : node.status === 'complete'
+            ? 'Response complete'
+            : node.status === 'interrupted'
+              ? 'Response interrupted'
+              : ''}
+      </span>
       {/* Thinking block */}
       {isThisStreaming || hasThinking ? (
         <div className="mb-3 w-full">
@@ -247,27 +271,35 @@ export function MessageItem({
             onClick={() =>
               setThinkingOverride({ forStreaming: isThisStreaming, open: !thinkingOpen })
             }
-            className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+            className="inline-flex min-h-8 items-center gap-1.5 rounded-md px-1 text-xs font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
           >
             <ChevronDown
-              className={`h-3.5 w-3.5 transition-transform ${
+              className={`h-3.5 w-3.5 transition-transform duration-150 ${
                 thinkingOpen ? 'rotate-0' : '-rotate-90'
               }`}
             />
             <span className="tabular-nums">{durationLabel}</span>
           </button>
 
-          {thinkingOpen && (
-            <div className="mt-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--text-secondary)]">
-              {hasThinking ? (
-                <p className="whitespace-pre-wrap">{node.thinking}</p>
-              ) : (
-                <p className="italic text-[var(--text-muted)]">
-                  {isThisStreaming ? 'Generating reasoning trace…' : 'No reasoning for this answer.'}
-                </p>
-              )}
-            </div>
-          )}
+          <AnimatePresence initial={false}>
+            {thinkingOpen && (
+              <motion.div
+                initial={{ opacity: 0, y: -4 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -4 }}
+                transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+                className="mt-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--text-secondary)]"
+              >
+                {hasThinking ? (
+                  <p className="whitespace-pre-wrap">{node.thinking}</p>
+                ) : (
+                  <p className="italic text-[var(--text-muted)]">
+                    {isThisStreaming ? 'Generating reasoning trace…' : 'No reasoning for this answer.'}
+                  </p>
+                )}
+              </motion.div>
+            )}
+          </AnimatePresence>
         </div>
       ) : node.status === 'complete' ? (
         <p className="mb-2 text-xs text-[var(--text-muted)]">No reasoning for this answer</p>
@@ -330,7 +362,7 @@ export function MessageItem({
           type="button"
           onClick={handleCopy}
           aria-label="Copy response"
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]"
+          className="inline-flex min-h-8 items-center gap-1 rounded-md px-2 py-1 hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
         >
           {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
           <span>{copied ? 'Copied' : 'Copy'}</span>
@@ -341,7 +373,7 @@ export function MessageItem({
           disabled={isGenerating}
           onClick={() => void regenerateAssistantNode(node.id)}
           aria-label="Regenerate response"
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] disabled:opacity-40"
+          className="inline-flex min-h-8 items-center gap-1 rounded-md px-2 py-1 hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
         >
           <RotateCcw className="h-3.5 w-3.5" />
           <span>Regenerate</span>

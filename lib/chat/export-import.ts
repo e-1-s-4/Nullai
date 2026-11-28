@@ -191,10 +191,20 @@ export function parseAndValidateJsonImport(
   for (const n of bundle.nodes) visit(n.id);
 
   for (const conv of bundle.conversations) {
+    const rootSet = new Set<string>();
     for (const rid of conv.rootNodeIds) {
       const rn = nodeMap.get(rid);
       if (!rn || rn.conversationId !== conv.id || rn.parentId !== null) {
         throw new Error(`Invalid rootNodeId ${rid} in conversation ${conv.id}`);
+      }
+      if (rootSet.has(rid)) {
+        throw new Error(`Duplicate rootNodeId ${rid} in conversation ${conv.id}`);
+      }
+      rootSet.add(rid);
+    }
+    for (const n of bundle.nodes) {
+      if (n.conversationId === conv.id && n.parentId === null && !rootSet.has(n.id)) {
+        throw new Error(`Orphan root node ${n.id} is not listed in conversation ${conv.id} rootNodeIds`);
       }
     }
     if (conv.activeLeafId !== null) {
@@ -408,11 +418,12 @@ export function importMarkdownAsLinearConversation(
     parentId = nid;
   });
 
-  // Ensure every node reflects updated childIds
+  // Ensure every node reflects updated childIds and title stays within schema bounds (<= 300)
   const finalNodes = outNodes.map((n) => nodesById[n.id]);
-  if (title !== 'Imported conversation') {
-    conv.title = title;
-  }
+  const resolvedTitle = (
+    title !== 'Imported conversation' ? title : deriveLocalTitle(turns[0].answer)
+  ).slice(0, 300);
+  conv.title = resolvedTitle;
 
   return { conversation: conv, nodes: finalNodes };
 }

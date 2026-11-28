@@ -37,12 +37,12 @@
 
 | Requirement | Status | Evidence |
 |---|---|---|
-| Experimental multi-turn opt-in (count N individual messages, exclude prior `<think>`, drop oldest over `2048` budget) | **VERIFIED** | `npm test` (`tests/prompt-and-stream.test.ts`) + Chromium multi-turn E2E. |
-| Local full-text search (`MiniSearch`, `Ctrl/Cmd+K`, snippet highlights, keyboard navigation) | **VERIFIED** | `npm test` (`tests/export-import-search.test.ts`) + Chromium `Ctrl+K` `ArrowDown` + `Enter` selection verification. |
-| JSON export/import (`zod` schema, prototype-pollution, tree-map & cycle rejection, ID collision remapping) & Markdown export/import | **VERIFIED** | `npm test` (`tests/export-import-search.test.ts`) + Chromium JSON import & Markdown export checks. |
-| Settings, Light/Dark/System themes, Accent colors, Font sizes, Conversation Pinning, Keyboard Focus Management | **VERIFIED** | Chromium Settings focus trap/restoration + Dark/Emerald theme toggle + mobile drawer `Escape` close. |
-| Offline PWA (`public/sw.js`, `manifest.json`, bundled fonts/KaTeX/highlight.js) | **VERIFIED** | `public/sw.js` (`null-ai-shell-v3`) precaches shell + maskable icon + `/404.html`; offline reload & offline `/diagnostics` & `/about` verified in earlier E2E on static `out/`. |
+| Experimental multi-turn opt-in (count N individual messages, exclude prior `<think>`, drop oldest over `2048` budget, clamp oversized system prompts) | **VERIFIED** | `npm test` (`tests/prompt-and-stream.test.ts` — 7/7) + Chromium multi-turn E2E. |
+| Local full-text search (`MiniSearch`, `Ctrl/Cmd+K`, WAI-ARIA combobox/listbox, snippet highlights, keyboard navigation) | **VERIFIED** | `npm test` (`tests/export-import-search.test.ts`) + Chromium `Ctrl+K` combobox/option selection verification. |
+| JSON export/import (`zod` schema, prototype-pollution, tree-map/orphan-root & cycle rejection, ID collision remapping) & Markdown export/import | **VERIFIED** | `npm test` (`tests/export-import-search.test.ts` — 5/5) + Chromium JSON import & Markdown export checks. |
+| Settings, Light/Dark/System themes, Accent colors, Font sizes, Conversation Pinning & Inline Rename, Keyboard Focus Management | **VERIFIED** | Chromium Settings focus trap/restoration + Dark/Emerald theme toggle + Sidebar inline rename + mobile drawer close. |
+| Offline PWA (`public/sw.js`, `manifest.json`, bundled fonts/KaTeX/highlight.js) | **VERIFIED** | `public/sw.js` (`null-ai-shell-v4`) precaches 37 shell assets including `/index.html`, `/diagnostics.html`, `/about.html`, and `/404.html`; offline `/diagnostics` load verified in headless Chromium against static `out/` on `127.0.0.1:4173`. |
 | SW waiting-update banner (`Update available, reload`) under multi-version Service Worker deployment | **UNVERIFIED** | Implemented in `components/ChatWorkspace.tsx` (`controllerchange` + `SKIP_WAITING`); not triggered live via two sequential SW script versions in E2E. |
 | `Clear model cache` & `Delete all data` reset | **VERIFIED** | `app-store.ts` clears OPFS, IndexedDB, localStorage & SW shell caches cleanly back to First-Run Screen. |
-| Diagnostics UI (`/diagnostics`, desktop & `"WebGPU only"` rejection) | **VERIFIED** | Chromium desktop check (`"No WebGPU adapter found."` fail-fast without downloading weights). |
-| Production Static Build, Lint & Unit Suite | **VERIFIED** | `npm run build` (`compile_applet`), `npm run lint` (`lint_applet`), and `npm test` (18/18 tests) after final edit. |
+| Diagnostics UI (`/diagnostics`, desktop & `"WebGPU only"` rejection) | **VERIFIED** | Chromium desktop check (`"No WebGPU adapter found."` fail-fast without downloading weights) and static `/diagnostics.html` `200 OK`. |
+| Production Static Build, Lint, Typecheck & Unit Suite | **VERIFIED** | `npm run build` (`compile_applet` with `NODE_ENV=production`), `npm run lint` (`lint_applet`), `npx tsc --noEmit`, and `npm test` (20/20 tests) passing after final edit. |

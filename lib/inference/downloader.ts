@@ -10,13 +10,19 @@ import type { LoadProgress } from './types';
 const CHUNK_HASH_BYTES = 4 * 1024 * 1024;
 const MAX_RETRIES = 4;
 
-async function hashOpfsFile(handle: FileSystemSyncAccessHandle): Promise<string> {
+async function hashOpfsFile(
+  handle: FileSystemSyncAccessHandle,
+  signal: AbortSignal
+): Promise<string> {
   const hasher = await createSHA256();
   hasher.init();
   const size = handle.getSize();
   const buf = new Uint8Array(Math.min(CHUNK_HASH_BYTES, Math.max(1, size)));
   let offset = 0;
   while (offset < size) {
+    if (signal.aborted) {
+      throw new Error('Download aborted');
+    }
     const toRead = Math.min(buf.byteLength, size - offset);
     const slice = buf.subarray(0, toRead);
     const n = handle.read(slice, { at: offset });
@@ -73,7 +79,7 @@ async function downloadSingleFileWithResume(
           totalBytes: totalManifestBytes,
           message: `Verifying cached ${spec.path}…`,
         });
-        const digest = await hashOpfsFile(access);
+        const digest = await hashOpfsFile(access, signal);
         if (digest === spec.sha256) {
           return;
         }
@@ -125,12 +131,12 @@ async function downloadSingleFileWithResume(
 
         const resp = await fetch(spec.url, { headers, signal });
         if (resp.status === 416 && downloaded > 0) {
-          // Stale or mismatched partial byte offset; reset cleanly from 0 and retry
+          // Stale or mismatched partial byte offset; reset cleanly from 0 and retry immediately
           access.truncate(0);
           access.flush();
           downloaded = 0;
           lastSampleBytes = 0;
-          throw new Error(`HTTP 416 Range Not Satisfiable for ${spec.path}; restarting cleanly`);
+          continue;
         }
         if (!resp.ok && resp.status !== 206) {
           throw new HttpStatusError(resp.status, `HTTP ${resp.status} downloading ${spec.path}`);
@@ -147,6 +153,12 @@ async function downloadSingleFileWithResume(
         const reader = resp.body?.getReader();
         if (!reader) {
           const ab = new Uint8Array(await resp.arrayBuffer());
+          if (downloaded + ab.byteLength > spec.sizeBytes) {
+            access.truncate(0);
+            throw new Error(
+              `Downloaded payload exceeds expected size for ${spec.path} (${downloaded + ab.byteLength} > ${spec.sizeBytes})`
+            );
+          }
           access.write(ab, { at: downloaded });
           downloaded += ab.byteLength;
         } else {
@@ -158,6 +170,13 @@ async function downloadSingleFileWithResume(
             const { done, value } = await reader.read();
             if (done) break;
             if (value && value.byteLength > 0) {
+              if (downloaded + value.byteLength > spec.sizeBytes) {
+                await reader.cancel().catch(() => {});
+                access.truncate(0);
+                throw new Error(
+                  `Downloaded stream exceeds expected size for ${spec.path} (${downloaded + value.byteLength} > ${spec.sizeBytes})`
+                );
+              }
               access.write(value, { at: downloaded });
               downloaded += value.byteLength;
 
@@ -228,7 +247,7 @@ async function downloadSingleFileWithResume(
       );
     }
 
-    const digest = await hashOpfsFile(access);
+    const digest = await hashOpfsFile(access, signal);
     if (digest !== spec.sha256) {
       access.truncate(0);
       throw new Error(

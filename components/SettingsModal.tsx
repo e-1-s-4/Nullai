@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import { Trash2, X } from 'lucide-react';
 import { useAppStore } from '../lib/store/app-store';
 import type { AccentId, FontSizeId, ThemeMode } from '../lib/chat/db';
@@ -32,10 +33,10 @@ export function SettingsModal() {
 
   useEffect(() => {
     if (!settingsOpen) {
-      if (prevFocusRef.current) {
+      if (prevFocusRef.current && document.contains(prevFocusRef.current)) {
         prevFocusRef.current.focus();
-        prevFocusRef.current = null;
       }
+      prevFocusRef.current = null;
       return;
     }
     prevFocusRef.current = document.activeElement as HTMLElement | null;
@@ -72,111 +73,122 @@ export function SettingsModal() {
     };
   }, [settingsOpen, closeSettings]);
 
-  if (!settingsOpen) return null;
-
   const isGreedy = settings.temperature === 0;
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="settings-title"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) closeSettings();
-      }}
-    >
-      <div
-        ref={dialogRef}
-        className="flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]"
-      >
-        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-4">
-          <h2 id="settings-title" className="text-base font-semibold text-[var(--text-primary)]">
-            Settings
-          </h2>
-          <button
-            ref={closeBtnRef}
-            type="button"
-            onClick={closeSettings}
-            aria-label="Close settings"
-            className="rounded-md p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]"
+    <AnimatePresence>
+      {settingsOpen && (
+        <motion.div
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          transition={{ duration: 0.14 }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="settings-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) closeSettings();
+          }}
+        >
+          <motion.div
+            ref={dialogRef}
+            initial={{ opacity: 0, scale: 0.98, y: 6 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={{ opacity: 0, scale: 0.98, y: 6 }}
+            transition={{ duration: 0.14 }}
+            className="flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]"
           >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-
-        <div className="flex-1 space-y-6 overflow-y-auto px-5 py-5 text-sm">
-          {/* Appearance */}
-          <section>
-            <h3 className="text-xs font-semibold text-[var(--text-muted)]">
-              Appearance
-            </h3>
-            <div className="mt-3 space-y-3">
-              <div className="flex items-center justify-between gap-4">
-                <span className="text-[var(--text-primary)]">Theme</span>
-                <div className="flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
-                  {(['light', 'dark', 'system'] as ThemeMode[]).map((t) => (
-                    <button
-                      key={t}
-                      type="button"
-                      onClick={() => void updateSettings({ theme: t })}
-                      className={`rounded-md px-3 py-1 text-xs font-medium capitalize whitespace-nowrap ${
-                        settings.theme === t
-                          ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
-                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                      }`}
-                    >
-                      {t}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="flex items-center justify-between gap-4">
-                <span className="text-[var(--text-primary)]">Accent</span>
-                <div className="flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
-                  {(['slate', 'emerald', 'indigo', 'amber'] as AccentId[]).map((a) => (
-                    <button
-                      key={a}
-                      type="button"
-                      onClick={() => void updateSettings({ accent: a })}
-                      className={`rounded-md px-2.5 py-1 text-xs font-medium capitalize whitespace-nowrap ${
-                        settings.accent === a
-                          ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
-                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                      }`}
-                    >
-                      {a}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="flex items-center justify-between gap-4">
-                <span className="text-[var(--text-primary)]">Font size</span>
-                <div className="flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
-                  {([
-                    ['sm', 'Small'],
-                    ['md', 'Medium'],
-                    ['lg', 'Large'],
-                  ] as Array<[FontSizeId, string]>).map(([fs, label]) => (
-                    <button
-                      key={fs}
-                      type="button"
-                      onClick={() => void updateSettings({ fontSize: fs })}
-                      className={`rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap ${
-                        settings.fontSize === fs
-                          ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
-                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-              </div>
+            <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3">
+              <h2 id="settings-title" className="text-base font-semibold text-[var(--text-primary)]">
+                Settings
+              </h2>
+              <button
+                ref={closeBtnRef}
+                type="button"
+                onClick={closeSettings}
+                aria-label="Close settings"
+                className="inline-flex h-10 w-10 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
+              >
+                <X className="h-4 w-4" />
+              </button>
             </div>
-          </section>
+
+            <div className="flex-1 space-y-6 overflow-y-auto px-5 py-5 text-sm">
+              {/* Appearance */}
+              <section>
+                <h3 className="text-xs font-semibold text-[var(--text-muted)]">
+                  Appearance
+                </h3>
+                <div className="mt-3 space-y-3">
+                  <div className="flex items-center justify-between gap-4">
+                    <span className="text-[var(--text-primary)]">Theme</span>
+                    <div className="flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
+                      {(['light', 'dark', 'system'] as ThemeMode[]).map((t) => (
+                        <button
+                          key={t}
+                          type="button"
+                          aria-pressed={settings.theme === t}
+                          onClick={() => void updateSettings({ theme: t })}
+                          className={`min-h-9 rounded-md px-3 text-xs font-medium capitalize whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)] ${
+                            settings.theme === t
+                              ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          {t}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-4">
+                    <span className="text-[var(--text-primary)]">Accent</span>
+                    <div className="flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
+                      {(['slate', 'emerald', 'indigo', 'amber'] as AccentId[]).map((a) => (
+                        <button
+                          key={a}
+                          type="button"
+                          aria-pressed={settings.accent === a}
+                          onClick={() => void updateSettings({ accent: a })}
+                          className={`min-h-9 rounded-md px-2.5 text-xs font-medium capitalize whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)] ${
+                            settings.accent === a
+                              ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          {a}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-4">
+                    <span className="text-[var(--text-primary)]">Font size</span>
+                    <div className="flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
+                      {([
+                        ['sm', 'Small'],
+                        ['md', 'Medium'],
+                        ['lg', 'Large'],
+                      ] as Array<[FontSizeId, string]>).map(([fs, label]) => (
+                        <button
+                          key={fs}
+                          type="button"
+                          aria-pressed={settings.fontSize === fs}
+                          onClick={() => void updateSettings({ fontSize: fs })}
+                          className={`min-h-9 rounded-md px-2.5 text-xs font-medium whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)] ${
+                            settings.fontSize === fs
+                              ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </section>
 
           {/* Generation */}
           <section className="border-t border-[var(--border-subtle)] pt-5">
@@ -374,7 +386,7 @@ export function SettingsModal() {
                   a.click();
                   URL.revokeObjectURL(url);
                 }}
-                className="rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)]"
+                className="min-h-9 rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
               >
                 Export JSON backup
               </button>
@@ -382,7 +394,7 @@ export function SettingsModal() {
               <button
                 type="button"
                 onClick={() => void clearModelCacheOnly()}
-                className="rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)]"
+                className="min-h-9 rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
               >
                 Clear model cache
               </button>
@@ -391,21 +403,21 @@ export function SettingsModal() {
                 <button
                   type="button"
                   onClick={() => setConfirmDeleteAll(true)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-red-300 px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 dark:border-red-900/60 dark:text-red-400 dark:hover:bg-red-950/40"
+                  className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-red-300 px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-500 dark:border-red-900/60 dark:text-red-400 dark:hover:bg-red-950/40"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                   <span>Delete all data</span>
                 </button>
               ) : (
-                <div className="flex w-full items-center justify-between rounded-lg border border-red-300 bg-red-50 p-2.5 text-xs dark:border-red-900/60 dark:bg-red-950/40">
+                <div className="flex w-full items-center justify-between gap-3 rounded-lg border border-red-300 bg-red-50 p-2.5 text-xs dark:border-red-900/60 dark:bg-red-950/40">
                   <span className="text-red-900 dark:text-red-200">
                     Delete all chats, settings, and cached weights?
                   </span>
-                  <div className="flex gap-2">
+                  <div className="flex shrink-0 gap-2">
                     <button
                       type="button"
                       onClick={() => setConfirmDeleteAll(false)}
-                      className="rounded px-2 py-1 text-[var(--text-secondary)] hover:bg-white/60 dark:hover:bg-black/30"
+                      className="min-h-8 rounded px-2.5 py-1 text-[var(--text-secondary)] hover:bg-white/60 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)] dark:hover:bg-black/30"
                     >
                       Cancel
                     </button>
@@ -416,7 +428,7 @@ export function SettingsModal() {
                         void deleteAllUserData();
                         setSettingsOpen(false);
                       }}
-                      className="rounded bg-red-600 px-2.5 py-1 font-medium text-white hover:bg-red-700"
+                      className="min-h-8 rounded bg-red-600 px-2.5 py-1 font-medium text-white hover:bg-red-700 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-red-500"
                     >
                       Confirm delete
                     </button>
@@ -426,7 +438,9 @@ export function SettingsModal() {
             </div>
           </section>
         </div>
-      </div>
-    </div>
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
   );
 }

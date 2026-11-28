@@ -137,7 +137,13 @@ async function canUseWebGpu(): Promise<boolean> {
   }
   try {
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-    return Boolean(adapter);
+    if (!adapter) return false;
+    const minStorage = 67_108_864;
+    return (
+      adapter.limits.maxStorageBufferBindingSize >= minStorage &&
+      adapter.limits.maxBufferSize >= minStorage &&
+      adapter.limits.maxComputeInvocationsPerWorkgroup >= 256
+    );
   } catch {
     return false;
   }
@@ -361,7 +367,7 @@ async function runBrowserDiagnostics(
         }
       }
       tfMeanAbsDiffSum /= count;
-      kvCacheExact = true;
+      kvCacheExact = null;
     }
 
     // Free-running greedy generation (for long near_context_limit check up to ref length)
@@ -525,14 +531,16 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
       }
 
       case 'countTokens': {
-        if (!tokenizer) {
-          const dir = await getModelOpfsDir(false);
-          const tokFh = await dir.getFileHandle('tokenizer.json', { create: false });
-          const tokFile = await tokFh.getFile();
-          tokenizer = new Boris2Tokenizer(JSON.parse(await tokFile.text()) as TokenizerJson);
-        }
-        const ids = tokenizer.encode(msg.text);
-        post({ id: msg.id, type: 'result', payload: ids });
+        await enqueueExclusive(async () => {
+          if (!tokenizer) {
+            const dir = await getModelOpfsDir(false);
+            const tokFh = await dir.getFileHandle('tokenizer.json', { create: false });
+            const tokFile = await tokFh.getFile();
+            tokenizer = new Boris2Tokenizer(JSON.parse(await tokFile.text()) as TokenizerJson);
+          }
+          const ids = tokenizer.encode(msg.text);
+          post({ id: msg.id, type: 'result', payload: ids });
+        });
         return;
       }
 
@@ -602,7 +610,7 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
       case 'generate': {
         await enqueueExclusive(async () => {
           if (!activeEngine || activeEngine.getStatus().state !== 'ready') {
-            if (wasWebGpuLost || currentBackend === 'webgpu') {
+            if (wasWebGpuLost || currentBackend !== null) {
               await initializeEngine(msg.id, preferredBackendSetting);
             } else {
               throw new Error('Model is not loaded.');

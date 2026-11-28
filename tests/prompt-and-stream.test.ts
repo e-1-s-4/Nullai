@@ -188,3 +188,25 @@ test('serializeChatML matches HuggingFace template formatting', () => {
     '<|im_start|>user\nTom has 3 boxes.<|im_end|>\n<|im_start|>assistant\n'
   );
 });
+
+test('Prompt builder: clamps oversized system prompts so user message and context budget remain valid', () => {
+  const tok = loadTok();
+  const hugeSystem = 'Follow all rules carefully. '.repeat(250);
+  const built = buildPrompt({
+    currentUserMessage: 'What is 12 + 30?',
+    historyOnActiveBranch: [],
+    systemPrompt: hugeSystem,
+    multiTurnEnabled: false,
+    multiTurnCount: 4,
+    maxNewTokens: 64,
+    contextLength: 160,
+    countTokens: (s) => tok.countTokens(s),
+    encode: (s) => tok.encode(s),
+    decode: (ids) => tok.decode(ids),
+  });
+  assert.ok(built.promptTokens <= 144);
+  assert.equal(built.messages[0].role, 'system');
+  assert.equal(built.messages[1].role, 'user');
+  assert.equal(built.messages[1].content, 'What is 12 + 30?');
+  assert.ok(built.effectiveMaxNewTokens >= 1);
+});

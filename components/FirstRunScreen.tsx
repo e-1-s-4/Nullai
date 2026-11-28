@@ -19,6 +19,7 @@ export function FirstRunScreen() {
     multiTabConflict,
     downloadAndStart,
     loadCachedModel,
+    clearModelCacheOnly,
     abortLoadOrGeneration,
     setSettingsOpen,
   } = useAppStore();
@@ -36,13 +37,13 @@ export function FirstRunScreen() {
   };
 
   return (
-    <div className="mx-auto flex w-full max-w-[640px] flex-col justify-center px-6 py-12">
+    <div className="mx-auto flex w-full max-w-[640px] flex-col justify-center px-5 py-10 sm:px-6 sm:py-12">
       <div className="mb-8 flex items-center gap-3">
         <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)]">
           <NullMark className="h-5 w-5" />
         </div>
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-[var(--text-primary)]">
+          <h1 className="text-2xl font-semibold tracking-tight text-balance text-[var(--text-primary)]">
             Null AI
           </h1>
           <p className="text-sm text-[var(--text-secondary)]">
@@ -52,7 +53,7 @@ export function FirstRunScreen() {
       </div>
 
       <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6">
-        <h2 className="text-base font-semibold text-[var(--text-primary)]">
+        <h2 className="text-base font-semibold text-balance text-[var(--text-primary)]">
           Local reasoning with Boris-2-Think
         </h2>
         <p className="mt-2 text-sm leading-relaxed text-[var(--text-secondary)]">
@@ -73,7 +74,7 @@ export function FirstRunScreen() {
             <dt className="text-xs text-[var(--text-muted)]">Precision</dt>
             <dd className="mt-0.5 font-medium text-[var(--text-primary)]">FP32 (exact)</dd>
           </div>
-          <div>
+          <div className="col-span-2 sm:col-span-1">
             <dt className="text-xs text-[var(--text-muted)]">Detected runtime</dt>
             <dd className="mt-0.5 font-medium text-[var(--text-primary)]">
               {capabilities?.hasWebGpu
@@ -186,26 +187,51 @@ export function FirstRunScreen() {
 
         <div className="mt-6 flex flex-wrap items-center gap-3">
           {!isDownloadingOrLoading ? (
-            <button
-              type="button"
-              onClick={() => (modelCached ? loadCachedModel('auto') : downloadAndStart('auto'))}
-              disabled={capabilities ? !capabilities.opfsSupported : false}
-              className="inline-flex min-h-[42px] items-center gap-2 rounded-lg bg-[var(--accent)] px-5 py-2.5 text-sm font-medium text-[var(--accent-fg)] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] whitespace-nowrap"
-            >
-              <Download className="h-4 w-4" />
-              <span>
-                {modelCached
-                  ? 'Load cached model'
-                  : partialCacheBytes > 0
-                    ? 'Resume download and start'
-                    : 'Download and start'}
-              </span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => (modelCached ? loadCachedModel('auto') : downloadAndStart('auto'))}
+                disabled={capabilities ? !capabilities.opfsSupported : false}
+                className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-[var(--accent)] px-5 py-2.5 text-sm font-medium text-[var(--accent-fg)] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] whitespace-nowrap"
+              >
+                <Download className="h-4 w-4" />
+                <span>
+                  {modelCached
+                    ? 'Load cached model'
+                    : partialCacheBytes > 0
+                      ? 'Resume download and start'
+                      : 'Download and start'}
+                </span>
+              </button>
+
+              {capabilities?.hasWebGpu && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    modelCached ? loadCachedModel('wasm-cpu') : downloadAndStart('wasm-cpu')
+                  }
+                  disabled={!capabilities.opfsSupported}
+                  className="inline-flex min-h-[44px] items-center rounded-lg border border-[var(--border-subtle)] px-4 py-2 text-sm font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] whitespace-nowrap"
+                >
+                  Use CPU / WASM
+                </button>
+              )}
+
+              {cacheCorruptOrIncomplete && (
+                <button
+                  type="button"
+                  onClick={() => void clearModelCacheOnly()}
+                  className="inline-flex min-h-[44px] items-center rounded-lg border border-[var(--border-subtle)] px-4 py-2 text-sm font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] whitespace-nowrap"
+                >
+                  Clear incomplete cache
+                </button>
+              )}
+            </>
           ) : (
             <button
               type="button"
               onClick={() => abortLoadOrGeneration()}
-              className="inline-flex min-h-[42px] items-center gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-4 py-2 text-sm font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] whitespace-nowrap"
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-4 py-2 text-sm font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] whitespace-nowrap"
             >
               <X className="h-4 w-4" />
               <span>Cancel</span>
@@ -215,7 +241,7 @@ export function FirstRunScreen() {
           <button
             type="button"
             onClick={() => setSettingsOpen(true)}
-            className="inline-flex min-h-[42px] items-center rounded-lg border border-[var(--border-subtle)] px-4 py-2 text-sm font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] whitespace-nowrap"
+            className="inline-flex min-h-[44px] items-center rounded-lg border border-[var(--border-subtle)] px-4 py-2 text-sm font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] whitespace-nowrap"
           >
             Settings
           </button>

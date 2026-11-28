@@ -107,7 +107,7 @@ export default function DiagnosticsPage() {
             <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
               <Link
                 href="/"
-                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                className="inline-flex min-h-10 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-1.5 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
               >
                 <ArrowLeft className="h-4 w-4" />
                 <span className="hidden sm:inline">Back to chat</span>
@@ -123,7 +123,7 @@ export default function DiagnosticsPage() {
             </div>
             <Link
               href="/about"
-              className="shrink-0 whitespace-nowrap text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              className="inline-flex min-h-10 shrink-0 items-center whitespace-nowrap rounded-md px-2 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
             >
               <span className="hidden sm:inline">About &amp; Privacy</span>
               <span className="sm:hidden">About</span>
@@ -176,7 +176,7 @@ export default function DiagnosticsPage() {
                   value={selectedBackend}
                   onChange={(e) => setSelectedBackend(e.target.value as 'auto' | BackendKind)}
                   disabled={running || isDownloadingOrLoading}
-                  className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                  className="min-h-10 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
                 >
                   <option value="auto">Auto (WebGPU preferred)</option>
                   <option value="webgpu">WebGPU only</option>
@@ -188,7 +188,7 @@ export default function DiagnosticsPage() {
                 type="button"
                 disabled={running || isDownloadingOrLoading}
                 onClick={() => void handleRunDiagnostics()}
-                className="inline-flex items-center gap-2 rounded-lg bg-[var(--accent)] px-4 py-2 text-xs font-medium text-[var(--accent-fg)] hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                className="inline-flex min-h-10 items-center gap-2 rounded-lg bg-[var(--accent)] px-4 py-2 text-xs font-medium text-[var(--accent-fg)] hover:bg-[var(--accent-hover)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] disabled:opacity-50"
               >
                 <Play className="h-3.5 w-3.5" />
                 <span>
@@ -204,7 +204,7 @@ export default function DiagnosticsPage() {
                 <button
                   type="button"
                   onClick={() => void handleCopyReport()}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)]"
+                  className="inline-flex min-h-10 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
                 >
                   {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
                   <span>{copied ? 'Report copied' : 'Copy JSON report'}</span>

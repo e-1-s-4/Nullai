@@ -83,6 +83,15 @@ export function getDb(): Promise<IDBPDatabase<NullAiDbSchema>> {
       upgrade(db, oldVersion) {
         migrateNullAiDb(db, oldVersion);
       },
+      blocking() {
+        dbPromise = null;
+      },
+      terminated() {
+        dbPromise = null;
+      },
+    }).catch((err) => {
+      dbPromise = null;
+      throw err;
     });
   }
   return dbPromise;

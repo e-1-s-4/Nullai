@@ -94,10 +94,11 @@ Deploy the generated `out/` directory to any static host:
 
 ## Testing & Verification
 
-### Lint & Type/Build Verification
+### Lint, Typecheck & Build Verification
 
 ```bash
 npm run lint
+npx tsc --noEmit
 npm run build
 ```
 
@@ -107,7 +108,7 @@ npm run build
 npm test
 ```
 
-Runs all 7 unit test suites (`tests/db-migration.test.ts`, `tests/tokenizer.test.ts`, `tests/wasm-gemv.test.ts`, `tests/prompt-and-stream.test.ts`, `tests/tree.test.ts`, `tests/export-import-search.test.ts`, and `tests/sampling.test.ts`).
+Runs all 7 unit test suites (`20` tests across `tests/db-migration.test.ts`, `tests/tokenizer.test.ts`, `tests/wasm-gemv.test.ts`, `tests/prompt-and-stream.test.ts`, `tests/tree.test.ts`, `tests/export-import-search.test.ts`, and `tests/sampling.test.ts`).
 
 ### PyTorch FP32 Reference Parity Suite (Gate G2)
 Downloads the pinned model files into `.cache/boris2/` (verified against SHA-256) and validates teacher-forced logits, full-vocab logits, greedy token output, stop strings, context-limit behavior, and abort handling against reference fixtures in `fixtures/`:

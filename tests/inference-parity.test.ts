@@ -147,7 +147,7 @@ test('Gate G2: Boris2CpuEngine matches PyTorch FP32 reference across all 12 fixt
       );
     } else {
       // Long near-context-limit prompt: single batched prefill + full greedy generation
-      let capturedPrefillLogits: Float32Array | null = null;
+      const prefillCapture: { logits: Float32Array | null } = { logits: null };
       gen = await engine.generate(
         {
           promptIds: p.prompt_ids,
@@ -159,11 +159,11 @@ test('Gate G2: Boris2CpuEngine matches PyTorch FP32 reference across all 12 fixt
         },
         () => {},
         (logits) => {
-          capturedPrefillLogits = new Float32Array(logits);
+          prefillCapture.logits = new Float32Array(logits);
         }
       );
-      assert.ok(capturedPrefillLogits, `Missing prefill logits on ${p.id}`);
-      const lastLogits = capturedPrefillLogits!;
+      const lastLogits = prefillCapture.logits;
+      assert.ok(lastLogits, `Missing prefill logits on ${p.id}`);
       totalPos = 1;
       const refTop20 = p.teacher_forced_top20[p.prompt_ids.length - 1];
       for (const [tid, refVal] of refTop20) {

@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
-    "build": "next build",
+    "build": "NODE_ENV=production next build",
     "start": "node server.mjs",
     "lint": "eslint .",
     "test": "tsx --test tests/db-migration.test.ts tests/tokenizer.test.ts tests/wasm-gemv.test.ts tests/prompt-and-stream.test.ts tests/tree.test.ts tests/export-import-search.test.ts tests/sampling.test.ts",

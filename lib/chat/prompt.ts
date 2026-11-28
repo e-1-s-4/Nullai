@@ -82,7 +82,7 @@ export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
   let templateMarkersNeutralized = false;
 
   const cleanSystem = opts.systemPrompt?.trim() ?? '';
-  const sysMsg: ChatTurnMessage | null = cleanSystem
+  let sysMsg: ChatTurnMessage | null = cleanSystem
     ? (() => {
         const res = neutralizeTemplateMarkers(cleanSystem);
         if (res.neutralized) templateMarkersNeutralized = true;
@@ -93,6 +93,46 @@ export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
   const userNeutral = neutralizeTemplateMarkers(opts.currentUserMessage.trim());
   if (userNeutral.neutralized) templateMarkersNeutralized = true;
   let currentMsg: ChatTurnMessage = { role: 'user', content: userNeutral.text };
+
+  const hardPromptLimit = Math.max(16, ctxLen - 16);
+  if (sysMsg) {
+    const sysReserveLimit = Math.max(16, Math.floor(hardPromptLimit * 0.5));
+    const sysOnlyTokens = opts.countTokens(
+      serializeChatML([sysMsg, { role: 'user', content: '' }], true)
+    );
+    if (sysOnlyTokens > sysReserveLimit) {
+      if (opts.encode && opts.decode) {
+        const overhead = opts.countTokens(
+          serializeChatML([{ role: 'system', content: '' }, { role: 'user', content: '' }], true)
+        );
+        const allowedSys = Math.max(8, sysReserveLimit - overhead - 4);
+        const sysIds = opts.encode(sysMsg.content);
+        const clippedSys = opts.decode(sysIds.slice(0, allowedSys)).trimEnd();
+        sysMsg = { role: 'system', content: `${clippedSys}…` };
+      } else {
+        let lo = 1;
+        let hi = sysMsg.content.length;
+        let best = sysMsg.content.slice(0, 32);
+        while (lo <= hi) {
+          const mid = (lo + hi) >>> 1;
+          const candidateSys = {
+            role: 'system' as const,
+            content: `${sysMsg.content.slice(0, mid)}…`,
+          };
+          const t = opts.countTokens(
+            serializeChatML([candidateSys, { role: 'user', content: '' }], true)
+          );
+          if (t <= sysReserveLimit) {
+            best = candidateSys.content;
+            lo = mid + 1;
+          } else {
+            hi = mid - 1;
+          }
+        }
+        sysMsg = { role: 'system', content: best };
+      }
+    }
+  }
 
   // Experimental multi-turn: disabled state ignores stored count
   const prevLimit = opts.multiTurnEnabled ? Math.max(0, Math.floor(opts.multiTurnCount)) : 0;
@@ -136,8 +176,7 @@ export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
   let serialized = serializeChatML(messages, true);
   let promptTokens = opts.countTokens(serialized);
 
-  // If current question alone exceeds contextLength - 1 (even after dropping all history), truncate it
-  const hardPromptLimit = Math.max(16, ctxLen - 16);
+  // If current question alone exceeds hardPromptLimit (even after dropping all history), truncate it
   if (promptTokens > hardPromptLimit) {
     currentMessageTruncated = true;
     if (opts.encode && opts.decode) {

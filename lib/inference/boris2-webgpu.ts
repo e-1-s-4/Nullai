@@ -558,6 +558,17 @@ export class Boris2WebGpuEngine implements InferenceEngine {
         throw new Error('No WebGPU adapter found.');
       }
 
+      const minStorage = 67_108_864; // 64 MiB required for embed_tokens.weight
+      if (
+        adapter.limits.maxStorageBufferBindingSize < minStorage ||
+        adapter.limits.maxBufferSize < minStorage ||
+        adapter.limits.maxComputeInvocationsPerWorkgroup < 256
+      ) {
+        throw new Error(
+          `WebGPU adapter limits too low (maxStorage=${adapter.limits.maxStorageBufferBindingSize}, maxBuffer=${adapter.limits.maxBufferSize}, maxInvocations=${adapter.limits.maxComputeInvocationsPerWorkgroup}).`
+        );
+      }
+
       const info = adapter.info;
       this.adapterDetails = {
         vendor: info?.vendor,
@@ -584,8 +595,9 @@ export class Boris2WebGpuEngine implements InferenceEngine {
         },
       });
 
-      this.device.lost.then((lostInfo) => {
-        if (this.unloading || lostInfo.reason === 'destroyed') {
+      const createdDevice = this.device;
+      createdDevice.lost.then((lostInfo) => {
+        if (this.unloading || this.device !== createdDevice || lostInfo.reason === 'destroyed') {
           return;
         }
         const msg = `WebGPU device lost (${lostInfo.reason}): ${lostInfo.message}`;
@@ -1090,9 +1102,12 @@ export class Boris2WebGpuEngine implements InferenceEngine {
     if (!this.device || !this.tokenizer) {
       throw new Error('WebGPU engine not loaded');
     }
+    if (req.promptIds.length === 0) {
+      throw new Error('Cannot generate from an empty prompt.');
+    }
 
     this.aborted = false;
-    this.status = { ...this.status, state: 'generating' };
+    this.status = { ...this.status, state: 'generating', error: undefined };
 
     const tStart = performance.now();
     let ttftMs = 0;
@@ -1119,7 +1134,10 @@ export class Boris2WebGpuEngine implements InferenceEngine {
           docStart = t;
         }
         await this.stepForward(ids, t, docStart, t === req.promptIds.length - 1);
-        if ((t & 15) === 15) {
+        if ((t & 31) === 31 && this.device) {
+          await this.device.queue.onSubmittedWorkDone();
+          await new Promise((r) => setTimeout(r, 0));
+        } else if ((t & 15) === 15) {
           await new Promise((r) => setTimeout(r, 0));
         }
       }
@@ -1201,7 +1219,7 @@ export class Boris2WebGpuEngine implements InferenceEngine {
       const tps =
         generatedIds.length / Math.max(0.001, (totalMs - Math.max(0, ttftMs)) / 1000 || totalMs / 1000);
 
-      this.status = { ...this.status, state: 'ready' };
+      this.status = { ...this.status, state: 'ready', error: undefined };
 
       return {
         generatedIds,
@@ -1217,11 +1235,16 @@ export class Boris2WebGpuEngine implements InferenceEngine {
         precision: 'float32',
       };
     } catch (err) {
-      this.status = {
-        ...this.status,
-        state: 'error',
-        error: err instanceof Error ? err.message : String(err),
-      };
+      const msg = err instanceof Error ? err.message : String(err);
+      if (this.status.state !== 'error' && this.device && this.tokenizer) {
+        this.status = { ...this.status, state: 'ready', error: undefined };
+      } else {
+        this.status = {
+          ...this.status,
+          state: 'error',
+          error: msg,
+        };
+      }
       throw err;
     }
   }

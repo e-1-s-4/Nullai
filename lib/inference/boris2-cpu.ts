@@ -1158,9 +1158,12 @@ export class Boris2CpuEngine implements InferenceEngine {
     if (!this.ctx || !this.tokenizer) {
       throw new Error('Engine not loaded');
     }
+    if (req.promptIds.length === 0) {
+      throw new Error('Cannot generate from an empty prompt.');
+    }
 
     this.aborted = false;
-    this.status = { ...this.status, state: 'generating' };
+    this.status = { ...this.status, state: 'generating', error: undefined };
 
     const tStart = performance.now();
     let ttftMs = 0;
@@ -1182,7 +1185,7 @@ export class Boris2CpuEngine implements InferenceEngine {
       let lastLogits: Float32Array = new Float32Array(0);
       if (this.aborted) {
         finishReason = 'abort';
-      } else if (req.promptIds.length > 0) {
+      } else {
         const prefillRes = await forwardPrefillBatchAsync(
           this.ctx,
           cache,
@@ -1289,7 +1292,7 @@ export class Boris2CpuEngine implements InferenceEngine {
       const tps =
         generatedIds.length / Math.max(0.001, (totalMs - Math.max(0, ttftMs)) / 1000 || totalMs / 1000);
 
-      this.status = { ...this.status, state: 'ready' };
+      this.status = { ...this.status, state: 'ready', error: undefined };
 
       return {
         generatedIds,
@@ -1305,11 +1308,13 @@ export class Boris2CpuEngine implements InferenceEngine {
         precision: 'float32',
       };
     } catch (err) {
-      this.status = {
-        ...this.status,
-        state: 'error',
-        error: err instanceof Error ? err.message : String(err),
-      };
+      const msg = err instanceof Error ? err.message : String(err);
+      if (this.ctx && this.tokenizer) {
+        // Keep loaded WASM runtime usable after a transient generation error
+        this.status = { ...this.status, state: 'ready', error: undefined };
+      } else {
+        this.status = { ...this.status, state: 'error', error: msg };
+      }
       throw err;
     }
   }
