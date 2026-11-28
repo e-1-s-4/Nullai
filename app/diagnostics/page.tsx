@@ -7,6 +7,7 @@ import { ThemeProvider } from '../../components/ThemeProvider';
 import { NullMark } from '../../components/NullMark';
 import { useAppStore } from '../../lib/store/app-store';
 import { inferenceClient } from '../../lib/inference/client';
+import { copyToClipboard } from '../../lib/utils';
 import type { BackendKind } from '../../lib/inference/types';
 import type {
   DiagnosticsBundle,
@@ -27,6 +28,7 @@ export default function DiagnosticsPage() {
 
   const [running, setRunning] = useState(false);
   const [progressMsg, setProgressMsg] = useState<string | null>(null);
+  const [diagPct, setDiagPct] = useState<number>(0);
   const [report, setReport] = useState<DiagnosticsReport | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -35,6 +37,7 @@ export default function DiagnosticsPage() {
   const handleRunDiagnostics = async () => {
     setError(null);
     setReport(null);
+    setDiagPct(0);
     setRunning(true);
     try {
       if (selectedBackend === 'webgpu' && capabilities && !capabilities.hasWebGpu) {
@@ -76,9 +79,15 @@ export default function DiagnosticsPage() {
       const res = await inferenceClient.runDiagnostics(
         bundle,
         fullLogitsBuf,
-        (msg) => setProgressMsg(msg)
+        (msg, completed, total) => {
+          setProgressMsg(msg);
+          if (total > 0) {
+            setDiagPct(Math.min(100, Math.round((completed / total) * 100)));
+          }
+        }
       );
       setReport(res);
+      setDiagPct(100);
       setProgressMsg(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -90,12 +99,9 @@ export default function DiagnosticsPage() {
 
   const handleCopyReport = async () => {
     if (!report) return;
-    try {
-      await navigator.clipboard.writeText(JSON.stringify(report, null, 2));
+    if (await copyToClipboard(JSON.stringify(report, null, 2))) {
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
-    } catch {
-      // ignore
     }
   };
 
@@ -213,9 +219,31 @@ export default function DiagnosticsPage() {
             </div>
 
             {(progressMsg || loadProgress?.message) && (
-              <p className="mt-3 text-xs text-[var(--text-secondary)]">
-                {progressMsg || loadProgress?.message}
-              </p>
+              <div className="mt-4 space-y-1.5">
+                <div className="flex items-center justify-between text-xs text-[var(--text-secondary)]">
+                  <span>{progressMsg || loadProgress?.message}</span>
+                  {running && diagPct > 0 && (
+                    <span className="font-mono tabular-nums text-[var(--text-muted)]">
+                      {diagPct}%
+                    </span>
+                  )}
+                </div>
+                {running && (
+                  <div
+                    role="progressbar"
+                    aria-label="Diagnostics suite progress"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={diagPct}
+                    className="h-1.5 w-full overflow-hidden rounded bg-[var(--border-subtle)]"
+                  >
+                    <div
+                      className="h-full bg-[var(--accent)] transition-all duration-150"
+                      style={{ width: `${diagPct}%` }}
+                    />
+                  </div>
+                )}
+              </div>
             )}
             {error && (
               <p role="alert" className="mt-3 text-xs text-red-600 dark:text-red-400">

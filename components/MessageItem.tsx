@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { getBranchInfo, type ChatNode } from '../lib/chat/tree';
 import { useAppStore } from '../lib/store/app-store';
+import { copyToClipboard } from '../lib/utils';
 import { MarkdownContent } from './MarkdownContent';
 
 function BranchSwitcher({
@@ -127,12 +128,9 @@ export function MessageItem({
   const handleCopy = async () => {
     const text =
       node.role === 'user' ? node.rawContent : node.answer || node.rawContent;
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyToClipboard(text)) {
       setCopied(true);
       setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // ignore
     }
   };
 
@@ -288,7 +286,7 @@ export function MessageItem({
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -4 }}
                 transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
-                className="mt-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--text-secondary)]"
+                className="mt-2 max-h-72 overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--text-secondary)]"
               >
                 {hasThinking ? (
                   <p className="whitespace-pre-wrap">{node.thinking}</p>
@@ -310,7 +308,9 @@ export function MessageItem({
         {hasAnswer ? (
           <MarkdownContent content={node.answer} />
         ) : node.status === 'streaming' ? (
-          <span className="text-sm text-[var(--text-muted)]">Generating…</span>
+          <span className="text-sm text-[var(--text-muted)]">
+            {hasThinking ? 'Reasoning…' : 'Generating…'}
+          </span>
         ) : hasThinking ? (
           <p className="text-xs italic text-[var(--text-muted)]">
             {node.status === 'interrupted'
@@ -380,7 +380,10 @@ export function MessageItem({
         </button>
 
         {node.metadata && (
-          <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+          <span
+            title={`Prompt: ${node.metadata.promptTokens} tok · TTFT: ${Math.round(node.metadata.ttftMs)} ms · Total: ${(node.metadata.totalMs / 1000).toFixed(2)}s`}
+            className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]"
+          >
             {node.metadata.tokensPerSec.toFixed(1)} tok/s ·{' '}
             {node.metadata.backend === 'webgpu' ? 'WebGPU' : 'CPU/WASM'} ·{' '}
             {node.metadata.generatedTokens} tok

@@ -10,12 +10,16 @@ import {
   serializeChatML,
 } from '../lib/chat/prompt';
 import { ThinkingStreamParser } from '../lib/chat/stream-parser';
+import { createSyntheticTokenizer } from './helpers/synthetic-tokenizer';
 
-function loadTok() {
-  const tokJson = JSON.parse(
-    fs.readFileSync('.cache/boris2/tokenizer.json', 'utf8')
-  ) as TokenizerJson;
-  return new Boris2Tokenizer(tokJson);
+function loadTok(): Boris2Tokenizer {
+  if (fs.existsSync('.cache/boris2/tokenizer.json')) {
+    const tokJson = JSON.parse(
+      fs.readFileSync('.cache/boris2/tokenizer.json', 'utf8')
+    ) as TokenizerJson;
+    return new Boris2Tokenizer(tokJson);
+  }
+  return createSyntheticTokenizer();
 }
 
 test('StopStringMatcher detects <|im_end|> across arbitrary chunk splits without leaking partial tags', () => {
@@ -67,6 +71,17 @@ test('ThinkingStreamParser property test: splitting at every possible boundary y
     for (const ch of sample) charP.push(ch);
     assert.deepEqual(charP.finalize(), expected);
   }
+
+  // Leading whitespace before partial <think> tag must remain in 'waiting' phase without flashing answer text
+  const wsP = new ThinkingStreamParser();
+  const wsRes = wsP.push('\n\n<thi');
+  assert.equal(wsRes.phase, 'waiting');
+  assert.equal(wsRes.answer, '');
+  const wsRes2 = wsP.push('nk>\nreason\n</think>\nFinal answer: ok');
+  assert.equal(wsRes2.phase, 'answer');
+  assert.equal(wsRes2.thinking, 'reason');
+  assert.equal(wsRes2.answer, 'ok');
+  assert.equal(wsP.finalize().phase, 'done');
 
   // Unterminated <think> stopped by <|im_end|> preserves thinking and leaves answer empty
   const unclosed = new ThinkingStreamParser();
@@ -170,11 +185,11 @@ test('Prompt builder: multi-turn N=1 and N=4 count individual messages, exclude 
     multiTurnEnabled: true,
     multiTurnCount: 6,
     maxNewTokens: 40,
-    contextLength: 80,
+    contextLength: 100,
     countTokens: (s) => tok.countTokens(s),
   });
   assert.ok(bBudget.droppedHistoryMessages > 0);
-  assert.ok(bBudget.promptTokens <= 40);
+  assert.ok(bBudget.promptTokens <= 60);
   assert.equal(bBudget.messages[bBudget.messages.length - 1].content, 'Current?');
 });
 
@@ -189,7 +204,7 @@ test('serializeChatML matches HuggingFace template formatting', () => {
   );
 });
 
-test('Prompt builder: clamps oversized system prompts so user message and context budget remain valid', () => {
+test('Prompt builder: clamps oversized system and user prompts strictly within budget even after ellipsis', () => {
   const tok = loadTok();
   const hugeSystem = 'Follow all rules carefully. '.repeat(250);
   const built = buildPrompt({
@@ -209,4 +224,20 @@ test('Prompt builder: clamps oversized system prompts so user message and contex
   assert.equal(built.messages[1].role, 'user');
   assert.equal(built.messages[1].content, 'What is 12 + 30?');
   assert.ok(built.effectiveMaxNewTokens >= 1);
+
+  // Also test oversized currentUserMessage clamping with multi-byte ellipsis accounting
+  const hugeUser = 'Calculate step by step please! '.repeat(120);
+  const builtUserClamp = buildPrompt({
+    currentUserMessage: hugeUser,
+    historyOnActiveBranch: [],
+    multiTurnEnabled: false,
+    multiTurnCount: 4,
+    maxNewTokens: 64,
+    contextLength: 120,
+    countTokens: (s) => tok.countTokens(s),
+    encode: (s) => tok.encode(s),
+    decode: (ids) => tok.decode(ids),
+  });
+  assert.ok(builtUserClamp.promptTokens <= 104, `Expected promptTokens <= 104, got ${builtUserClamp.promptTokens}`);
+  assert.ok(builtUserClamp.effectiveMaxNewTokens >= 16);
 });

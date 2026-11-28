@@ -32,6 +32,7 @@ const MetadataSchema = z
     precision: z.literal('float32'),
     temperature: z.number(),
     topP: z.number(),
+    repetitionPenalty: z.number().optional(),
     maxNewTokens: z.number(),
     promptTokens: z.number(),
     generatedTokens: z.number(),

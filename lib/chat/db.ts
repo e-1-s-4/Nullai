@@ -12,6 +12,7 @@ export interface AppSettings {
   systemPrompt: string;
   temperature: number;
   topP: number;
+  repetitionPenalty: number;
   maxNewTokens: number;
   expandThinkingByDefault: boolean;
   multiTurnEnabled: boolean;
@@ -26,6 +27,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   systemPrompt: '',
   temperature: 0,
   topP: 0.9,
+  repetitionPenalty: 1.0,
   maxNewTokens: 512,
   expandThinkingByDefault: false,
   multiTurnEnabled: false,

@@ -28,7 +28,8 @@ export function parseThinkOutput(raw: string, finalized: boolean): ParsedThinkOu
 
   if (openIdx === -1) {
     // Wait briefly for "<think>" prefix if still streaming and prefix could match
-    if (!finalized && cleaned.length < OPEN_TAG.length && OPEN_TAG.startsWith(cleaned.trimStart())) {
+    const trimmedStart = cleaned.trimStart();
+    if (!finalized && trimmedStart.length < OPEN_TAG.length && OPEN_TAG.startsWith(trimmedStart)) {
       return {
         phase: 'waiting',
         thinking: '',

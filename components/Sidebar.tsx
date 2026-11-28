@@ -5,8 +5,10 @@ import Link from 'next/link';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Activity,
+  Check,
   Download,
   Info,
+  PanelLeftClose,
   Pencil,
   Pin,
   PinOff,
@@ -41,11 +43,19 @@ export function Sidebar() {
 
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIosGuide, setShowIosGuide] = useState(false);
-  const [importStatus, setImportStatus] = useState<string | null>(null);
+  const [importStatus, setImportStatus] = useState<{ text: string; isError?: boolean } | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
+  const importTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (importTimerRef.current) clearTimeout(importTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (!renamingId) return;
@@ -63,6 +73,10 @@ export function Sidebar() {
         setRenamingId(null);
         return;
       }
+      if (confirmDeleteId) {
+        setConfirmDeleteId(null);
+        return;
+      }
       if (showIosGuide) {
         setShowIosGuide(false);
         return;
@@ -73,7 +87,7 @@ export function Sidebar() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [renamingId, showIosGuide, sidebarOpen, setSidebarOpen]);
+  }, [renamingId, confirmDeleteId, showIosGuide, sidebarOpen, setSidebarOpen]);
 
   const commitRename = () => {
     if (!renamingId) return;
@@ -100,19 +114,147 @@ export function Sidebar() {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    if (importTimerRef.current) {
+      clearTimeout(importTimerRef.current);
+      importTimerRef.current = null;
+    }
     try {
       const text = await file.text();
       if (file.name.endsWith('.md') || file.name.endsWith('.markdown')) {
         await importMarkdownFile(text);
-        setImportStatus('Imported Markdown chat.');
+        setImportStatus({ text: 'Imported Markdown chat.' });
       } else {
         const res = await importJsonFile(text);
-        setImportStatus(`Imported ${res.conversationsAdded} conversation(s).`);
+        setImportStatus({ text: `Imported ${res.conversationsAdded} conversation(s).` });
       }
-      setTimeout(() => setImportStatus(null), 3000);
+      importTimerRef.current = setTimeout(() => setImportStatus(null), 3500);
     } catch (err) {
-      setImportStatus(err instanceof Error ? err.message : 'Import failed');
+      setImportStatus({
+        text: err instanceof Error ? err.message : 'Import failed',
+        isError: true,
+      });
     }
+  };
+
+  const pinnedConvs = conversations.filter((c) => c.pinned);
+  const recentConvs = conversations.filter((c) => !c.pinned);
+
+  const renderConversationRow = (conv: (typeof conversations)[number]) => {
+    const active = conv.id === activeConversationId;
+    const isRenaming = renamingId === conv.id;
+    const isConfirmingDelete = confirmDeleteId === conv.id;
+
+    return (
+      <li key={conv.id} className="group relative flex items-center">
+        {isRenaming ? (
+          <input
+            ref={renameInputRef}
+            type="text"
+            value={renameDraft}
+            maxLength={300}
+            aria-label={`Rename ${conv.title}`}
+            onChange={(e) => setRenameDraft(e.target.value)}
+            onBlur={commitRename}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                commitRename();
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                setRenamingId(null);
+              }
+            }}
+            className="min-h-10 w-full rounded-lg border border-[var(--accent)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-sm text-[var(--text-primary)] focus:outline-none"
+          />
+        ) : isConfirmingDelete ? (
+          <div className="flex min-h-10 w-full items-center justify-between gap-2 rounded-lg border border-red-300 bg-red-50 px-2.5 py-1 text-xs dark:border-red-900/60 dark:bg-red-950/40">
+            <span className="truncate font-medium text-red-900 dark:text-red-200">
+              Delete chat?
+            </span>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmDeleteId(null);
+                  void deleteConversation(conv.id);
+                }}
+                aria-label={`Confirm delete ${conv.title}`}
+                className="flex h-8 w-8 items-center justify-center rounded bg-red-600 text-white hover:bg-red-700 focus-visible:outline-2 focus-visible:outline-red-500"
+              >
+                <Check className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteId(null)}
+                aria-label={`Cancel delete ${conv.title}`}
+                className="flex h-8 w-8 items-center justify-center rounded text-[var(--text-secondary)] hover:bg-white/60 focus-visible:outline-2 focus-visible:outline-[var(--accent)] dark:hover:bg-black/30"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        ) : (
+          <>
+            <button
+              type="button"
+              aria-current={active ? 'true' : undefined}
+              onClick={() => {
+                setConfirmDeleteId(null);
+                selectConversation(conv.id);
+                if (window.innerWidth < 768) setSidebarOpen(false);
+              }}
+              className={`flex min-h-10 min-w-0 flex-1 items-center gap-2 rounded-lg px-2.5 py-2 pr-24 text-left text-sm transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent)] md:pr-2.5 md:group-hover:pr-24 md:group-focus-within:pr-24 ${
+                active
+                  ? 'bg-[var(--bg-muted)] font-medium text-[var(--text-primary)]'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {conv.pinned && (
+                <Pin className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+              )}
+              <span className="truncate">{conv.title}</span>
+            </button>
+            <div className="absolute right-1 flex items-center gap-0.5 opacity-100 transition-opacity md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100">
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmDeleteId(null);
+                  setRenameDraft(conv.title);
+                  setRenamingId(conv.id);
+                }}
+                aria-label={`Rename ${conv.title}`}
+                className="flex h-8 w-8 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+              >
+                <Pencil className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmDeleteId(null);
+                  void togglePinConversation(conv.id);
+                }}
+                aria-label={conv.pinned ? `Unpin ${conv.title}` : `Pin ${conv.title}`}
+                className="flex h-8 w-8 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+              >
+                {conv.pinned ? (
+                  <PinOff className="h-3.5 w-3.5" />
+                ) : (
+                  <Pin className="h-3.5 w-3.5" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteId(conv.id)}
+                aria-label={`Delete ${conv.title}`}
+                className="flex h-8 w-8 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-red-600 focus-visible:outline-2 focus-visible:outline-[var(--accent)] dark:hover:text-red-400"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </>
+        )}
+      </li>
+    );
   };
 
   return (
@@ -159,9 +301,11 @@ export function Sidebar() {
                 type="button"
                 onClick={() => setSidebarOpen(false)}
                 aria-label="Close sidebar"
-                className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] md:hidden"
+                title="Collapse sidebar"
+                className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
               >
-                <X className="h-4 w-4" />
+                <PanelLeftClose className="hidden h-4 w-4 md:block" />
+                <X className="h-4 w-4 md:hidden" />
               </button>
             </div>
           </div>
@@ -186,100 +330,47 @@ export function Sidebar() {
                 No saved conversations yet. Everything stays on your device.
               </p>
             ) : (
-              <ul className="space-y-0.5">
-                {conversations.map((conv) => {
-                  const active = conv.id === activeConversationId;
-                  const isRenaming = renamingId === conv.id;
-                  return (
-                    <li key={conv.id} className="group relative flex items-center">
-                      {isRenaming ? (
-                        <input
-                          ref={renameInputRef}
-                          type="text"
-                          value={renameDraft}
-                          maxLength={300}
-                          aria-label={`Rename ${conv.title}`}
-                          onChange={(e) => setRenameDraft(e.target.value)}
-                          onBlur={commitRename}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') {
-                              e.preventDefault();
-                              commitRename();
-                            } else if (e.key === 'Escape') {
-                              e.preventDefault();
-                              setRenamingId(null);
-                            }
-                          }}
-                          className="min-h-10 w-full rounded-lg border border-[var(--accent)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-sm text-[var(--text-primary)] focus:outline-none"
-                        />
-                      ) : (
-                        <>
-                          <button
-                            type="button"
-                            aria-current={active ? 'true' : undefined}
-                            onClick={() => {
-                              selectConversation(conv.id);
-                              if (window.innerWidth < 768) setSidebarOpen(false);
-                            }}
-                            className={`flex min-h-10 min-w-0 flex-1 items-center gap-2 rounded-lg px-2.5 py-2 pr-20 text-left text-sm transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent)] ${
-                              active
-                                ? 'bg-[var(--bg-muted)] font-medium text-[var(--text-primary)]'
-                                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]'
-                            }`}
-                          >
-                            {conv.pinned && (
-                              <Pin className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
-                            )}
-                            <span className="truncate">{conv.title}</span>
-                          </button>
-                          <div className="absolute right-1 flex items-center gap-0.5 opacity-100 transition-opacity md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setRenameDraft(conv.title);
-                                setRenamingId(conv.id);
-                              }}
-                              aria-label={`Rename ${conv.title}`}
-                              className="flex h-7 w-7 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
-                            >
-                              <Pencil className="h-3.5 w-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void togglePinConversation(conv.id)}
-                              aria-label={conv.pinned ? `Unpin ${conv.title}` : `Pin ${conv.title}`}
-                              className="flex h-7 w-7 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
-                            >
-                              {conv.pinned ? (
-                                <PinOff className="h-3.5 w-3.5" />
-                              ) : (
-                                <Pin className="h-3.5 w-3.5" />
-                              )}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void deleteConversation(conv.id)}
-                              aria-label={`Delete ${conv.title}`}
-                              className="flex h-7 w-7 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-red-600 focus-visible:outline-2 focus-visible:outline-[var(--accent)] dark:hover:text-red-400"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
-                        </>
-                      )}
-                    </li>
-                  );
-                })}
-              </ul>
+              <div className="space-y-4">
+                {pinnedConvs.length > 0 && (
+                  <div>
+                    <div className="px-2.5 pb-1 text-[11px] font-medium text-[var(--text-muted)]">
+                      Pinned
+                    </div>
+                    <ul className="space-y-0.5">{pinnedConvs.map(renderConversationRow)}</ul>
+                  </div>
+                )}
+                {recentConvs.length > 0 && (
+                  <div>
+                    {pinnedConvs.length > 0 && (
+                      <div className="px-2.5 pb-1 text-[11px] font-medium text-[var(--text-muted)]">
+                        Recent
+                      </div>
+                    )}
+                    <ul className="space-y-0.5">{recentConvs.map(renderConversationRow)}</ul>
+                  </div>
+                )}
+              </div>
             )}
           </nav>
 
           {importStatus && (
             <div
-              role="status"
-              className="mx-3 mb-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-muted)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)]"
+              role={importStatus.isError ? 'alert' : 'status'}
+              className={`mx-3 mb-2 flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs ${
+                importStatus.isError
+                  ? 'border-red-300 bg-red-50 text-red-900 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-muted)] text-[var(--text-secondary)]'
+              }`}
             >
-              {importStatus}
+              <span className="min-w-0 truncate">{importStatus.text}</span>
+              <button
+                type="button"
+                aria-label="Dismiss import status"
+                onClick={() => setImportStatus(null)}
+                className="shrink-0 rounded p-0.5 opacity-80 hover:opacity-100"
+              >
+                <X className="h-3 w-3" />
+              </button>
             </div>
           )}
 

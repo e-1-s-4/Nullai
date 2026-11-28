@@ -13,7 +13,9 @@ export function SettingsModal() {
     setSettingsOpen,
     settings,
     updateSettings,
+    resetSettings,
     modelCached,
+    partialCacheBytes,
     quotaInfo,
     engineStatus,
     clearModelCacheOnly,
@@ -22,12 +24,16 @@ export function SettingsModal() {
   } = useAppStore();
 
   const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
+  const [cacheNotice, setCacheNotice] = useState<string | null>(null);
+  const [multiTurnDraft, setMultiTurnDraft] = useState<string | null>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
   const prevFocusRef = useRef<HTMLElement | null>(null);
 
   const closeSettings = React.useCallback(() => {
     setConfirmDeleteAll(false);
+    setCacheNotice(null);
+    setMultiTurnDraft(null);
     setSettingsOpen(false);
   }, [setSettingsOpen]);
 
@@ -266,28 +272,56 @@ export function SettingsModal() {
                 </div>
               </div>
 
-              <div>
-                <label
-                  htmlFor="max-tokens-input"
-                  className="flex items-center justify-between text-xs text-[var(--text-primary)]"
-                >
-                  <span>Max new tokens</span>
-                  <span className="font-mono tabular-nums text-[var(--text-muted)]">
-                    {settings.maxNewTokens}
-                  </span>
-                </label>
-                <input
-                  id="max-tokens-input"
-                  type="range"
-                  min={64}
-                  max={1024}
-                  step={32}
-                  value={settings.maxNewTokens}
-                  onChange={(e) =>
-                    void updateSettings({ maxNewTokens: parseInt(e.target.value, 10) })
-                  }
-                  className="mt-1.5 w-full accent-[var(--accent)]"
-                />
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div>
+                  <label
+                    htmlFor="rep-penalty-input"
+                    className="flex items-center justify-between text-xs text-[var(--text-primary)]"
+                  >
+                    <span>Repetition penalty</span>
+                    <span className="font-mono tabular-nums text-[var(--text-muted)]">
+                      {settings.repetitionPenalty <= 1.0
+                        ? '1.00 (off)'
+                        : settings.repetitionPenalty.toFixed(2)}
+                    </span>
+                  </label>
+                  <input
+                    id="rep-penalty-input"
+                    type="range"
+                    min={1.0}
+                    max={1.5}
+                    step={0.05}
+                    value={settings.repetitionPenalty}
+                    onChange={(e) =>
+                      void updateSettings({ repetitionPenalty: parseFloat(e.target.value) })
+                    }
+                    className="mt-1.5 w-full accent-[var(--accent)]"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="max-tokens-input"
+                    className="flex items-center justify-between text-xs text-[var(--text-primary)]"
+                  >
+                    <span>Max new tokens</span>
+                    <span className="font-mono tabular-nums text-[var(--text-muted)]">
+                      {settings.maxNewTokens}
+                    </span>
+                  </label>
+                  <input
+                    id="max-tokens-input"
+                    type="range"
+                    min={64}
+                    max={1024}
+                    step={32}
+                    value={settings.maxNewTokens}
+                    onChange={(e) =>
+                      void updateSettings({ maxNewTokens: parseInt(e.target.value, 10) })
+                    }
+                    className="mt-1.5 w-full accent-[var(--accent)]"
+                  />
+                </div>
               </div>
 
               <label className="flex items-center justify-between gap-4">
@@ -351,12 +385,24 @@ export function SettingsModal() {
                 min={1}
                 max={20}
                 disabled={!settings.multiTurnEnabled}
-                value={settings.multiTurnCount}
-                onChange={(e) =>
-                  void updateSettings({
-                    multiTurnCount: Math.max(1, Math.min(20, parseInt(e.target.value || '1', 10))),
-                  })
-                }
+                value={multiTurnDraft ?? String(settings.multiTurnCount)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setMultiTurnDraft(val);
+                  const parsed = Number.parseInt(val, 10);
+                  if (!Number.isNaN(parsed) && parsed >= 1 && parsed <= 20) {
+                    void updateSettings({ multiTurnCount: parsed });
+                  }
+                }}
+                onBlur={() => {
+                  const currentText = multiTurnDraft ?? String(settings.multiTurnCount);
+                  const parsed = Number.parseInt(currentText, 10);
+                  const clamped = Number.isNaN(parsed) ? 1 : Math.max(1, Math.min(20, parsed));
+                  setMultiTurnDraft(null);
+                  if (clamped !== settings.multiTurnCount) {
+                    void updateSettings({ multiTurnCount: clamped });
+                  }
+                }}
                 className="w-20 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-right font-mono text-sm tabular-nums text-[var(--text-primary)] disabled:opacity-40"
               />
             </div>
@@ -372,6 +418,11 @@ export function SettingsModal() {
               {modelCached ? 'Verified in OPFS' : 'Not downloaded'}
               {quotaInfo?.supported ? ` · ${formatBytes(quotaInfo.usageBytes)} used` : ''}
             </p>
+            {cacheNotice && (
+              <p role="status" className="mt-1.5 text-xs text-[var(--text-muted)]">
+                {cacheNotice}
+              </p>
+            )}
 
             <div className="mt-3 flex flex-wrap gap-2">
               <button
@@ -393,10 +444,24 @@ export function SettingsModal() {
 
               <button
                 type="button"
-                onClick={() => void clearModelCacheOnly()}
-                className="min-h-9 rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
+                disabled={!modelCached && partialCacheBytes === 0}
+                onClick={() => {
+                  void clearModelCacheOnly().then(() => setCacheNotice('Model cache cleared.'));
+                }}
+                className="min-h-9 rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
               >
                 Clear model cache
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  void resetSettings();
+                  setCacheNotice('Settings reset to defaults.');
+                }}
+                className="min-h-9 rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
+              >
+                Reset settings
               </button>
 
               {!confirmDeleteAll ? (

@@ -33,7 +33,7 @@ jobs:
       - name: Typecheck
         run: npx tsc --noEmit
       - name: Unit tests
-        run: npx tsx --test tests/db-migration.test.ts tests/wasm-gemv.test.ts tests/prompt-and-stream.test.ts tests/tree.test.ts tests/export-import-search.test.ts tests/sampling.test.ts
+        run: npm test
       - name: Build static export
         run: npm run build
       - name: Setup Pages

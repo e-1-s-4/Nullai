@@ -7,7 +7,9 @@ import {
   Download,
   Menu,
   PanelLeft,
+  Plus,
   RefreshCw,
+  Search,
   Settings,
   Square,
   WifiOff,
@@ -60,7 +62,9 @@ export function ChatWorkspace() {
     runtimeError,
     sidebarOpen,
     setSidebarOpen,
+    setSearchOpen,
     setSettingsOpen,
+    createNewChat,
     loadCachedModel,
     sendPrompt,
     abortLoadOrGeneration,
@@ -72,8 +76,11 @@ export function ChatWorkspace() {
 
   const isOnline = useOnlineStatus();
   const [composerText, setComposerText] = useState('');
-  const [autoScrollEnabled, setAutoScrollEnabled] = useState(true);
+  const [scrollPausedConvId, setScrollPausedConvId] = useState<string | null>(null);
+  const [isScrollable, setIsScrollable] = useState(false);
   const [swWaiting, setSwWaiting] = useState<ServiceWorker | null>(null);
+  const convKey = activeConversationId ?? '__none__';
+  const autoScrollEnabled = scrollPausedConvId !== convKey;
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -151,12 +158,17 @@ export function ChatWorkspace() {
     el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
   }, [composerText]);
 
-  // Auto-scroll when streaming if user has not scrolled up
+  // Auto-scroll when streaming if user has not scrolled up, and track whether container overflows
   useEffect(() => {
-    if (!autoScrollEnabled) return;
     const el = scrollContainerRef.current;
     if (!el) return;
-    el.scrollTop = el.scrollHeight;
+    if (autoScrollEnabled) {
+      el.scrollTop = el.scrollHeight;
+    }
+    const rafId = window.requestAnimationFrame(() => {
+      setIsScrollable(el.scrollHeight - el.clientHeight > 24);
+    });
+    return () => window.cancelAnimationFrame(rafId);
   }, [visibleNodes, autoScrollEnabled, isGenerating]);
 
   // Esc aborts active generation
@@ -174,14 +186,15 @@ export function ChatWorkspace() {
     const el = scrollContainerRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    setAutoScrollEnabled(distanceFromBottom < 48);
+    setIsScrollable(el.scrollHeight - el.clientHeight > 24);
+    setScrollPausedConvId(distanceFromBottom < 48 ? null : convKey);
   };
 
   const jumpToLatest = () => {
     const el = scrollContainerRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
-    setAutoScrollEnabled(true);
+    setScrollPausedConvId(null);
   };
 
   const handleSubmit = (e?: React.FormEvent) => {
@@ -189,7 +202,7 @@ export function ChatWorkspace() {
     if (!composerText.trim() || isGenerating || engineStatus.state !== 'ready') return;
     const text = composerText;
     setComposerText('');
-    setAutoScrollEnabled(true);
+    setScrollPausedConvId(null);
     void sendPrompt(text);
   };
 
@@ -220,17 +233,37 @@ export function ChatWorkspace() {
     <div className="flex min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]">
       {/* Top Workspace Header */}
       <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4">
-        <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
+        <div className="flex min-w-0 items-center gap-1.5 sm:gap-2.5">
           {!sidebarOpen && (
-            <button
-              type="button"
-              onClick={() => setSidebarOpen(true)}
-              aria-label="Open sidebar"
-              aria-expanded={sidebarOpen}
-              className="hidden h-10 w-10 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] md:flex"
-            >
-              <PanelLeft className="h-4 w-4" />
-            </button>
+            <div className="hidden items-center gap-1 md:flex">
+              <button
+                type="button"
+                onClick={() => setSidebarOpen(true)}
+                aria-label="Open sidebar"
+                aria-expanded={sidebarOpen}
+                className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+              >
+                <PanelLeft className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setSearchOpen(true)}
+                aria-label="Search conversations (Ctrl+K)"
+                title="Search (Ctrl+K)"
+                className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+              >
+                <Search className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={createNewChat}
+                aria-label="New chat"
+                title="New chat"
+                className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+              >
+                <Plus className="h-4 w-4" />
+              </button>
+            </div>
           )}
           <button
             type="button"
@@ -400,7 +433,10 @@ export function ChatWorkspace() {
                         key={ex.label}
                         type="button"
                         disabled={!isModelReady || isGenerating}
-                        onClick={() => void sendPrompt(ex.prompt)}
+                        onClick={() => {
+                          setScrollPausedConvId(null);
+                          void sendPrompt(ex.prompt);
+                        }}
                         className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-muted)] disabled:opacity-50"
                       >
                         <div className="text-xs font-medium text-[var(--text-muted)]">
@@ -428,7 +464,7 @@ export function ChatWorkspace() {
           </div>
 
           {/* Jump to latest button */}
-          {!autoScrollEnabled && visibleNodes.length > 0 && (
+          {!autoScrollEnabled && isScrollable && visibleNodes.length > 0 && (
             <div className="pointer-events-none absolute bottom-28 left-0 right-0 flex justify-center">
               <button
                 type="button"

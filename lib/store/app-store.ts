@@ -105,6 +105,7 @@ export interface AppState {
   switchBranch: (nodeId: string, delta: -1 | 1) => Promise<void>;
 
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
+  resetSettings: () => Promise<void>;
   setSidebarOpen: (open: boolean) => void;
   setSettingsOpen: (open: boolean) => void;
   setSearchOpen: (open: boolean) => void;
@@ -172,6 +173,8 @@ let rafPending = false;
 let lastDbPersistMs = 0;
 let bootstrapPromise: Promise<void> | null = null;
 let deviceLostUnsub: (() => void) | null = null;
+let generationLock = false;
+let userCancelledLoad = false;
 
 export const useAppStore = create<AppState>((set, get) => ({
   hydrated: false,
@@ -295,6 +298,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   async downloadAndStart(preferredBackend = 'auto') {
     if (get().isDownloadingOrLoading) return;
+    userCancelledLoad = false;
     set({
       isDownloadingOrLoading: true,
       runtimeError: null,
@@ -321,17 +325,19 @@ export const useAppStore = create<AppState>((set, get) => ({
     } catch (err) {
       const e = err as Error & { code?: string };
       await get().refreshStorageStatus();
+      const cancelled = userCancelledLoad;
+      userCancelledLoad = false;
       const msg = e.message || 'Failed to download or initialize model.';
       set({
         isDownloadingOrLoading: false,
         loadProgress: null,
-        multiTabConflict: e.code === 'MULTI_TAB_LOCK',
-        runtimeError: msg,
+        multiTabConflict: !cancelled && e.code === 'MULTI_TAB_LOCK',
+        runtimeError: cancelled ? null : msg,
         engineStatus: {
           ...get().engineStatus,
-          state: 'error',
+          state: cancelled ? 'uninitialized' : 'error',
           backend: null,
-          error: msg,
+          error: cancelled ? undefined : msg,
         },
       });
     }
@@ -339,6 +345,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   async loadCachedModel(preferredBackend = 'auto') {
     if (get().isDownloadingOrLoading) return;
+    userCancelledLoad = false;
     set({
       isDownloadingOrLoading: true,
       runtimeError: null,
@@ -363,23 +370,28 @@ export const useAppStore = create<AppState>((set, get) => ({
     } catch (err) {
       const e = err as Error & { code?: string };
       await get().refreshStorageStatus();
+      const cancelled = userCancelledLoad;
+      userCancelledLoad = false;
       const msg = e.message || 'Failed to load cached model.';
       set({
         isDownloadingOrLoading: false,
         loadProgress: null,
-        multiTabConflict: e.code === 'MULTI_TAB_LOCK',
-        runtimeError: msg,
+        multiTabConflict: !cancelled && e.code === 'MULTI_TAB_LOCK',
+        runtimeError: cancelled ? null : msg,
         engineStatus: {
           ...get().engineStatus,
-          state: 'error',
+          state: cancelled ? 'uninitialized' : 'error',
           backend: null,
-          error: msg,
+          error: cancelled ? undefined : msg,
         },
       });
     }
   },
 
   async abortLoadOrGeneration() {
+    if (get().isDownloadingOrLoading) {
+      userCancelledLoad = true;
+    }
     await inferenceClient.abort();
   },
 
@@ -493,95 +505,113 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   async sendPrompt(text: string) {
     const trimmed = text.trim();
-    if (!trimmed || get().isGenerating) return;
+    if (!trimmed || get().isGenerating || generationLock) return;
     if (get().engineStatus.state !== 'ready') {
       set({ runtimeError: 'Model is not loaded yet. Click "Download and start" first.' });
       return;
     }
 
-    let conv = get().conversations.find((c) => c.id === get().activeConversationId);
-    let isNew = false;
-    if (!conv) {
-      conv = createConversationRecord(newId('conv'), Date.now());
-      conv.title = deriveLocalTitle(trimmed);
-      isNew = true;
+    generationLock = true;
+    try {
+      let conv = get().conversations.find((c) => c.id === get().activeConversationId);
+      let isNew = false;
+      if (!conv) {
+        conv = createConversationRecord(newId('conv'), Date.now());
+        conv.title = deriveLocalTitle(trimmed);
+        isNew = true;
+      }
+
+      const parentId = conv.activeLeafId;
+      const userNode: ChatNode = {
+        id: newId('node'),
+        conversationId: conv.id,
+        parentId,
+        childIds: [],
+        role: 'user',
+        rawContent: trimmed,
+        thinking: '',
+        answer: trimmed,
+        status: 'complete',
+        createdAt: Date.now(),
+      };
+
+      const resUser = appendNodeToTree(conv, get().nodesById, userNode);
+      const nextNodes = { ...get().nodesById };
+      for (const u of resUser.updatedNodes) nextNodes[u.id] = u;
+
+      const nextConvs = sortConversations(
+        isNew
+          ? [resUser.conversation, ...get().conversations]
+          : get().conversations.map((c) => (c.id === conv!.id ? resUser.conversation : c))
+      );
+
+      set({
+        isGenerating: true,
+        conversations: nextConvs,
+        nodesById: nextNodes,
+        activeConversationId: resUser.conversation.id,
+      });
+      await saveConversationAndNodes(resUser.conversation, resUser.updatedNodes);
+
+      await runGenerationBeneathUserNode(resUser.conversation.id, userNode.id, set, get);
+    } finally {
+      generationLock = false;
     }
-
-    const parentId = conv.activeLeafId;
-    const userNode: ChatNode = {
-      id: newId('node'),
-      conversationId: conv.id,
-      parentId,
-      childIds: [],
-      role: 'user',
-      rawContent: trimmed,
-      thinking: '',
-      answer: trimmed,
-      status: 'complete',
-      createdAt: Date.now(),
-    };
-
-    const resUser = appendNodeToTree(conv, get().nodesById, userNode);
-    const nextNodes = { ...get().nodesById };
-    for (const u of resUser.updatedNodes) nextNodes[u.id] = u;
-
-    const nextConvs = sortConversations(
-      isNew
-        ? [resUser.conversation, ...get().conversations]
-        : get().conversations.map((c) => (c.id === conv!.id ? resUser.conversation : c))
-    );
-
-    set({
-      conversations: nextConvs,
-      nodesById: nextNodes,
-      activeConversationId: resUser.conversation.id,
-    });
-    await saveConversationAndNodes(resUser.conversation, resUser.updatedNodes);
-
-    await runGenerationBeneathUserNode(resUser.conversation.id, userNode.id, set, get);
   },
 
   async editUserNode(nodeId: string, newText: string) {
     const trimmed = newText.trim();
-    if (!trimmed || get().isGenerating) return;
+    if (!trimmed || get().isGenerating || generationLock) return;
     const orig = get().nodesById[nodeId];
     if (!orig || orig.role !== 'user') return;
     const conv = get().conversations.find((c) => c.id === orig.conversationId);
     if (!conv) return;
 
-    const siblingUser: ChatNode = {
-      id: newId('node'),
-      conversationId: conv.id,
-      parentId: orig.parentId,
-      childIds: [],
-      role: 'user',
-      rawContent: trimmed,
-      thinking: '',
-      answer: trimmed,
-      status: 'complete',
-      createdAt: Date.now(),
-    };
+    generationLock = true;
+    try {
+      const siblingUser: ChatNode = {
+        id: newId('node'),
+        conversationId: conv.id,
+        parentId: orig.parentId,
+        childIds: [],
+        role: 'user',
+        rawContent: trimmed,
+        thinking: '',
+        answer: trimmed,
+        status: 'complete',
+        createdAt: Date.now(),
+      };
 
-    const res = appendNodeToTree(conv, get().nodesById, siblingUser);
-    const nextNodes = { ...get().nodesById };
-    for (const u of res.updatedNodes) nextNodes[u.id] = u;
+      const res = appendNodeToTree(conv, get().nodesById, siblingUser);
+      const nextNodes = { ...get().nodesById };
+      for (const u of res.updatedNodes) nextNodes[u.id] = u;
 
-    set({
-      conversations: sortConversations(
-        get().conversations.map((c) => (c.id === conv.id ? res.conversation : c))
-      ),
-      nodesById: nextNodes,
-    });
-    await saveConversationAndNodes(res.conversation, res.updatedNodes);
+      set({
+        isGenerating: true,
+        conversations: sortConversations(
+          get().conversations.map((c) => (c.id === conv.id ? res.conversation : c))
+        ),
+        nodesById: nextNodes,
+      });
+      await saveConversationAndNodes(res.conversation, res.updatedNodes);
 
-    await runGenerationBeneathUserNode(conv.id, siblingUser.id, set, get);
+      await runGenerationBeneathUserNode(conv.id, siblingUser.id, set, get);
+    } finally {
+      generationLock = false;
+    }
   },
 
   async regenerateAssistantNode(assistantNodeId: string) {
-    if (get().isGenerating) return;
+    if (get().isGenerating || generationLock) return;
     const asst = get().nodesById[assistantNodeId];
     if (!asst || asst.role !== 'assistant' || !asst.parentId) return;
-    await runGenerationBeneathUserNode(asst.conversationId, asst.parentId, set, get);
+    generationLock = true;
+    set({ isGenerating: true });
+    try {
+      await runGenerationBeneathUserNode(asst.conversationId, asst.parentId, set, get);
+    } finally {
+      generationLock = false;
+    }
   },
 
   async switchBranch(nodeId: string, delta: -1 | 1) {
@@ -599,6 +629,12 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   async updateSettings(patch: Partial<AppSettings>) {
     const next = { ...get().settings, ...patch };
+    set({ settings: next });
+    await saveSettingsToDb(next);
+  },
+
+  async resetSettings() {
+    const next = { ...DEFAULT_SETTINGS };
     set({ settings: next });
     await saveSettingsToDb(next);
   },
@@ -679,7 +715,10 @@ async function runGenerationBeneathUserNode(
 ): Promise<void> {
   const conv = get().conversations.find((c) => c.id === conversationId);
   const userNode = get().nodesById[userNodeId];
-  if (!conv || !userNode) return;
+  if (!conv || !userNode) {
+    set({ isGenerating: false });
+    return;
+  }
 
   const settings = get().settings;
   const branch = getActiveBranchNodes({ ...conv, activeLeafId: userNodeId }, get().nodesById);
@@ -756,8 +795,8 @@ async function runGenerationBeneathUserNode(
       countTokens: (s) => tokenCache.get(s) ?? Math.ceil(s.length / 3) + 16,
     });
 
-    for (let iter = 0; iter < 32; iter++) {
-      let missing: string | null = null;
+    for (let iter = 0; iter < 64; iter++) {
+      const missing = new Set<string>();
       exactBuilt = buildPrompt({
         currentUserMessage: userNode.rawContent,
         historyOnActiveBranch: historyInputs,
@@ -767,12 +806,12 @@ async function runGenerationBeneathUserNode(
         maxNewTokens: settings.maxNewTokens,
         countTokens: (s) => {
           const c = tokenCache.get(s);
-          if (c === undefined && !missing) missing = s;
+          if (c === undefined) missing.add(s);
           return c ?? Math.ceil(s.length / 3) + 16;
         },
       });
-      if (!missing) break;
-      await warmCount(missing);
+      if (missing.size === 0) break;
+      await Promise.all(Array.from(missing, (s) => warmCount(s)));
     }
 
     const promptIds = await encodeAsync(exactBuilt.serialized);
@@ -831,6 +870,7 @@ async function runGenerationBeneathUserNode(
         maxNewTokens: effectiveMaxNew,
         temperature: settings.temperature,
         topP: settings.topP,
+        repetitionPenalty: settings.repetitionPenalty,
         stopStrings: BORIS2_THINK_MANIFEST.stopStrings,
         eosTokenId: BORIS2_THINK_MANIFEST.architecture.eosTokenId,
       },
@@ -889,6 +929,7 @@ async function runGenerationBeneathUserNode(
         precision: genResult.precision,
         temperature: settings.temperature,
         topP: settings.topP,
+        repetitionPenalty: settings.repetitionPenalty,
         maxNewTokens: effectiveMaxNew,
         promptTokens: genResult.promptTokens,
         generatedTokens: genResult.generatedTokens,

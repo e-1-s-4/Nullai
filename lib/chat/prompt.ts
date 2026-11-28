@@ -105,10 +105,25 @@ export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
         const overhead = opts.countTokens(
           serializeChatML([{ role: 'system', content: '' }, { role: 'user', content: '' }], true)
         );
-        const allowedSys = Math.max(8, sysReserveLimit - overhead - 4);
+        const allowedSys = Math.max(1, sysReserveLimit - overhead - 2);
         const sysIds = opts.encode(sysMsg.content);
-        const clippedSys = opts.decode(sysIds.slice(0, allowedSys)).trimEnd();
-        sysMsg = { role: 'system', content: `${clippedSys}…` };
+        let loTok = 0;
+        let hiTok = Math.min(sysIds.length, allowedSys);
+        let bestSys = `${opts.decode(sysIds.slice(0, Math.min(8, hiTok))).trimEnd()}…`;
+        while (loTok <= hiTok) {
+          const midTok = (loTok + hiTok) >>> 1;
+          const candText = `${opts.decode(sysIds.slice(0, midTok)).trimEnd()}…`;
+          const t = opts.countTokens(
+            serializeChatML([{ role: 'system', content: candText }, { role: 'user', content: '' }], true)
+          );
+          if (t <= sysReserveLimit) {
+            bestSys = candText;
+            loTok = midTok + 1;
+          } else {
+            hiTok = midTok - 1;
+          }
+        }
+        sysMsg = { role: 'system', content: bestSys };
       } else {
         let lo = 1;
         let hi = sysMsg.content.length;
@@ -182,10 +197,28 @@ export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
     if (opts.encode && opts.decode) {
       const overheadMsgs = [...(sysMsg ? [sysMsg] : []), { role: 'user' as const, content: '' }];
       const overheadTokens = opts.countTokens(serializeChatML(overheadMsgs, true));
-      const allowedUserTokens = Math.max(8, hardPromptLimit - overheadTokens - 4);
+      const allowedUserTokens = Math.max(1, hardPromptLimit - overheadTokens - 2);
       const userIds = opts.encode(currentMsg.content);
-      const clipped = opts.decode(userIds.slice(0, allowedUserTokens)).trimEnd();
-      currentMsg = { role: 'user', content: `${clipped}…` };
+      let loTok = 0;
+      let hiTok = Math.min(userIds.length, allowedUserTokens);
+      let bestUser = `${opts.decode(userIds.slice(0, Math.min(8, hiTok))).trimEnd()}…`;
+      while (loTok <= hiTok) {
+        const midTok = (loTok + hiTok) >>> 1;
+        const candMsg = {
+          role: 'user' as const,
+          content: `${opts.decode(userIds.slice(0, midTok)).trimEnd()}…`,
+        };
+        const t = opts.countTokens(
+          serializeChatML([...(sysMsg ? [sysMsg] : []), candMsg], true)
+        );
+        if (t <= hardPromptLimit) {
+          bestUser = candMsg.content;
+          loTok = midTok + 1;
+        } else {
+          hiTok = midTok - 1;
+        }
+      }
+      currentMsg = { role: 'user', content: bestUser };
     } else {
       // Character binary search fallback if encode/decode not supplied
       let lo = 1;

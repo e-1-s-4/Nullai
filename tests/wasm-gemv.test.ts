@@ -80,6 +80,15 @@ test('WASM SIMD gemv_f32, gemm_f32, and argmax_f32 match exact JS F32 reference'
   rt.f32View().set(new Float32Array([-10, -2, -5, -8]), negVecPtr >>> 2);
   assert.equal(rt.argmax(negVecPtr, 4), 1);
 
+  // NaN at index 0 or anywhere else must not poison argmax_f32
+  const nanZeroPtr = rt.allocBytes(4 * 4, 16);
+  rt.f32View().set(new Float32Array([Number.NaN, -5, -2, Number.NaN]), nanZeroPtr >>> 2);
+  assert.equal(rt.argmax(nanZeroPtr, 4), 2);
+
+  const nanMidPtr = rt.allocBytes(3 * 4, 16);
+  rt.f32View().set(new Float32Array([Number.NaN, 1.5, Number.NaN]), nanMidPtr >>> 2);
+  assert.equal(rt.argmax(nanMidPtr, 3), 1);
+
   // Test attnQk and attnVAcc for both headDim=64 (fast path) and headDim=13 (general path)
   for (const hd of [64, 13]) {
     const winLen = 9;

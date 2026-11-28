@@ -37,6 +37,7 @@ test('migrateNullAiDb creates required stores and indexes on fresh install and h
 test('DEFAULT_SETTINGS enforces privacy-safe single-turn defaults and zero-temperature greedy parity', () => {
   assert.equal(DEFAULT_SETTINGS.multiTurnEnabled, false);
   assert.equal(DEFAULT_SETTINGS.temperature, 0);
+  assert.equal(DEFAULT_SETTINGS.repetitionPenalty, 1.0);
   assert.equal(DEFAULT_SETTINGS.maxNewTokens, 512);
   assert.equal(DEFAULT_SETTINGS.expandThinkingByDefault, false);
 });

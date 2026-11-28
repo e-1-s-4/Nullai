@@ -151,10 +151,14 @@ async function canUseWebGpu(): Promise<boolean> {
 
 async function initializeEngine(
   id: string,
-  preferred: 'auto' | BackendKind
+  preferred: 'auto' | BackendKind,
+  signal?: AbortSignal
 ): Promise<EngineStatus> {
   preferredBackendSetting = preferred;
   wasWebGpuLost = false;
+  if (signal?.aborted) {
+    throw new Error('Model loading aborted');
+  }
   const wantGpu = preferred === 'webgpu' || (preferred === 'auto' && (await canUseWebGpu()));
 
   if (activeEngine) {
@@ -178,13 +182,13 @@ async function initializeEngine(
           message: reason,
         });
       });
-      await gpuEngine.load((progress) => post({ id, type: 'progress', progress }));
+      await gpuEngine.load((progress) => post({ id, type: 'progress', progress }), signal);
       activeEngine = gpuEngine;
       currentBackend = 'webgpu';
       return gpuEngine.getStatus();
     } catch (gpuErr) {
       closeOpenSyncHandle();
-      if (preferred === 'webgpu') {
+      if (signal?.aborted || preferred === 'webgpu') {
         throw gpuErr;
       }
       // Fall back to WASM/CPU if WebGPU fails during auto init
@@ -193,7 +197,7 @@ async function initializeEngine(
 
   try {
     const cpuEngine = new Boris2CpuEngine(openCachedSafetensorsAndTokenizer);
-    await cpuEngine.load((progress) => post({ id, type: 'progress', progress }));
+    await cpuEngine.load((progress) => post({ id, type: 'progress', progress }), signal);
     activeEngine = cpuEngine;
     currentBackend = 'wasm-cpu';
     return cpuEngine.getStatus();
@@ -567,7 +571,11 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
               (progress) => post({ id: msg.id, type: 'progress', progress }),
               downloadAbortController.signal
             );
-            const status = await initializeEngine(msg.id, msg.preferredBackend ?? 'auto');
+            const status = await initializeEngine(
+              msg.id,
+              msg.preferredBackend ?? 'auto',
+              downloadAbortController.signal
+            );
             succeeded = true;
             post({ id: msg.id, type: 'result', payload: status });
           } finally {
@@ -594,11 +602,17 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
             return;
           }
           let succeeded = false;
+          downloadAbortController = new AbortController();
           try {
-            const status = await initializeEngine(msg.id, msg.preferredBackend ?? 'auto');
+            const status = await initializeEngine(
+              msg.id,
+              msg.preferredBackend ?? 'auto',
+              downloadAbortController.signal
+            );
             succeeded = true;
             post({ id: msg.id, type: 'result', payload: status });
           } finally {
+            downloadAbortController = null;
             if (!succeeded && !activeEngine) {
               releaseTabLock();
             }

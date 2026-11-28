@@ -66,7 +66,7 @@ export interface EngineStatus {
 }
 
 export interface InferenceEngine {
-  load(onProgress: (p: LoadProgress) => void): Promise<void>;
+  load(onProgress: (p: LoadProgress) => void, signal?: AbortSignal): Promise<void>;
   generate(req: GenerateRequest, onToken: (t: TokenEvent) => void): Promise<GenerationResult>;
   abort(): void;
   unload(): Promise<void>;

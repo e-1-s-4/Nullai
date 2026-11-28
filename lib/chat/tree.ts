@@ -10,6 +10,7 @@ export interface AssistantMetadata {
   precision: PrecisionKind;
   temperature: number;
   topP: number;
+  repetitionPenalty?: number;
   maxNewTokens: number;
   promptTokens: number;
   generatedTokens: number;

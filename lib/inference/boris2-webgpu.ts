@@ -544,7 +544,7 @@ export class Boris2WebGpuEngine implements InferenceEngine {
     });
   }
 
-  public async load(onProgress: (p: LoadProgress) => void): Promise<void> {
+  public async load(onProgress: (p: LoadProgress) => void, signal?: AbortSignal): Promise<void> {
     if (typeof navigator === 'undefined' || !('gpu' in navigator) || !navigator.gpu) {
       throw new Error('WebGPU is not available in this browser environment.');
     }
@@ -553,6 +553,7 @@ export class Boris2WebGpuEngine implements InferenceEngine {
     this.status = { ...this.status, state: 'loading', error: undefined };
 
     try {
+      if (signal?.aborted) throw new Error('Model loading aborted');
       const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
       if (!adapter) {
         throw new Error('No WebGPU adapter found.');
@@ -605,7 +606,9 @@ export class Boris2WebGpuEngine implements InferenceEngine {
         this.deviceLostCallback?.(msg);
       });
 
+      if (signal?.aborted) throw new Error('Model loading aborted');
       await this.compilePipelines();
+      if (signal?.aborted) throw new Error('Model loading aborted');
 
       const { sf, tokenizer } = await this.openSafetensors();
       this.tokenizer = tokenizer;
@@ -622,6 +625,7 @@ export class Boris2WebGpuEngine implements InferenceEngine {
         });
       };
 
+      if (signal?.aborted) throw new Error('Model loading aborted');
       const embed = await sf.readFloat32('model.embed_tokens.weight');
       this.embedTokensCpu = embed;
       this.lmHeadGpu = this.createBufferFromF32(embed, GPUBufferUsage.STORAGE);
@@ -629,6 +633,7 @@ export class Boris2WebGpuEngine implements InferenceEngine {
       this.finalNormGpu = this.createBufferFromF32(finalNorm, GPUBufferUsage.STORAGE);
       report('embeddings');
 
+      if (signal?.aborted) throw new Error('Model loading aborted');
       this.ngramData = {
         bigramKeys: await sf.readInt64AsBigInt('model.ngram.bigram_keys'),
         bigramRows: await sf.readInt64AsUint32('model.ngram.bigram_rows'),
@@ -743,6 +748,7 @@ export class Boris2WebGpuEngine implements InferenceEngine {
 
       this.layers = [];
       for (let i = 0; i < cfg.numHiddenLayers; i++) {
+        if (signal?.aborted) throw new Error('Model loading aborted');
         const p = `model.layers.${i}`;
         const inputNorm = this.createBufferFromF32(
           await sf.readFloat32(`${p}.input_layernorm.weight`),

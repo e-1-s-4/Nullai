@@ -118,8 +118,10 @@ function rmsnormInto(
 export async function loadBoris2CpuContext(
   sf: SafetensorsFile,
   cfg: Boris2ArchitectureConfig = BORIS2_THINK_MANIFEST.architecture,
-  onProgress?: (loaded: number, total: number, label: string) => void
+  onProgress?: (loaded: number, total: number, label: string) => void,
+  signal?: AbortSignal
 ): Promise<Boris2CpuContext> {
+  if (signal?.aborted) throw new Error('Model loading aborted');
   // ~640 MB initial WASM memory for F32 weights + batched scratch
   const wasm = await createWasmGemvRuntime(640 * 1024 * 1024);
 
@@ -136,11 +138,13 @@ export async function loadBoris2CpuContext(
     onProgress?.(step, totalSteps, label);
   };
 
+  if (signal?.aborted) throw new Error('Model loading aborted');
   const embedTokens = await sf.readFloat32('model.embed_tokens.weight');
   const lmHeadPtr = allocAndCopy(embedTokens);
   const finalNorm = await sf.readFloat32('model.norm.weight');
   report('embeddings');
 
+  if (signal?.aborted) throw new Error('Model loading aborted');
   const bigramKeys = await sf.readInt64AsBigInt('model.ngram.bigram_keys');
   const bigramRows = await sf.readInt64AsUint32('model.ngram.bigram_rows');
   const trigramKeys = await sf.readInt64AsBigInt('model.ngram.trigram_keys');
@@ -151,6 +155,7 @@ export async function loadBoris2CpuContext(
 
   const layers: LayerWasmWeights[] = [];
   for (let i = 0; i < cfg.numHiddenLayers; i++) {
+    if (signal?.aborted) throw new Error('Model loading aborted');
     const p = `model.layers.${i}`;
     const inputNorm = await sf.readFloat32(`${p}.input_layernorm.weight`);
     const postAttnNorm = await sf.readFloat32(`${p}.post_attention_layernorm.weight`);
@@ -617,7 +622,6 @@ export function forwardPrefillBatch(
   const attnAll = new Float32Array(nTokens * qd);
   const mlpAll = new Float32Array(nTokens * inter);
   const qkvConv = scratch.qkvConv;
-  const scores = scratch.scores;
   const ngramBuf = scratch.ngramBuf;
 
   const runChunkGemm = (
@@ -1107,9 +1111,10 @@ export class Boris2CpuEngine implements InferenceEngine {
     }>
   ) {}
 
-  public async load(onProgress: (p: LoadProgress) => void): Promise<void> {
+  public async load(onProgress: (p: LoadProgress) => void, signal?: AbortSignal): Promise<void> {
     this.status = { ...this.status, state: 'loading', error: undefined };
     try {
+      if (signal?.aborted) throw new Error('Model loading aborted');
       const { sf, tokenizer } = await this.openSafetensors();
       this.tokenizer = tokenizer;
       this.ctx = await loadBoris2CpuContext(
@@ -1122,7 +1127,8 @@ export class Boris2CpuEngine implements InferenceEngine {
             totalBytes: total,
             message: `Loading weights into WASM memory (${label})`,
           });
-        }
+        },
+        signal
       );
       this.status = {
         state: 'ready',
@@ -1139,6 +1145,8 @@ export class Boris2CpuEngine implements InferenceEngine {
         message: 'WASM/CPU runtime ready',
       });
     } catch (err) {
+      this.ctx = null;
+      this.tokenizer = null;
       const msg = err instanceof Error ? err.message : String(err);
       this.status = { ...this.status, state: 'error', error: msg };
       throw err;

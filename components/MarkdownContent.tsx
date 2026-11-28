@@ -8,6 +8,7 @@ import rehypeKatex from 'rehype-katex';
 import rehypeHighlight from 'rehype-highlight';
 import rehypeSanitize, { defaultSchema } from 'rehype-sanitize';
 import { Check, Copy } from 'lucide-react';
+import { copyToClipboard } from '../lib/utils';
 
 // Extend sanitize schema to allow KaTeX & highlight.js class names without raw HTML tags
 const SAFE_SCHEMA = {
@@ -71,12 +72,9 @@ function CodeBlock({ children, className }: { children?: React.ReactNode; classN
 
   const handleCopy = async () => {
     const text = extractText(children);
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyToClipboard(text)) {
       setCopied(true);
       setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // ignore clipboard restrictions
     }
   };
 

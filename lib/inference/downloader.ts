@@ -269,9 +269,16 @@ async function downloadSingleFileWithResume(
   // check move() first for zero-copy O(1) rename!)
   const partialHandle = await dir.getFileHandle(partialName, { create: false });
   const movable = partialHandle as unknown as { move?: (name: string) => Promise<void> };
+  let moved = false;
   if (typeof movable.move === 'function') {
-    await movable.move(spec.path);
-  } else {
+    try {
+      await movable.move(spec.path);
+      moved = true;
+    } catch {
+      moved = false;
+    }
+  }
+  if (!moved) {
     const destFh = await dir.getFileHandle(spec.path, { create: true });
     const srcAccess = await partialHandle.createSyncAccessHandle();
     const dstAccess = await destFh.createSyncAccessHandle();
@@ -280,6 +287,9 @@ async function downloadSingleFileWithResume(
       const buf = new Uint8Array(Math.min(CHUNK_HASH_BYTES, size));
       let offset = 0;
       while (offset < size) {
+        if (signal.aborted) {
+          throw new Error('Download aborted');
+        }
         const n = srcAccess.read(buf, { at: offset });
         if (n <= 0) break;
         dstAccess.write(buf.subarray(0, n), { at: offset });
