@@ -56,8 +56,8 @@ export default function AboutPage() {
           </div>
         </header>
 
-        <main className="mx-auto max-w-3xl space-y-6 px-6 py-8">
-          <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6">
+        <main className="mx-auto max-w-3xl space-y-6 px-4 py-6 sm:px-6 sm:py-8">
+          <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-6">
             <h1 className="text-xl font-semibold">Null AI</h1>
             <p className="mt-1 text-sm text-[var(--text-secondary)]">
               Your AI. Your device. Your data.
@@ -71,23 +71,29 @@ export default function AboutPage() {
             </p>
 
             <div className="mt-4 grid gap-4 border-t border-[var(--border-subtle)] pt-4 sm:grid-cols-3">
-              {MODEL_LIST.map((m) => (
-                <div
-                  key={m.id}
-                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5 text-xs"
-                >
-                  <div className="font-semibold text-[var(--text-primary)]">{m.displayName}</div>
-                  <div className="mt-1 font-mono text-[var(--text-secondary)]">{m.repo}</div>
-                  <div className="mt-2 flex items-center justify-between text-[var(--text-muted)]">
-                    <span className="font-mono">commit {m.commit.slice(0, 10)}</span>
-                    <span className="font-mono tabular-nums">{formatBytes(m.totalDownloadBytes)}</span>
+              {MODEL_LIST.map((m) => {
+                const rec = m.recommendedSettings;
+                return (
+                  <div
+                    key={m.id}
+                    className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5 text-xs"
+                  >
+                    <div className="font-semibold text-[var(--text-primary)]">{m.displayName}</div>
+                    <div className="mt-1 truncate font-mono text-[var(--text-secondary)]">{m.repo}</div>
+                    <div className="mt-2 flex items-center justify-between text-[var(--text-muted)]">
+                      <span className="font-mono">commit {m.commit.slice(0, 10)}</span>
+                      <span className="font-mono tabular-nums">{formatBytes(m.totalDownloadBytes)}</span>
+                    </div>
+                    <div className="mt-2 border-t border-[var(--border-subtle)] pt-1.5 font-mono text-[10px] text-[var(--text-muted)]">
+                      HF: t={rec.temperature} · p={rec.topP} · rep={rec.repetitionPenalty} · max={rec.maxNewTokens}
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </section>
 
-          <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6">
+          <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-6">
             <h2 className="text-base font-semibold">Privacy &amp; Tool Architecture</h2>
             <ul className="mt-3 list-disc space-y-2 pl-5 text-sm text-[var(--text-secondary)]">
               <li>
@@ -114,15 +120,15 @@ export default function AboutPage() {
             </ul>
           </section>
 
-          <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6">
+          <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-6">
             <h2 className="text-base font-semibold">Model &amp; Third-Party Credits</h2>
             <p className="mt-1 text-xs text-[var(--text-muted)]">
               Full license notices are included in the repository&apos;s <code>NOTICE</code> file.
             </p>
             <div className="mt-4 divide-y divide-[var(--border-subtle)] text-xs">
               {THIRD_PARTY_LICENSES.map((item) => (
-                <div key={item.name} className="flex items-center justify-between gap-4 py-2.5">
-                  <div>
+                <div key={item.name} className="flex flex-wrap items-center justify-between gap-2 py-2.5 sm:gap-4">
+                  <div className="min-w-0">
                     <div className="font-medium text-[var(--text-primary)]">{item.name}</div>
                     <div className="text-[var(--text-muted)]">{item.note}</div>
                   </div>

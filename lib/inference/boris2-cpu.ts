@@ -1261,6 +1261,12 @@ export class Boris2CpuEngine implements InferenceEngine {
         generatedIds.push(nextId);
         ids.push(nextId);
 
+        if (nextId === req.eosTokenId) {
+          rawText = this.tokenizer.decode(generatedIds, { skipSpecialTokens: false });
+          finishReason = 'stop';
+          break;
+        }
+
         rawText = this.tokenizer.decode(generatedIds, { skipSpecialTokens: false });
         // Hold back incomplete multi-byte UTF-8 replacement characters until completed
         const safeText = rawText.endsWith('\uFFFD') ? rawText.replace(/\uFFFD+$/, '') : rawText;
@@ -1284,10 +1290,6 @@ export class Boris2CpuEngine implements InferenceEngine {
           });
         }
 
-        if (nextId === req.eosTokenId) {
-          finishReason = 'stop';
-          break;
-        }
         if (matchRes.matched) {
           finishReason = 'stop';
           break;

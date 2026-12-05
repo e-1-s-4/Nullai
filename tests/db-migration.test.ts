@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DB_VERSION, DEFAULT_SETTINGS, migrateNullAiDb, type NullAiDbSchema } from '../lib/chat/db';
+import {
+  DB_VERSION,
+  DEFAULT_SETTINGS,
+  migrateNullAiDb,
+  resolveGenerationSettings,
+  type NullAiDbSchema,
+} from '../lib/chat/db';
 import type { IDBPDatabase } from 'idb';
 
 test('migrateNullAiDb creates required stores and indexes on fresh install and handles v1 -> v2 upgrade', () => {
@@ -34,10 +40,57 @@ test('migrateNullAiDb creates required stores and indexes on fresh install and h
   assert.equal(createdStores.length, beforeCount);
 });
 
-test('DEFAULT_SETTINGS enforces privacy-safe single-turn defaults and zero-temperature greedy parity', () => {
+test('DEFAULT_SETTINGS enables privacy-safe single-turn defaults and Hugging Face recommended presets', () => {
   assert.equal(DEFAULT_SETTINGS.multiTurnEnabled, false);
-  assert.equal(DEFAULT_SETTINGS.temperature, 0);
-  assert.equal(DEFAULT_SETTINGS.repetitionPenalty, 1.0);
+  assert.equal(DEFAULT_SETTINGS.useRecommendedSettings, true);
+  assert.equal(DEFAULT_SETTINGS.temperature, 0.7);
+  assert.equal(DEFAULT_SETTINGS.topP, 0.9);
+  assert.equal(DEFAULT_SETTINGS.repetitionPenalty, 1.1);
   assert.equal(DEFAULT_SETTINGS.maxNewTokens, 512);
   assert.equal(DEFAULT_SETTINGS.expandThinkingByDefault, false);
+
+  // Recommended mode resolves per-model HF generation_config values
+  const thinkRec = resolveGenerationSettings(DEFAULT_SETTINGS, 'boris-2-think');
+  assert.equal(thinkRec.usingRecommended, true);
+  assert.equal(thinkRec.temperature, 0.7);
+  assert.equal(thinkRec.topP, 0.9);
+  assert.equal(thinkRec.repetitionPenalty, 1.1);
+  assert.equal(thinkRec.maxNewTokens, 512);
+  assert.equal(thinkRec.reasoningEnabled, true);
+
+  const borisRec = resolveGenerationSettings(DEFAULT_SETTINGS, 'boris-2');
+  assert.equal(borisRec.usingRecommended, true);
+  assert.equal(borisRec.temperature, 0.8);
+  assert.equal(borisRec.topP, 0.95);
+  assert.equal(borisRec.repetitionPenalty, 1.0);
+  assert.equal(borisRec.maxNewTokens, 128);
+  assert.equal(borisRec.reasoningEnabled, false);
+
+  const klmRec = resolveGenerationSettings(DEFAULT_SETTINGS, 'klm-1.6');
+  assert.equal(klmRec.usingRecommended, true);
+  assert.equal(klmRec.temperature, 0.7);
+  assert.equal(klmRec.topP, 0.9);
+  assert.equal(klmRec.repetitionPenalty, 1.0);
+  assert.equal(klmRec.maxNewTokens, 200);
+  assert.equal(klmRec.reasoningEnabled, false);
+
+  // Manual custom settings override per-model defaults
+  const custom = resolveGenerationSettings(
+    {
+      ...DEFAULT_SETTINGS,
+      useRecommendedSettings: false,
+      temperature: 0.25,
+      topP: 0.85,
+      repetitionPenalty: 1.15,
+      maxNewTokens: 256,
+      reasoningEnabled: true,
+    },
+    'klm-1.6'
+  );
+  assert.equal(custom.usingRecommended, false);
+  assert.equal(custom.temperature, 0.25);
+  assert.equal(custom.topP, 0.85);
+  assert.equal(custom.repetitionPenalty, 1.15);
+  assert.equal(custom.maxNewTokens, 256);
+  assert.equal(custom.reasoningEnabled, true);
 });

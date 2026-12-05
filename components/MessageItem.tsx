@@ -445,12 +445,12 @@ function AssistantColumn({
   return (
     <div className="flex min-w-0 flex-col">
       {modelLabel && (
-        <div className="mb-2 flex items-center justify-between gap-2">
-          <span className="inline-flex items-center gap-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--text-primary)]">
+        <div className="mb-2.5 flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2">
+          <span className="truncate font-mono text-xs font-semibold text-[var(--text-primary)]">
             {modelLabel}
           </span>
           {status === 'streaming' && (
-            <span className="text-[11px] font-mono text-[var(--text-muted)]">Running…</span>
+            <span className="shrink-0 text-[11px] font-mono text-[var(--accent)]">Running…</span>
           )}
         </div>
       )}
@@ -736,7 +736,7 @@ export function MessageItem({
                 type="button"
                 onClick={handleCopy}
                 aria-label="Copy message"
-                className="inline-flex min-h-8 items-center gap-1 rounded-md px-2 py-1 opacity-100 transition-opacity hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100"
+                className="inline-flex min-h-9 items-center gap-1 rounded-md px-2 py-1 opacity-100 transition-opacity hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100"
               >
                 {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
                 <span>{copied ? 'Copied' : 'Copy'}</span>
@@ -749,7 +749,7 @@ export function MessageItem({
                   setIsEditing(true);
                 }}
                 aria-label="Edit message"
-                className="inline-flex min-h-8 items-center gap-1 rounded-md px-2 py-1 opacity-100 transition-opacity hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] disabled:opacity-30 focus-visible:outline-2 focus-visible:outline-[var(--accent)] md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100"
+                className="inline-flex min-h-9 items-center gap-1 rounded-md px-2 py-1 opacity-100 transition-opacity hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] disabled:opacity-30 focus-visible:outline-2 focus-visible:outline-[var(--accent)] md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100"
               >
                 <Pencil className="h-3.5 w-3.5" />
                 <span>Edit</span>
@@ -780,10 +780,10 @@ export function MessageItem({
       </span>
 
       {hasCompare && node.compareResult ? (
-        <div className="grid w-full grid-cols-1 gap-4 lg:grid-cols-2">
-          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+        <div className="grid w-full grid-cols-1 items-stretch gap-3 sm:gap-4 lg:grid-cols-2">
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 sm:p-4">
             <AssistantColumn
-              modelLabel={`${node.metadata?.modelName || 'Primary'} · ${getModelManifest(node.metadata?.modelId).paramLabel} FP32`}
+              modelLabel={`${node.metadata?.modelName || 'Primary'} · ${getModelManifest(node.metadata?.modelId).paramLabel}`}
               rawContent={node.rawContent}
               thinking={node.thinking}
               answer={node.answer}
@@ -799,9 +799,9 @@ export function MessageItem({
               onRetry={() => void regenerateAssistantNode(node.id)}
             />
           </div>
-          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 sm:p-4">
             <AssistantColumn
-              modelLabel={`${node.compareResult.modelName} · ${getModelManifest(node.compareResult.modelId).paramLabel} FP32`}
+              modelLabel={`${node.compareResult.modelName} · ${getModelManifest(node.compareResult.modelId).paramLabel}`}
               rawContent={node.compareResult.rawContent}
               thinking={node.compareResult.thinking}
               answer={node.compareResult.answer}
@@ -839,7 +839,7 @@ export function MessageItem({
       )}
 
       {/* Action & branch bar */}
-      <div className="mt-2 flex flex-wrap items-center gap-3 text-xs text-[var(--text-muted)]">
+      <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-[var(--text-muted)]">
         <BranchSwitcher
           siblingsCount={branchInfo.siblings.length}
           index={branchInfo.index}
@@ -852,7 +852,7 @@ export function MessageItem({
           type="button"
           onClick={handleCopy}
           aria-label="Copy response"
-          className="inline-flex min-h-8 items-center gap-1 rounded-md px-2 py-1 hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+          className="inline-flex min-h-9 items-center gap-1 rounded-md px-2 py-1 hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
         >
           {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
           <span>{copied ? 'Copied' : 'Copy'}</span>
@@ -863,7 +863,7 @@ export function MessageItem({
           disabled={isGenerating}
           onClick={() => void regenerateAssistantNode(node.id)}
           aria-label="Regenerate response"
-          className="inline-flex min-h-8 items-center gap-1 rounded-md px-2 py-1 hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+          className="inline-flex min-h-9 items-center gap-1 rounded-md px-2 py-1 hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
         >
           <RotateCcw className="h-3.5 w-3.5" />
           <span>Regenerate</span>

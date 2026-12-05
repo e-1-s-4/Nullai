@@ -162,7 +162,15 @@ export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
     ? [...manifest.stopStrings]
     : boris2Mode === 'completion'
       ? [...manifest.stopStrings]
-      : [...manifest.stopStrings, '\nUser:', '\n\nUser:'];
+      : [
+          ...manifest.stopStrings,
+          '\nUser:',
+          '\n\nUser:',
+          '\nHuman:',
+          '\n\nHuman:',
+          '\nQuestion:',
+          '\n\nQuestion:',
+        ];
 
   const serializeMessages = (msgs: ChatTurnMessage[], withPrompt: boolean): string => {
     if (isChatML) {

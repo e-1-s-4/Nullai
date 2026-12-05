@@ -375,7 +375,8 @@ export async function runAgentSwarm(params: RunSwarmParams): Promise<AgentSwarmO
     MIN_AGENT_INSTANCES,
     Math.min(MAX_AGENT_INSTANCES, Math.round(params.agentCount || 4))
   );
-  const temp = params.temperature <= 0 ? 0.7 : params.temperature;
+  const temp =
+    params.temperature <= 0 ? manifest.recommendedSettings.temperature : params.temperature;
   const timeBudgetMs = Math.max(15_000, params.timeBudgetMs ?? 120_000);
   const agentStates: Array<'queued' | 'running' | 'done' | 'error'> = Array.from(
     { length: n },
@@ -613,7 +614,8 @@ export async function runAgentSwarm(params: RunSwarmParams): Promise<AgentSwarmO
 
       const vis = extractVisibleAnswer(
         agentOut,
-        params.reasoningEnabled && manifest.isReasoningModel
+        params.reasoningEnabled &&
+          (manifest.isReasoningModel || Boolean(manifest.supportsThinkingTokens))
       );
       const valid = vis.complete && !agentLooped && vis.visible.trim().length > 0;
       instances.push({

@@ -1,5 +1,5 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
-import type { ModelId } from '../model/manifest';
+import { getModelManifest, type ModelId } from '../model/manifest';
 import type { Boris2PromptMode } from './prompt';
 import type { ChatNode, Conversation } from './tree';
 
@@ -14,6 +14,7 @@ export interface AppSettings {
   activeModelId: ModelId;
   compareModelId: ModelId | null;
   boris2PromptMode: Boris2PromptMode;
+  useRecommendedSettings: boolean;
   systemPrompt: string;
   temperature: number;
   topP: number;
@@ -42,10 +43,11 @@ export const DEFAULT_SETTINGS: AppSettings = {
   activeModelId: 'boris-2-think',
   compareModelId: null,
   boris2PromptMode: 'qa',
+  useRecommendedSettings: true,
   systemPrompt: '',
-  temperature: 0,
+  temperature: 0.7,
   topP: 0.9,
-  repetitionPenalty: 1.0,
+  repetitionPenalty: 1.1,
   maxNewTokens: 512,
   expandThinkingByDefault: false,
   reasoningEnabled: true,
@@ -62,6 +64,47 @@ export const DEFAULT_SETTINGS: AppSettings = {
   multiTurnCount: 4,
   limitationsDismissed: false,
 };
+
+export interface ResolvedGenerationSettings {
+  temperature: number;
+  topP: number;
+  repetitionPenalty: number;
+  maxNewTokens: number;
+  reasoningEnabled: boolean;
+  boris2PromptMode: Boris2PromptMode;
+  usingRecommended: boolean;
+}
+
+export function resolveGenerationSettings(
+  settings: AppSettings,
+  modelId: ModelId = settings.activeModelId
+): ResolvedGenerationSettings {
+  const manifest = getModelManifest(modelId);
+  const rec = manifest.recommendedSettings;
+  if (settings.useRecommendedSettings) {
+    return {
+      temperature: rec.temperature,
+      topP: rec.topP,
+      repetitionPenalty: rec.repetitionPenalty,
+      maxNewTokens: rec.maxNewTokens,
+      reasoningEnabled: manifest.isReasoningModel ? settings.reasoningEnabled : rec.reasoningEnabled,
+      boris2PromptMode: settings.boris2PromptMode,
+      usingRecommended: true,
+    };
+  }
+  return {
+    temperature: settings.temperature,
+    topP: settings.topP,
+    repetitionPenalty: settings.repetitionPenalty,
+    maxNewTokens: settings.maxNewTokens,
+    reasoningEnabled:
+      manifest.isReasoningModel || manifest.supportsThinkingTokens
+        ? settings.reasoningEnabled
+        : false,
+    boris2PromptMode: settings.boris2PromptMode,
+    usingRecommended: false,
+  };
+}
 
 export const DB_NAME = 'null-ai-db';
 export const DB_VERSION = 2;

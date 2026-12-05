@@ -155,7 +155,8 @@ async function canUseWebGpu(manifest?: ModelManifest): Promise<boolean> {
     return (
       adapter.limits.maxStorageBufferBindingSize >= minStorage &&
       adapter.limits.maxBufferSize >= minStorage &&
-      adapter.limits.maxComputeInvocationsPerWorkgroup >= 256
+      adapter.limits.maxComputeInvocationsPerWorkgroup >= 256 &&
+      adapter.limits.maxComputeWorkgroupStorageSize >= 16384
     );
   } catch {
     return false;

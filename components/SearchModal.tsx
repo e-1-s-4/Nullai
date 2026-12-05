@@ -77,7 +77,7 @@ export function SearchModal() {
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
           transition={{ duration: 0.14 }}
-          className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 p-4 pt-16"
+          className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 p-3 pt-6 sm:p-4 sm:pt-16"
           role="dialog"
           aria-modal="true"
           aria-label="Search conversations"
@@ -138,7 +138,7 @@ export function SearchModal() {
               </button>
             </div>
 
-            <div className="max-h-[60vh] overflow-y-auto p-2">
+            <div className="max-h-[65dvh] overflow-y-auto p-2 sm:max-h-[60vh]">
               {!query.trim() ? (
                 <p className="px-3 py-6 text-center text-xs text-[var(--text-muted)]">
                   Type to search locally across all stored conversations.

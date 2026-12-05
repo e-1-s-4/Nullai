@@ -27,6 +27,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAppStore } from '../lib/store/app-store';
+import { resolveGenerationSettings } from '../lib/chat/db';
 import { getActiveBranchNodes } from '../lib/chat/tree';
 import { useOnlineStatus } from '../hooks/use-pwa-install';
 import { formatBytes, getModelManifest, MODEL_LIST, type ModelId } from '../lib/model/manifest';
@@ -100,6 +101,7 @@ export function ChatWorkspace() {
     settings,
     cachedModels,
     modelCached,
+    capabilities,
     isDownloadingOrLoading,
     loadProgress,
     engineStatus,
@@ -158,14 +160,15 @@ export function ChatWorkspace() {
   const compareManifest = settings.compareModelId
     ? getModelManifest(settings.compareModelId)
     : null;
+  const resolvedActive = resolveGenerationSettings(settings, activeManifest.id);
   const usesBasePromptMode =
     !activeManifest.supportsChatML ||
     Boolean(compareManifest && !compareManifest.supportsChatML);
   const usesThinkingModel = Boolean(
-    activeManifest.supportsChatML ||
-      activeManifest.supportsThinkingTokens ||
-      compareManifest?.supportsChatML ||
-      compareManifest?.supportsThinkingTokens
+    activeManifest.isReasoningModel ||
+      compareManifest?.isReasoningModel ||
+      (!settings.useRecommendedSettings &&
+        (activeManifest.supportsThinkingTokens || compareManifest?.supportsThinkingTokens))
   );
 
   const activeToolCount = [
@@ -249,6 +252,8 @@ export function ChatWorkspace() {
     activeConversationId,
     settings.activeModelId,
     settings.boris2PromptMode,
+    settings.useRecommendedSettings,
+    settings.maxNewTokens,
     settings.multiTurnEnabled,
     settings.multiTurnCount,
     settings.reasoningEnabled,
@@ -365,7 +370,7 @@ export function ChatWorkspace() {
     Boolean(compareManifest) && !cachedModels[compareManifest!.id]?.ready;
   const maxWidthClass =
     settings.compareModelId || visibleNodes.some((n) => Boolean(n.compareResult))
-      ? 'max-w-[1040px]'
+      ? 'max-w-[1160px]'
       : 'max-w-[740px]';
 
   const ctxRatio = liveContextWindow > 0 ? Math.min(1, liveContextUsed / liveContextWindow) : 0;
@@ -383,8 +388,8 @@ export function ChatWorkspace() {
   return (
     <div className="flex min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]">
       {/* Top Workspace Header */}
-      <header className="flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 sm:px-4">
-        <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
+      <header className="flex min-h-14 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 sm:px-4">
+        <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
           {!sidebarOpen && (
             <div className="hidden items-center gap-1 md:flex">
               <button
@@ -421,20 +426,20 @@ export function ChatWorkspace() {
             onClick={() => setSidebarOpen(true)}
             aria-label="Open menu"
             aria-expanded={sidebarOpen}
-            className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] md:hidden"
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] md:hidden"
           >
             <Menu className="h-4 w-4" />
           </button>
 
           {/* Primary Model Selector */}
-          <label className="flex items-center gap-1.5 text-xs">
+          <label className="flex min-w-0 items-center gap-1.5 text-xs">
             <span className="sr-only">Active model</span>
             <select
               aria-label="Active model"
               disabled={isGenerating || isDownloadingOrLoading}
               value={settings.activeModelId}
               onChange={(e) => void selectActiveModel(e.target.value as ModelId)}
-              className="h-9 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 text-xs font-semibold text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] disabled:opacity-50"
+              className="h-10 min-w-0 max-w-[168px] truncate rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 text-xs font-semibold text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] disabled:opacity-50 sm:h-9 sm:max-w-none"
             >
               {MODEL_LIST.map((m) => (
                 <option key={m.id} value={m.id}>
@@ -445,7 +450,7 @@ export function ChatWorkspace() {
             </select>
           </label>
 
-          {/* Compare With Selector */}
+          {/* Compare With Selector (Desktop) */}
           <label className="hidden items-center gap-1 text-xs sm:flex">
             <Columns2 className="h-3.5 w-3.5 text-[var(--text-muted)]" />
             <span className="sr-only">Compare with model</span>
@@ -470,10 +475,10 @@ export function ChatWorkspace() {
             </select>
           </label>
 
-          {/* Base-model prompt mode toggle when Boris-2 or KLM 1.6 is active or compared */}
+          {/* Base-model prompt mode toggle (Desktop) */}
           {usesBasePromptMode && (
             <div
-              className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-[11px]"
+              className="hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-[11px] sm:inline-flex"
               role="group"
               aria-label="Base model prompt mode"
             >
@@ -505,7 +510,7 @@ export function ChatWorkspace() {
           )}
         </div>
 
-        <div className="flex items-center gap-1.5 text-xs text-[var(--text-secondary)] sm:gap-2">
+        <div className="flex shrink-0 items-center gap-1 text-xs text-[var(--text-secondary)] sm:gap-2">
           <span className="hidden truncate md:inline">{statusLabel}</span>
           {isGenerating && liveTokensPerSec > 0 && (
             <span className="font-mono tabular-nums text-[var(--text-muted)] whitespace-nowrap">
@@ -518,7 +523,7 @@ export function ChatWorkspace() {
               onClick={() => void clearCurrentChatWithUndo()}
               aria-label="Clear conversation"
               title="Clear chat (with undo)"
-              className="inline-flex h-9 items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-2.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] whitespace-nowrap"
+              className="inline-flex h-10 items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-2.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] whitespace-nowrap sm:h-9"
             >
               <Trash2 className="h-3.5 w-3.5" />
               <span className="hidden lg:inline">Clear</span>
@@ -530,7 +535,7 @@ export function ChatWorkspace() {
               onClick={handleExportCurrentMd}
               aria-label="Export conversation as Markdown"
               title="Export Markdown"
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] px-2.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] whitespace-nowrap"
+              className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] px-2.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] whitespace-nowrap sm:h-9"
             >
               <Download className="h-3.5 w-3.5" />
               <span className="hidden lg:inline">Markdown</span>
@@ -540,12 +545,76 @@ export function ChatWorkspace() {
             type="button"
             onClick={() => setSettingsOpen(true)}
             aria-label="Open settings"
-            className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+            className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] sm:h-9 sm:w-9"
           >
             <Settings className="h-4 w-4" />
           </button>
         </div>
       </header>
+
+      {/* Mobile Secondary Controls Bar (Compare + Base Prompt Mode) */}
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 px-3 py-1.5 text-xs sm:hidden">
+        <label className="flex min-w-0 flex-1 items-center gap-1.5">
+          <Columns2 className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+          <span className="sr-only">Compare with model (mobile)</span>
+          <select
+            aria-label="Compare with model (mobile)"
+            disabled={isGenerating}
+            value={settings.compareModelId ?? ''}
+            onChange={(e) =>
+              void updateSettings({
+                compareModelId: (e.target.value || null) as ModelId | null,
+              })
+            }
+            className="h-8 min-w-0 flex-1 truncate rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 text-xs text-[var(--text-secondary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] disabled:opacity-50"
+          >
+            <option value="">Compare: Off</option>
+            {MODEL_LIST.filter((m) => m.id !== settings.activeModelId).map((m) => (
+              <option key={m.id} value={m.id}>
+                vs {m.displayName}
+                {cachedModels[m.id]?.ready ? '' : ' (download)'}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        {usesBasePromptMode ? (
+          <div
+            className="inline-flex shrink-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-[11px]"
+            role="group"
+            aria-label="Base model prompt mode (mobile)"
+          >
+            <button
+              type="button"
+              disabled={isGenerating}
+              onClick={() => void updateSettings({ boris2PromptMode: 'qa' })}
+              className={`rounded px-2 py-1 font-medium transition-colors ${
+                settings.boris2PromptMode === 'qa'
+                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              Q&amp;A
+            </button>
+            <button
+              type="button"
+              disabled={isGenerating}
+              onClick={() => void updateSettings({ boris2PromptMode: 'completion' })}
+              className={`rounded px-2 py-1 font-medium transition-colors ${
+                settings.boris2PromptMode === 'completion'
+                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              Continue
+            </button>
+          </div>
+        ) : (
+          <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
+            {resolvedActive.usingRecommended ? 'HF preset' : 'Custom'}
+          </span>
+        )}
+      </div>
 
       {/* Banners (offline, SW update, compare cache prompt) */}
       {!isOnline && (
@@ -724,7 +793,11 @@ export function ChatWorkspace() {
                   </p>
                   {engineStatus.backend === 'wasm-cpu' && (
                     <p className="mt-1.5 text-xs text-[var(--text-muted)]">
-                      Running locally on CPU/WASM fallback.
+                      {capabilities?.hasWebGpu &&
+                      !capabilities.hasFullBorisWebGpu &&
+                      activeManifest.architecture.modelType === 'boris2'
+                        ? 'GPU buffer limit is under 64 MiB; Boris-2 uses CPU/WASM while KLM 1.6 supports WebGPU.'
+                        : 'Running locally on CPU/WASM fallback.'}
                     </p>
                   )}
 
@@ -854,7 +927,7 @@ export function ChatWorkspace() {
           )}
 
           {/* Composer + Controls Strip */}
-          <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-4 py-3">
+          <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-4 sm:py-3">
             <div className={`mx-auto w-full ${maxWidthClass}`}>
               {(runtimeError || liveWarning) && (
                 <div
@@ -936,24 +1009,34 @@ export function ChatWorkspace() {
                     </button>
 
                     {quickToolsOpen && (
-                      <div className="absolute bottom-10 left-0 z-40 w-80 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3.5 text-xs shadow-lg">
-                        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-2">
+                      <div className="fixed inset-x-3 bottom-24 z-40 max-h-[68dvh] overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3.5 text-xs shadow-xl sm:absolute sm:inset-x-auto sm:bottom-10 sm:left-0 sm:max-h-[74vh] sm:w-[340px]">
+                        <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2">
                           <span className="font-semibold text-[var(--text-primary)]">
-                            Tools &amp; Generation Controls
+                            Tools &amp; Generation
                           </span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setQuickToolsOpen(false);
-                              setSettingsOpen(true);
-                            }}
-                            className="text-[11px] font-medium text-[var(--accent)] hover:underline"
-                          >
-                            All settings
-                          </button>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setQuickToolsOpen(false);
+                                setSettingsOpen(true);
+                              }}
+                              className="text-[11px] font-medium text-[var(--accent)] hover:underline"
+                            >
+                              All settings
+                            </button>
+                            <button
+                              type="button"
+                              aria-label="Close tools popover"
+                              onClick={() => setQuickToolsOpen(false)}
+                              className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
                         </div>
 
-                        <div className="mt-2.5 space-y-2">
+                        <div className="mt-2.5 space-y-2.5">
                           <div className="text-[11px] font-medium text-[var(--text-muted)]">
                             Local &amp; Web Tools
                           </div>
@@ -999,7 +1082,7 @@ export function ChatWorkspace() {
                                   type="button"
                                   aria-pressed={t.val}
                                   onClick={() => void updateSettings({ [t.key]: !t.val })}
-                                  className={`flex items-center gap-1.5 rounded-md border px-2 py-1.5 text-left transition-colors ${
+                                  className={`flex min-h-9 items-center gap-1.5 rounded-md border px-2 py-1.5 text-left transition-colors ${
                                     t.val
                                       ? 'border-[var(--accent)] bg-[var(--accent-soft)] font-medium text-[var(--text-primary)]'
                                       : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)]'
@@ -1012,7 +1095,48 @@ export function ChatWorkspace() {
                             })}
                           </div>
 
-                          <div className="space-y-2 border-t border-[var(--border-subtle)] pt-2">
+                          <div className="space-y-2.5 border-t border-[var(--border-subtle)] pt-2.5">
+                            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5">
+                              <label className="flex items-center justify-between gap-2">
+                                <span className="font-medium text-[var(--text-primary)]">
+                                  HF recommended settings
+                                </span>
+                                <input
+                                  type="checkbox"
+                                  checked={settings.useRecommendedSettings}
+                                  onChange={(e) =>
+                                    void updateSettings({
+                                      useRecommendedSettings: e.target.checked,
+                                    })
+                                  }
+                                  className="h-4 w-4 accent-[var(--accent)]"
+                                />
+                              </label>
+                              <div className="mt-1 flex items-center justify-between gap-2 font-mono text-[10px] text-[var(--text-muted)]">
+                                <span>
+                                  {activeManifest.shortName}: t={activeManifest.recommendedSettings.temperature} · p={activeManifest.recommendedSettings.topP} · rep={activeManifest.recommendedSettings.repetitionPenalty} · max={activeManifest.recommendedSettings.maxNewTokens}
+                                </span>
+                                {settings.useRecommendedSettings && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const rec = activeManifest.recommendedSettings;
+                                      void updateSettings({
+                                        useRecommendedSettings: false,
+                                        temperature: rec.temperature,
+                                        topP: rec.topP,
+                                        repetitionPenalty: rec.repetitionPenalty,
+                                        maxNewTokens: rec.maxNewTokens,
+                                      });
+                                    }}
+                                    className="shrink-0 font-sans font-medium text-[var(--accent)] hover:underline"
+                                  >
+                                    Customize
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
                             <label className="flex items-center justify-between">
                               <span className="text-[var(--text-primary)]">Keep thinking in history</span>
                               <input
@@ -1035,48 +1159,103 @@ export function ChatWorkspace() {
                                 className="h-3.5 w-3.5 accent-[var(--accent)]"
                               />
                             </label>
-                            <div>
-                              <div className="flex justify-between text-[var(--text-secondary)]">
-                                <span>Temperature</span>
-                                <span className="font-mono">
-                                  {settings.temperature === 0
-                                    ? '0 (greedy)'
-                                    : settings.temperature.toFixed(2)}
-                                </span>
+
+                            <div className="grid grid-cols-2 gap-2.5">
+                              <div>
+                                <div className="flex justify-between text-[var(--text-secondary)]">
+                                  <span>Temp</span>
+                                  <span className="font-mono">
+                                    {resolvedActive.temperature === 0
+                                      ? '0 (greedy)'
+                                      : resolvedActive.temperature.toFixed(2)}
+                                  </span>
+                                </div>
+                                <input
+                                  type="range"
+                                  min={0}
+                                  max={1.5}
+                                  step={0.05}
+                                  disabled={settings.useRecommendedSettings}
+                                  value={resolvedActive.temperature}
+                                  onChange={(e) =>
+                                    void updateSettings({
+                                      temperature: parseFloat(e.target.value),
+                                    })
+                                  }
+                                  className="mt-1 w-full accent-[var(--accent)] disabled:opacity-45"
+                                />
                               </div>
-                              <input
-                                type="range"
-                                min={0}
-                                max={1.5}
-                                step={0.05}
-                                value={settings.temperature}
-                                onChange={(e) =>
-                                  void updateSettings({
-                                    temperature: parseFloat(e.target.value),
-                                  })
-                                }
-                                className="mt-1 w-full accent-[var(--accent)]"
-                              />
-                            </div>
-                            <div>
-                              <div className="flex justify-between text-[var(--text-secondary)]">
-                                <span>Max tokens</span>
-                                <span className="font-mono">{settings.maxNewTokens}</span>
+                              <div>
+                                <div className="flex justify-between text-[var(--text-secondary)]">
+                                  <span>Top-p</span>
+                                  <span className="font-mono">
+                                    {resolvedActive.temperature === 0
+                                      ? 'Off'
+                                      : resolvedActive.topP.toFixed(2)}
+                                  </span>
+                                </div>
+                                <input
+                                  type="range"
+                                  min={0.1}
+                                  max={1.0}
+                                  step={0.05}
+                                  disabled={
+                                    settings.useRecommendedSettings ||
+                                    resolvedActive.temperature === 0
+                                  }
+                                  value={resolvedActive.topP}
+                                  onChange={(e) =>
+                                    void updateSettings({
+                                      topP: parseFloat(e.target.value),
+                                    })
+                                  }
+                                  className="mt-1 w-full accent-[var(--accent)] disabled:opacity-45"
+                                />
                               </div>
-                              <input
-                                type="range"
-                                min={64}
-                                max={1536}
-                                step={32}
-                                value={settings.maxNewTokens}
-                                onChange={(e) =>
-                                  void updateSettings({
-                                    maxNewTokens: parseInt(e.target.value, 10),
-                                  })
-                                }
-                                className="mt-1 w-full accent-[var(--accent)]"
-                              />
+                              <div>
+                                <div className="flex justify-between text-[var(--text-secondary)]">
+                                  <span>Rep penalty</span>
+                                  <span className="font-mono">
+                                    {resolvedActive.repetitionPenalty.toFixed(2)}
+                                  </span>
+                                </div>
+                                <input
+                                  type="range"
+                                  min={1.0}
+                                  max={1.5}
+                                  step={0.05}
+                                  disabled={settings.useRecommendedSettings}
+                                  value={resolvedActive.repetitionPenalty}
+                                  onChange={(e) =>
+                                    void updateSettings({
+                                      repetitionPenalty: parseFloat(e.target.value),
+                                    })
+                                  }
+                                  className="mt-1 w-full accent-[var(--accent)] disabled:opacity-45"
+                                />
+                              </div>
+                              <div>
+                                <div className="flex justify-between text-[var(--text-secondary)]">
+                                  <span>Max tokens</span>
+                                  <span className="font-mono">{resolvedActive.maxNewTokens}</span>
+                                </div>
+                                <input
+                                  type="range"
+                                  min={64}
+                                  max={1536}
+                                  step={32}
+                                  disabled={settings.useRecommendedSettings}
+                                  value={resolvedActive.maxNewTokens}
+                                  onChange={(e) =>
+                                    void updateSettings({
+                                      maxNewTokens: parseInt(e.target.value, 10),
+                                    })
+                                  }
+                                  className="mt-1 w-full accent-[var(--accent)] disabled:opacity-45"
+                                />
+                              </div>
                             </div>
+
                             {settings.agentMode && (
                               <>
                                 <div>
@@ -1206,13 +1385,14 @@ export function ChatWorkspace() {
               </form>
 
               <div className="mt-1.5 flex items-center justify-between gap-2 px-1 text-[11px] text-[var(--text-muted)]">
-                <span>
+                <span className="truncate">
                   {settings.agentMode
-                    ? `Agent Swarm (${settings.agentInstances} candidates)`
+                    ? `Agent Swarm (${settings.agentInstances})`
                     : settings.multiTurnEnabled
-                      ? `Multi-turn (last ${settings.multiTurnCount} msgs)`
-                      : 'Single-turn mode'}
-                  {activeToolCount > 0 ? ` · ${activeToolCount} tool(s) active` : ''}
+                      ? `Multi-turn (${settings.multiTurnCount} msgs)`
+                      : 'Single-turn'}
+                  {` · ${resolvedActive.usingRecommended ? 'HF preset' : 'Custom'} (${resolvedActive.temperature.toFixed(1)}/${resolvedActive.maxNewTokens}t)`}
+                  {activeToolCount > 0 ? ` · ${activeToolCount} tool(s)` : ''}
                 </span>
                 <span className="hidden sm:inline whitespace-nowrap">
                   Enter to send · Shift+Enter newline · Ctrl+K search

@@ -1986,6 +1986,12 @@ export class KlmCpuEngine implements InferenceEngine {
         generatedIds.push(nextId);
         ids.push(nextId);
 
+        if (nextId === req.eosTokenId) {
+          rawText = this.tokenizer.decode(generatedIds, { skipSpecialTokens: false });
+          finishReason = 'stop';
+          break;
+        }
+
         rawText = this.tokenizer.decode(generatedIds, { skipSpecialTokens: false });
         const safeText = rawText.endsWith('\uFFFD') ? rawText.replace(/\uFFFD+$/, '') : rawText;
         const delta = safeText.length > emittedRaw.length ? safeText.slice(emittedRaw.length) : '';
@@ -2006,7 +2012,7 @@ export class KlmCpuEngine implements InferenceEngine {
           });
         }
 
-        if (nextId === req.eosTokenId || matchRes.matched) {
+        if (matchRes.matched) {
           finishReason = 'stop';
           break;
         }
@@ -2098,13 +2104,17 @@ export class KlmCpuEngine implements InferenceEngine {
         ? req.promptIds.slice(req.promptIds.length - cfg.maxPositionEmbeddings)
         : req.promptIds;
     const cache = createKlmCpuCache(cfg, clampedIds.length);
-    const { lastLogits } = forwardKlmPrefillBatch(
+    const prefillRes = await forwardKlmPrefillBatchAsync(
       this.ctx,
       cache,
       clampedIds,
       clampedIds.length,
-      false
+      () => this.aborted
     );
+    if (prefillRes.aborted || prefillRes.lastLogits.length === 0) {
+      return req.optionTokenIds.map(() => 1 / req.optionTokenIds.length);
+    }
+    const { lastLogits } = prefillRes;
     const temp = Math.max(0.05, req.temperature ?? 1.0);
     const rawVals = req.optionTokenIds.map((id) => (lastLogits[id] ?? -1e9) / temp);
     let maxVal = -Infinity;

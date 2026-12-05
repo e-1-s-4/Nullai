@@ -6,6 +6,7 @@ import {
   DEFAULT_SETTINGS,
   deleteConversationFromDb,
   loadAllConversationsAndNodes,
+  resolveGenerationSettings,
   saveConversationAndNodes,
   saveConversationOnly,
   saveNodeOnly,
@@ -67,7 +68,9 @@ function newId(prefix: string): string {
 
 export interface BrowserCapabilities {
   hasWebGpu: boolean;
+  hasFullBorisWebGpu: boolean;
   hasWebGpuApi: boolean;
+  maxStorageBufferBindingSize: number | null;
   opfsSupported: boolean;
   locksSupported: boolean;
   crossOriginIsolated: boolean;
@@ -183,7 +186,9 @@ async function detectCapabilities(): Promise<BrowserCapabilities> {
   if (typeof navigator === 'undefined') {
     return {
       hasWebGpu: false,
+      hasFullBorisWebGpu: false,
       hasWebGpuApi: false,
+      maxStorageBufferBindingSize: null,
       opfsSupported: false,
       locksSupported: false,
       crossOriginIsolated: false,
@@ -196,29 +201,48 @@ async function detectCapabilities(): Promise<BrowserCapabilities> {
   const isChromium = /Chrome|Edg/i.test(ua) && !/OPR|Opera/i.test(ua);
   const hasWebGpuApi = 'gpu' in navigator && Boolean(navigator.gpu);
   let hasWebGpu = false;
+  let hasFullBorisWebGpu = false;
+  let maxStorageBufferBindingSize: number | null = null;
   if (hasWebGpuApi && navigator.gpu) {
     try {
       const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-      const minStorage = 8_519_680;
-      hasWebGpu = Boolean(
-        adapter &&
-          adapter.limits.maxStorageBufferBindingSize >= minStorage &&
-          adapter.limits.maxBufferSize >= minStorage &&
-          adapter.limits.maxComputeInvocationsPerWorkgroup >= 256
-      );
+      if (adapter) {
+        maxStorageBufferBindingSize = adapter.limits.maxStorageBufferBindingSize;
+        const commonOk =
+          adapter.limits.maxComputeInvocationsPerWorkgroup >= 256 &&
+          adapter.limits.maxComputeWorkgroupStorageSize >= 16384;
+        hasWebGpu =
+          commonOk &&
+          adapter.limits.maxStorageBufferBindingSize >= 8_519_680 &&
+          adapter.limits.maxBufferSize >= 8_519_680;
+        hasFullBorisWebGpu =
+          commonOk &&
+          adapter.limits.maxStorageBufferBindingSize >= 67_108_864 &&
+          adapter.limits.maxBufferSize >= 67_108_864;
+      }
     } catch {
       hasWebGpu = false;
+      hasFullBorisWebGpu = false;
     }
   }
   return {
     hasWebGpu,
+    hasFullBorisWebGpu,
     hasWebGpuApi,
+    maxStorageBufferBindingSize,
     opfsSupported: Boolean(navigator.storage && typeof navigator.storage.getDirectory === 'function'),
     locksSupported: 'locks' in navigator && Boolean(navigator.locks),
     crossOriginIsolated: typeof crossOriginIsolated !== 'undefined' ? crossOriginIsolated : false,
     isChromiumDesktopLikely: isChromium && !isMobile,
     userAgent: ua,
   };
+}
+
+function isModelAvailableForRun(state: AppState, modelId: ModelId): boolean {
+  return Boolean(
+    state.cachedModels[modelId]?.ready ||
+      (state.engineStatus.state === 'ready' && state.engineStatus.modelId === modelId)
+  );
 }
 
 function sortConversations(list: Conversation[]): Conversation[] {
@@ -743,22 +767,23 @@ export const useAppStore = create<AppState>((set, get) => ({
     const enabledTools = enabledToolsFromSettings(settings);
     const toolsSysPrompt = buildToolsSystemPrompt(enabledTools);
 
+    const resolved = resolveGenerationSettings(settings, settings.activeModelId);
     const built = buildPrompt({
       currentUserMessage: draftText,
       historyOnActiveBranch: historyInputs,
       systemPrompt: settings.systemPrompt,
       toolsSystemPrompt: toolsSysPrompt,
       modelId: settings.activeModelId,
-      boris2PromptMode: settings.boris2PromptMode,
-      reasoningEnabled: settings.reasoningEnabled,
+      boris2PromptMode: resolved.boris2PromptMode,
+      reasoningEnabled: resolved.reasoningEnabled,
       keepReasoning: settings.keepReasoning,
       multiTurnEnabled: settings.multiTurnEnabled,
       multiTurnCount: settings.multiTurnCount,
-      maxNewTokens: settings.maxNewTokens,
+      maxNewTokens: resolved.maxNewTokens,
       countTokens: (s) => Math.ceil(s.length / 3.6) + 8,
     });
 
-    if (state.engineStatus.state === 'ready') {
+    if (isModelAvailableForRun(state, settings.activeModelId)) {
       try {
         const ids = await inferenceClient.encodeText(built.serialized, settings.activeModelId);
         if (!get().isGenerating) {
@@ -782,8 +807,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const trimmed = text.trim();
     if (!trimmed || get().isGenerating || generationLock) return;
     const activeId = get().settings.activeModelId;
-    const activeCached = get().cachedModels[activeId]?.ready || get().engineStatus.state === 'ready';
-    if (!activeCached) {
+    if (!isModelAvailableForRun(get(), activeId)) {
       set({
         runtimeError: `${getModelManifest(activeId).displayName} is not downloaded yet. Download it first.`,
       });
@@ -841,6 +865,13 @@ export const useAppStore = create<AppState>((set, get) => ({
   async editUserNode(nodeId: string, newText: string) {
     const trimmed = newText.trim();
     if (!trimmed || get().isGenerating || generationLock) return;
+    const activeId = get().settings.activeModelId;
+    if (!isModelAvailableForRun(get(), activeId)) {
+      set({
+        runtimeError: `${getModelManifest(activeId).displayName} is not downloaded yet. Download it first.`,
+      });
+      return;
+    }
     const orig = get().nodesById[nodeId];
     if (!orig || orig.role !== 'user') return;
     const conv = get().conversations.find((c) => c.id === orig.conversationId);
@@ -882,6 +913,13 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   async regenerateAssistantNode(assistantNodeId: string) {
     if (get().isGenerating || generationLock) return;
+    const activeId = get().settings.activeModelId;
+    if (!isModelAvailableForRun(get(), activeId)) {
+      set({
+        runtimeError: `${getModelManifest(activeId).displayName} is not downloaded yet. Download it first.`,
+      });
+      return;
+    }
     const asst = get().nodesById[assistantNodeId];
     if (!asst || asst.role !== 'assistant' || !asst.parentId) return;
     generationLock = true;
@@ -897,6 +935,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (get().isGenerating || generationLock) return;
     const asst = get().nodesById[assistantNodeId];
     if (!asst || asst.role !== 'assistant' || !asst.parentId || !asst.compareResult) return;
+    const compareId = asst.compareResult.modelId;
+    if (!isModelAvailableForRun(get(), compareId)) {
+      set({
+        runtimeError: `${getModelManifest(compareId).displayName} is not downloaded yet. Download it first.`,
+      });
+      return;
+    }
     const conv = get().conversations.find((c) => c.id === asst.conversationId);
     if (!conv) return;
     generationLock = true;
@@ -1050,6 +1095,540 @@ async function ensureModelReadyInWorker(
   set({ engineStatus: nextStatus, loadProgress: null });
 }
 
+type SlotPatch = Partial<CompareBranchResult> & {
+  status?: ChatNode['status'];
+  errorMessage?: string;
+};
+
+interface ExecuteSlotTrajectoryParams {
+  asstNodeId: string;
+  userPromptText: string;
+  priorNodes: ChatNode[];
+  targetModelId: ModelId;
+  slot: 'primary' | 'compare';
+  patchSlot: (slot: 'primary' | 'compare', patch: SlotPatch, flushImmediate?: boolean) => void;
+  awaitPendingDb: () => Promise<void>;
+  set: (partial: Partial<AppState> | ((s: AppState) => Partial<AppState>)) => void;
+  get: () => AppState;
+}
+
+async function executeSlotTrajectory({
+  asstNodeId,
+  userPromptText,
+  priorNodes,
+  targetModelId,
+  slot,
+  patchSlot,
+  awaitPendingDb,
+  set,
+  get,
+}: ExecuteSlotTrajectoryParams): Promise<void> {
+  const settings = get().settings;
+  const resolved = resolveGenerationSettings(settings, targetModelId);
+  const manifest = getModelManifest(targetModelId);
+  const enabledTools = enabledToolsFromSettings(settings);
+  const historyInputs = priorNodes.map((n) => ({
+    role: n.role,
+    text: n.role === 'user' ? n.rawContent : n.answer || n.rawContent,
+    thinking: n.thinking,
+  }));
+
+  const slotStartMs = Date.now();
+  set({ thinkingStartTimeMs: slotStartMs, liveTokensPerSec: 0 });
+  if (slot === 'compare') {
+    set({ activeCompareStreamingNodeId: asstNodeId });
+  }
+
+  try {
+    await ensureModelReadyInWorker(targetModelId, set, get);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    patchSlot(
+      slot,
+      {
+        status: 'error',
+        errorMessage: msg,
+      },
+      true
+    );
+    if (slot === 'primary') {
+      set({ runtimeError: msg });
+    }
+    return;
+  }
+
+  // 1. Agent Swarm mode
+  if (settings.agentMode) {
+    try {
+      const outcome = await runAgentSwarm({
+        modelId: targetModelId,
+        boris2PromptMode: resolved.boris2PromptMode,
+        userMessage: userPromptText,
+        history: historyInputs,
+        systemPrompt: settings.systemPrompt,
+        reasoningEnabled: resolved.reasoningEnabled,
+        keepReasoning: settings.keepReasoning,
+        multiTurnEnabled: settings.multiTurnEnabled,
+        multiTurnCount: settings.multiTurnCount,
+        temperature: resolved.temperature,
+        topP: resolved.topP,
+        repetitionPenalty: resolved.repetitionPenalty,
+        maxNewTokens: resolved.maxNewTokens,
+        enabledTools,
+        agentCount: settings.agentInstances,
+        returnTrace: settings.agentTrace,
+        onProgress: (p) => set({ swarmProgress: p }),
+        isCancelled: () => userAbortedGeneration,
+      });
+
+      set({
+        swarmProgress: null,
+        liveContextUsed: outcome.promptTokens + outcome.totalGeneratedTokens,
+        liveContextWindow: manifest.contextLength,
+      });
+
+      const finalStatus: ChatNode['status'] =
+        userAbortedGeneration || outcome.stopped ? 'interrupted' : 'complete';
+      const usedTemp =
+        resolved.temperature <= 0 ? manifest.recommendedSettings.temperature : resolved.temperature;
+      const metadata: AssistantMetadata = {
+        modelId: targetModelId,
+        modelName: manifest.displayName,
+        modelRepo: manifest.repo,
+        modelRevision: manifest.commit,
+        backend: outcome.backend,
+        precision: 'float32',
+        temperature: usedTemp,
+        topP: resolved.topP,
+        repetitionPenalty: resolved.repetitionPenalty,
+        maxNewTokens: resolved.maxNewTokens,
+        promptTokens: outcome.promptTokens,
+        generatedTokens: outcome.totalGeneratedTokens,
+        tokensPerSec: outcome.tokensPerSec,
+        ttftMs: outcome.agentMeta.routeMs,
+        totalMs: outcome.latencyMs,
+        finishReason: userAbortedGeneration || outcome.stopped ? 'abort' : 'stop',
+        multiTurnUsed: settings.multiTurnEnabled,
+        reasoningEnabled: manifest.isReasoningModel ? resolved.reasoningEnabled : undefined,
+        promptMode: manifest.supportsChatML ? undefined : resolved.boris2PromptMode,
+      };
+
+      patchSlot(
+        slot,
+        {
+          rawContent: outcome.winnerRawOutput,
+          thinking: outcome.winnerThinking,
+          answer: outcome.winnerAnswer || outcome.winnerRawOutput,
+          steps: outcome.steps.length > 0 ? outcome.steps : undefined,
+          agent: outcome.agentMeta,
+          status: finalStatus,
+          metadata,
+        },
+        true
+      );
+      return;
+    } catch (err) {
+      set({ swarmProgress: null });
+      const msg = err instanceof Error ? err.message : String(err);
+      patchSlot(slot, { status: 'error', errorMessage: msg }, true);
+      if (slot === 'primary') set({ runtimeError: msg });
+      return;
+    }
+  }
+
+  // 2. Single-trajectory generation + optional Tool Call Loop
+  let checkpointTimer: ReturnType<typeof setInterval> | null = null;
+  try {
+    const tokenCache = new Map<string, number>();
+    const encodeAsync = (s: string) => inferenceClient.encodeText(s, targetModelId);
+    const warmCount = async (serialized: string): Promise<number> => {
+      const cached = tokenCache.get(serialized);
+      if (cached !== undefined) return cached;
+      const ids = await encodeAsync(serialized);
+      tokenCache.set(serialized, ids.length);
+      return ids.length;
+    };
+
+    const toolsSysPrompt =
+      enabledTools.length > 0 ? buildToolsSystemPrompt(enabledTools) : '';
+    const intermediateToolMessages: Array<{ role: 'assistant' | 'tool'; content: string }> = [];
+    const steps: ToolStep[] = [];
+    const maxRounds = enabledTools.length > 0 ? 4 : 1;
+
+    let totalGeneratedTokens = 0;
+    let totalMs = 0;
+    let firstRoundPromptTokens = 0;
+    let firstRoundTtftMs = 0;
+    let lastTps = 0;
+    let lastFinishReason: 'stop' | 'length' | 'abort' | 'error' = 'stop';
+    let lastBackend: BackendKind = get().engineStatus.backend ?? 'wasm-cpu';
+    let finalRawContent = '';
+    let finalThinking = '';
+    let finalAnswer = '';
+    let thinkingEndedMs: number | null = null;
+    let effectiveBudgetForMetadata = resolved.maxNewTokens;
+    let previousMessagesIncluded = 0;
+
+    for (let round = 0; round < maxRounds; round++) {
+      if (userAbortedGeneration) break;
+      const remainingBudget = Math.max(1, resolved.maxNewTokens - totalGeneratedTokens);
+      if (remainingBudget <= 0) break;
+
+      let exactBuilt = buildPrompt({
+        currentUserMessage: userPromptText,
+        historyOnActiveBranch: historyInputs,
+        systemPrompt: settings.systemPrompt,
+        toolsSystemPrompt: toolsSysPrompt,
+        modelId: targetModelId,
+        boris2PromptMode: resolved.boris2PromptMode,
+        reasoningEnabled: resolved.reasoningEnabled,
+        keepReasoning: settings.keepReasoning,
+        intermediateToolMessages,
+        multiTurnEnabled: settings.multiTurnEnabled,
+        multiTurnCount: settings.multiTurnCount,
+        maxNewTokens: remainingBudget,
+        countTokens: (s) => tokenCache.get(s) ?? Math.ceil(s.length / 3) + 16,
+      });
+
+      for (let iter = 0; iter < 64; iter++) {
+        const missing = new Set<string>();
+        exactBuilt = buildPrompt({
+          currentUserMessage: userPromptText,
+          historyOnActiveBranch: historyInputs,
+          systemPrompt: settings.systemPrompt,
+          toolsSystemPrompt: toolsSysPrompt,
+          modelId: targetModelId,
+          boris2PromptMode: resolved.boris2PromptMode,
+          reasoningEnabled: resolved.reasoningEnabled,
+          keepReasoning: settings.keepReasoning,
+          intermediateToolMessages,
+          multiTurnEnabled: settings.multiTurnEnabled,
+          multiTurnCount: settings.multiTurnCount,
+          maxNewTokens: remainingBudget,
+          countTokens: (s) => {
+            const c = tokenCache.get(s);
+            if (c === undefined) missing.add(s);
+            return c ?? Math.ceil(s.length / 3) + 16;
+          },
+        });
+        if (missing.size === 0) break;
+        await Promise.all(Array.from(missing, (s) => warmCount(s)));
+      }
+
+      const promptIds = await encodeAsync(exactBuilt.serialized);
+      if (round === 0) {
+        firstRoundPromptTokens = promptIds.length;
+        previousMessagesIncluded = exactBuilt.messages.filter((m) => m.role !== 'system').length - 1;
+        if (slot === 'primary') {
+          let warning: string | null = null;
+          if (exactBuilt.currentMessageTruncated) {
+            warning = `Your message exceeded the ${manifest.contextLength}-token context window and was truncated.`;
+          } else if (exactBuilt.droppedHistoryMessages > 0) {
+            warning = `Dropped ${exactBuilt.droppedHistoryMessages} older message(s) to fit the ${manifest.contextLength}-token context window.`;
+          } else if (exactBuilt.templateMarkersNeutralized) {
+            warning = 'ChatML control markers in input were neutralized to protect prompt structure.';
+          }
+          if (warning) set({ liveWarning: warning });
+        }
+      }
+
+      const effectiveMaxNew = Math.max(
+        1,
+        Math.min(remainingBudget, manifest.contextLength - promptIds.length)
+      );
+      if (round === 0) effectiveBudgetForMetadata = effectiveMaxNew;
+      if (promptIds.length >= manifest.contextLength - 2) {
+        lastFinishReason = 'length';
+        break;
+      }
+
+      const useThinkParser =
+        (manifest.supportsChatML || Boolean(manifest.supportsThinkingTokens)) &&
+        resolved.reasoningEnabled;
+      const roundParser = useThinkParser ? new ThinkingStreamParser() : null;
+      let roundPlainBuffer = '';
+      let roundGenCount = 0;
+      let rafPendingLocal = false;
+
+      const stripPlainToolTag = (text: string): { visible: string; pendingTool: string | null } => {
+        const callIdx = text.indexOf('<tool_call>');
+        if (callIdx !== -1) {
+          const tail = text.slice(callIdx);
+          const kind = tail.includes('"calculator"')
+            ? 'calculator'
+            : tail.includes('"web_search"')
+              ? 'search'
+              : 'tool';
+          return { visible: text.slice(0, callIdx).trimEnd(), pendingTool: kind };
+        }
+        const lt = text.lastIndexOf('<');
+        if (lt !== -1 && '<tool_call>'.startsWith(text.slice(lt))) {
+          return { visible: text.slice(0, lt).trimEnd(), pendingTool: null };
+        }
+        return { visible: text, pendingTool: null };
+      };
+
+      const flushStreamUi = (tps: number) => {
+        lastTps = tps;
+        if (roundParser) {
+          const parsed = roundParser.current();
+          if (thinkingEndedMs === null && parsed.answer.length > 0 && parsed.thinking.length > 0) {
+            thinkingEndedMs = Date.now();
+          }
+          const transientSteps = parsed.pendingToolCall
+            ? [
+                ...steps,
+                {
+                  tool: parsed.pendingToolCall.tool,
+                  status: 'pending' as const,
+                  think: parsed.thinking,
+                },
+              ]
+            : steps;
+          patchSlot(slot, {
+            rawContent: (exactBuilt.assistantOpeningPrefix || '') + parsed.raw,
+            thinking: parsed.thinking,
+            answer: parsed.answer,
+            steps: transientSteps.length > 0 ? transientSteps : undefined,
+          });
+        } else {
+          const stripped = stripPlainToolTag(roundPlainBuffer);
+          const transientSteps = stripped.pendingTool
+            ? [
+                ...steps,
+                {
+                  tool: stripped.pendingTool,
+                  status: 'pending' as const,
+                },
+              ]
+            : steps;
+          patchSlot(slot, {
+            rawContent: (exactBuilt.assistantOpeningPrefix || '') + roundPlainBuffer,
+            thinking: '',
+            answer: stripped.visible,
+            steps: transientSteps.length > 0 ? transientSteps : undefined,
+          });
+        }
+        set({
+          liveTokensPerSec: tps,
+          liveContextUsed: promptIds.length + roundGenCount,
+          liveContextWindow: manifest.contextLength,
+        });
+      };
+
+      checkpointTimer = setInterval(() => {
+        flushStreamUi(lastTps);
+      }, 1200);
+
+      const genResult = await inferenceClient.generate(
+        {
+          promptIds,
+          maxNewTokens: effectiveMaxNew,
+          temperature: resolved.temperature,
+          topP: resolved.topP,
+          repetitionPenalty: resolved.repetitionPenalty,
+          stopStrings: exactBuilt.stopStrings,
+          eosTokenId: manifest.architecture.eosTokenId,
+          suppressTokenIds: manifest.suppressedTokenIds,
+        },
+        (ev) => {
+          lastTps = ev.tokensPerSec;
+          roundGenCount += 1;
+          if (ev.textDelta) {
+            if (roundParser) roundParser.push(ev.textDelta);
+            else roundPlainBuffer += ev.textDelta;
+          }
+          if (!rafPendingLocal) {
+            rafPendingLocal = true;
+            const tps = ev.tokensPerSec;
+            requestAnimationFrame(() => {
+              rafPendingLocal = false;
+              flushStreamUi(tps);
+            });
+          }
+        }
+      );
+
+      if (checkpointTimer) {
+        clearInterval(checkpointTimer);
+        checkpointTimer = null;
+      }
+      await awaitPendingDb();
+
+      totalGeneratedTokens += genResult.generatedTokens;
+      totalMs += genResult.totalMs;
+      if (round === 0) firstRoundTtftMs = genResult.ttftMs;
+      lastBackend = genResult.backend;
+      lastFinishReason = genResult.finishReason;
+
+      const cleanRoundBody = genResult.cleanText || roundPlainBuffer;
+      const rawCandidate = (exactBuilt.assistantOpeningPrefix || '') + cleanRoundBody;
+      const fullRoundRaw =
+        genResult.finishReason === 'abort' || userAbortedGeneration
+          ? keptPartial(rawCandidate) || rawCandidate
+          : rawCandidate;
+
+      if (roundParser) {
+        const finalParsed = roundParser.finalize();
+        finalRawContent = fullRoundRaw;
+        finalThinking = finalParsed.thinking;
+        finalAnswer =
+          finalParsed.answer || (finalParsed.usedFallbackRaw ? finalParsed.raw : '');
+      } else {
+        finalRawContent = fullRoundRaw;
+        finalThinking = '';
+        const callAt = fullRoundRaw.indexOf('<tool_call>');
+        finalAnswer = (callAt === -1 ? fullRoundRaw : fullRoundRaw.slice(0, callAt)).trim();
+      }
+
+      if (
+        enabledTools.length === 0 ||
+        genResult.finishReason === 'abort' ||
+        userAbortedGeneration
+      ) {
+        break;
+      }
+
+      const calls = parseToolCalls(fullRoundRaw);
+      if (calls.length === 0) {
+        break;
+      }
+
+      const roundToolOutputs: string[] = [];
+      let limitHit = false;
+      for (const call of calls) {
+        if (userAbortedGeneration) break;
+        if (
+          call.name === 'calculator' &&
+          steps.filter((s) => s.tool === 'calculator').length >= MAX_TOOL_CALCS
+        ) {
+          limitHit = true;
+          break;
+        }
+        if (
+          call.name === 'web_search' &&
+          steps.filter((s) => s.tool === 'search').length >= MAX_TOOL_SEARCHES
+        ) {
+          limitHit = true;
+          break;
+        }
+        if (
+          call.name !== 'calculator' &&
+          call.name !== 'web_search' &&
+          steps.filter((s) => s.tool !== 'calculator' && s.tool !== 'search').length >=
+            MAX_OTHER_TOOL_CALLS
+        ) {
+          limitHit = true;
+          break;
+        }
+
+        const pendingStep: ToolStep = {
+          tool: call.name === 'web_search' ? 'search' : call.name,
+          status: 'pending',
+          think: finalThinking,
+          query: call.name === 'web_search' ? String(call.arguments.query ?? '') : undefined,
+          expression:
+            call.name === 'calculator' ? String(call.arguments.expression ?? '') : undefined,
+          arguments: call.arguments,
+        };
+        const stepIdx = steps.length;
+        steps.push(pendingStep);
+        patchSlot(slot, { steps: [...steps], thinking: finalThinking, answer: '' });
+
+        const outcome = await executeToolCall(
+          call.name,
+          call.arguments,
+          enabledTools,
+          finalThinking
+        );
+        steps[stepIdx] = outcome.step;
+        roundToolOutputs.push(outcome.modelText);
+        patchSlot(slot, { steps: [...steps] });
+      }
+
+      if (limitHit || roundToolOutputs.length === 0 || userAbortedGeneration) {
+        break;
+      }
+      intermediateToolMessages.push({ role: 'assistant', content: fullRoundRaw });
+      for (const outText of roundToolOutputs) {
+        intermediateToolMessages.push({ role: 'tool', content: outText });
+      }
+    }
+
+    const finalStatus: ChatNode['status'] =
+      lastFinishReason === 'abort' || userAbortedGeneration
+        ? 'interrupted'
+        : lastFinishReason === 'error'
+          ? 'error'
+          : 'complete';
+
+    const thinkingDurationMs =
+      thinkingEndedMs !== null
+        ? Math.max(0, thinkingEndedMs - slotStartMs)
+        : finalThinking.trim()
+          ? totalMs
+          : undefined;
+
+    const avgTps = totalGeneratedTokens / Math.max(0.001, totalMs / 1000);
+    const metadata: AssistantMetadata = {
+      modelId: targetModelId,
+      modelName: manifest.displayName,
+      modelRepo: manifest.repo,
+      modelRevision: manifest.commit,
+      backend: lastBackend,
+      precision: 'float32',
+      temperature: resolved.temperature,
+      topP: resolved.topP,
+      repetitionPenalty: resolved.repetitionPenalty,
+      maxNewTokens: effectiveBudgetForMetadata,
+      promptTokens: firstRoundPromptTokens,
+      generatedTokens: totalGeneratedTokens,
+      tokensPerSec: Number.isFinite(avgTps) ? avgTps : lastTps,
+      ttftMs: firstRoundTtftMs,
+      totalMs,
+      ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
+      finishReason: lastFinishReason,
+      multiTurnUsed: settings.multiTurnEnabled,
+      previousMessagesIncluded,
+      reasoningEnabled: manifest.isReasoningModel ? resolved.reasoningEnabled : undefined,
+      promptMode: manifest.supportsChatML ? undefined : resolved.boris2PromptMode,
+    };
+
+    patchSlot(
+      slot,
+      {
+        rawContent: finalRawContent,
+        thinking: finalThinking,
+        answer: finalAnswer,
+        steps: steps.length > 0 ? steps : undefined,
+        status: finalStatus,
+        metadata,
+      },
+      true
+    );
+    set({
+      liveTokensPerSec: metadata.tokensPerSec,
+      liveContextUsed: firstRoundPromptTokens + totalGeneratedTokens,
+      liveContextWindow: manifest.contextLength,
+    });
+  } catch (err) {
+    if (checkpointTimer) {
+      clearInterval(checkpointTimer);
+      checkpointTimer = null;
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    patchSlot(slot, { status: 'error', errorMessage: msg }, true);
+    if (slot === 'primary') {
+      set({ runtimeError: msg });
+    }
+  } finally {
+    if (checkpointTimer) {
+      clearInterval(checkpointTimer);
+    }
+    await awaitPendingDb();
+  }
+}
+
 async function runGenerationBeneathUserNode(
   conversationId: string,
   userNodeId: string,
@@ -1125,7 +1704,7 @@ async function runGenerationBeneathUserNode(
 
   const patchSlot = (
     slot: 'primary' | 'compare',
-    patch: Partial<CompareBranchResult> & { status?: ChatNode['status']; errorMessage?: string },
+    patch: SlotPatch,
     flushImmediate = false
   ) => {
     const curNode = get().nodesById[asstNode.id];
@@ -1167,521 +1746,33 @@ async function runGenerationBeneathUserNode(
     }
   };
 
-  const executeModelSlot = async (
-    targetModelId: ModelId,
-    slot: 'primary' | 'compare'
-  ): Promise<void> => {
-    const manifest = getModelManifest(targetModelId);
-    const enabledTools = enabledToolsFromSettings(settings);
-    const historyInputs = priorNodes.map((n) => ({
-      role: n.role,
-      text: n.role === 'user' ? n.rawContent : n.answer || n.rawContent,
-      thinking: n.thinking,
-    }));
-
-    const slotStartMs = Date.now();
-    set({ thinkingStartTimeMs: slotStartMs, liveTokensPerSec: 0 });
-    if (slot === 'compare') {
-      set({ activeCompareStreamingNodeId: asstNode.id });
-    }
-
-    try {
-      await ensureModelReadyInWorker(targetModelId, set, get);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      patchSlot(
-        slot,
-        {
-          status: 'error',
-          errorMessage: msg,
-        },
-        true
-      );
-      if (slot === 'primary') {
-        set({ runtimeError: msg });
-      }
-      return;
-    }
-
-    // 1. Agent Swarm mode
-    if (settings.agentMode) {
-      try {
-        const outcome = await runAgentSwarm({
-          modelId: targetModelId,
-          boris2PromptMode: settings.boris2PromptMode,
-          userMessage: userNode.rawContent,
-          history: historyInputs,
-          systemPrompt: settings.systemPrompt,
-          reasoningEnabled: settings.reasoningEnabled,
-          keepReasoning: settings.keepReasoning,
-          multiTurnEnabled: settings.multiTurnEnabled,
-          multiTurnCount: settings.multiTurnCount,
-          temperature: settings.temperature,
-          topP: settings.topP,
-          repetitionPenalty: settings.repetitionPenalty,
-          maxNewTokens: settings.maxNewTokens,
-          enabledTools,
-          agentCount: settings.agentInstances,
-          returnTrace: settings.agentTrace,
-          onProgress: (p) => set({ swarmProgress: p }),
-          isCancelled: () => userAbortedGeneration,
-        });
-
-        set({
-          swarmProgress: null,
-          liveContextUsed: outcome.promptTokens + outcome.totalGeneratedTokens,
-          liveContextWindow: manifest.contextLength,
-        });
-
-        const finalStatus: ChatNode['status'] =
-          userAbortedGeneration || outcome.stopped ? 'interrupted' : 'complete';
-        const metadata: AssistantMetadata = {
-          modelId: targetModelId,
-          modelName: manifest.displayName,
-          modelRepo: manifest.repo,
-          modelRevision: manifest.commit,
-          backend: outcome.backend,
-          precision: 'float32',
-          temperature: settings.temperature <= 0 ? 0.7 : settings.temperature,
-          topP: settings.topP,
-          repetitionPenalty: settings.repetitionPenalty,
-          maxNewTokens: settings.maxNewTokens,
-          promptTokens: outcome.promptTokens,
-          generatedTokens: outcome.totalGeneratedTokens,
-          tokensPerSec: outcome.tokensPerSec,
-          ttftMs: outcome.agentMeta.routeMs,
-          totalMs: outcome.latencyMs,
-          finishReason: userAbortedGeneration || outcome.stopped ? 'abort' : 'stop',
-          multiTurnUsed: settings.multiTurnEnabled,
-          reasoningEnabled: manifest.isReasoningModel ? settings.reasoningEnabled : undefined,
-          promptMode: manifest.supportsChatML ? undefined : settings.boris2PromptMode,
-        };
-
-        patchSlot(
-          slot,
-          {
-            rawContent: outcome.winnerRawOutput,
-            thinking: outcome.winnerThinking,
-            answer: outcome.winnerAnswer || outcome.winnerRawOutput,
-            steps: outcome.steps.length > 0 ? outcome.steps : undefined,
-            agent: outcome.agentMeta,
-            status: finalStatus,
-            metadata,
-          },
-          true
-        );
-        return;
-      } catch (err) {
-        set({ swarmProgress: null });
-        const msg = err instanceof Error ? err.message : String(err);
-        patchSlot(slot, { status: 'error', errorMessage: msg }, true);
-        if (slot === 'primary') set({ runtimeError: msg });
-        return;
-      }
-    }
-
-    // 2. Single-trajectory generation + optional KLM Tool Call Loop
-    let checkpointTimer: ReturnType<typeof setInterval> | null = null;
-    try {
-      const tokenCache = new Map<string, number>();
-      const encodeAsync = (s: string) => inferenceClient.encodeText(s, targetModelId);
-      const warmCount = async (serialized: string): Promise<number> => {
-        const cached = tokenCache.get(serialized);
-        if (cached !== undefined) return cached;
-        const ids = await encodeAsync(serialized);
-        tokenCache.set(serialized, ids.length);
-        return ids.length;
-      };
-
-      const toolsSysPrompt =
-        enabledTools.length > 0 ? buildToolsSystemPrompt(enabledTools) : '';
-      const intermediateToolMessages: Array<{ role: 'assistant' | 'tool'; content: string }> = [];
-      const steps: ToolStep[] = [];
-      const maxRounds = enabledTools.length > 0 ? 4 : 1;
-
-      let totalGeneratedTokens = 0;
-      let totalMs = 0;
-      let firstRoundPromptTokens = 0;
-      let firstRoundTtftMs = 0;
-      let lastTps = 0;
-      let lastFinishReason: 'stop' | 'length' | 'abort' | 'error' = 'stop';
-      let lastBackend: BackendKind = get().engineStatus.backend ?? 'wasm-cpu';
-      let finalRawContent = '';
-      let finalThinking = '';
-      let finalAnswer = '';
-      let thinkingEndedMs: number | null = null;
-      let effectiveBudgetForMetadata = settings.maxNewTokens;
-      let previousMessagesIncluded = 0;
-
-      for (let round = 0; round < maxRounds; round++) {
-        if (userAbortedGeneration) break;
-        const remainingBudget = Math.max(1, settings.maxNewTokens - totalGeneratedTokens);
-        if (remainingBudget <= 0) break;
-
-        let exactBuilt = buildPrompt({
-          currentUserMessage: userNode.rawContent,
-          historyOnActiveBranch: historyInputs,
-          systemPrompt: settings.systemPrompt,
-          toolsSystemPrompt: toolsSysPrompt,
-          modelId: targetModelId,
-          boris2PromptMode: settings.boris2PromptMode,
-          reasoningEnabled: settings.reasoningEnabled,
-          keepReasoning: settings.keepReasoning,
-          intermediateToolMessages,
-          multiTurnEnabled: settings.multiTurnEnabled,
-          multiTurnCount: settings.multiTurnCount,
-          maxNewTokens: remainingBudget,
-          countTokens: (s) => tokenCache.get(s) ?? Math.ceil(s.length / 3) + 16,
-        });
-
-        for (let iter = 0; iter < 64; iter++) {
-          const missing = new Set<string>();
-          exactBuilt = buildPrompt({
-            currentUserMessage: userNode.rawContent,
-            historyOnActiveBranch: historyInputs,
-            systemPrompt: settings.systemPrompt,
-            toolsSystemPrompt: toolsSysPrompt,
-            modelId: targetModelId,
-            boris2PromptMode: settings.boris2PromptMode,
-            reasoningEnabled: settings.reasoningEnabled,
-            keepReasoning: settings.keepReasoning,
-            intermediateToolMessages,
-            multiTurnEnabled: settings.multiTurnEnabled,
-            multiTurnCount: settings.multiTurnCount,
-            maxNewTokens: remainingBudget,
-            countTokens: (s) => {
-              const c = tokenCache.get(s);
-              if (c === undefined) missing.add(s);
-              return c ?? Math.ceil(s.length / 3) + 16;
-            },
-          });
-          if (missing.size === 0) break;
-          await Promise.all(Array.from(missing, (s) => warmCount(s)));
-        }
-
-        const promptIds = await encodeAsync(exactBuilt.serialized);
-        if (round === 0) {
-          firstRoundPromptTokens = promptIds.length;
-          previousMessagesIncluded = exactBuilt.messages.filter((m) => m.role !== 'system').length - 1;
-          if (slot === 'primary') {
-            let warning: string | null = null;
-            if (exactBuilt.currentMessageTruncated) {
-              warning = `Your message exceeded the ${manifest.contextLength}-token context window and was truncated.`;
-            } else if (exactBuilt.droppedHistoryMessages > 0) {
-              warning = `Dropped ${exactBuilt.droppedHistoryMessages} older message(s) to fit the ${manifest.contextLength}-token context window.`;
-            } else if (exactBuilt.templateMarkersNeutralized) {
-              warning = 'ChatML control markers in input were neutralized to protect prompt structure.';
-            }
-            if (warning) set({ liveWarning: warning });
-          }
-        }
-
-        const effectiveMaxNew = Math.max(
-          1,
-          Math.min(remainingBudget, manifest.contextLength - promptIds.length)
-        );
-        if (round === 0) effectiveBudgetForMetadata = effectiveMaxNew;
-        if (promptIds.length >= manifest.contextLength - 2) {
-          lastFinishReason = 'length';
-          break;
-        }
-
-        const useThinkParser =
-          (manifest.supportsChatML || Boolean(manifest.supportsThinkingTokens)) &&
-          settings.reasoningEnabled;
-        const roundParser = useThinkParser ? new ThinkingStreamParser() : null;
-        let roundPlainBuffer = '';
-        let roundGenCount = 0;
-        let rafPendingLocal = false;
-
-        const stripPlainToolTag = (text: string): { visible: string; pendingTool: string | null } => {
-          const callIdx = text.indexOf('<tool_call>');
-          if (callIdx !== -1) {
-            const tail = text.slice(callIdx);
-            const kind = tail.includes('"calculator"')
-              ? 'calculator'
-              : tail.includes('"web_search"')
-                ? 'search'
-                : 'tool';
-            return { visible: text.slice(0, callIdx).trimEnd(), pendingTool: kind };
-          }
-          const lt = text.lastIndexOf('<');
-          if (lt !== -1 && '<tool_call>'.startsWith(text.slice(lt))) {
-            return { visible: text.slice(0, lt).trimEnd(), pendingTool: null };
-          }
-          return { visible: text, pendingTool: null };
-        };
-
-        const flushStreamUi = (tps: number) => {
-          lastTps = tps;
-          if (roundParser) {
-            const parsed = roundParser.current();
-            if (thinkingEndedMs === null && parsed.answer.length > 0 && parsed.thinking.length > 0) {
-              thinkingEndedMs = Date.now();
-            }
-            const transientSteps = parsed.pendingToolCall
-              ? [
-                  ...steps,
-                  {
-                    tool: parsed.pendingToolCall.tool,
-                    status: 'pending' as const,
-                    think: parsed.thinking,
-                  },
-                ]
-              : steps;
-            patchSlot(slot, {
-              rawContent: (exactBuilt.assistantOpeningPrefix || '') + parsed.raw,
-              thinking: parsed.thinking,
-              answer: parsed.answer,
-              steps: transientSteps.length > 0 ? transientSteps : undefined,
-            });
-          } else {
-            const stripped = stripPlainToolTag(roundPlainBuffer);
-            const transientSteps = stripped.pendingTool
-              ? [
-                  ...steps,
-                  {
-                    tool: stripped.pendingTool,
-                    status: 'pending' as const,
-                  },
-                ]
-              : steps;
-            patchSlot(slot, {
-              rawContent: (exactBuilt.assistantOpeningPrefix || '') + roundPlainBuffer,
-              thinking: '',
-              answer: stripped.visible,
-              steps: transientSteps.length > 0 ? transientSteps : undefined,
-            });
-          }
-          set({
-            liveTokensPerSec: tps,
-            liveContextUsed: promptIds.length + roundGenCount,
-            liveContextWindow: manifest.contextLength,
-          });
-        };
-
-        checkpointTimer = setInterval(() => {
-          flushStreamUi(lastTps);
-        }, 1200);
-
-        const genResult = await inferenceClient.generate(
-          {
-            promptIds,
-            maxNewTokens: effectiveMaxNew,
-            temperature: settings.temperature,
-            topP: settings.topP,
-            repetitionPenalty: settings.repetitionPenalty,
-            stopStrings: exactBuilt.stopStrings,
-            eosTokenId: manifest.architecture.eosTokenId,
-            suppressTokenIds: manifest.suppressedTokenIds,
-          },
-          (ev) => {
-            lastTps = ev.tokensPerSec;
-            roundGenCount += 1;
-            if (ev.textDelta) {
-              if (roundParser) roundParser.push(ev.textDelta);
-              else roundPlainBuffer += ev.textDelta;
-            }
-            if (!rafPendingLocal) {
-              rafPendingLocal = true;
-              const tps = ev.tokensPerSec;
-              requestAnimationFrame(() => {
-                rafPendingLocal = false;
-                flushStreamUi(tps);
-              });
-            }
-          }
-        );
-
-        if (checkpointTimer) {
-          clearInterval(checkpointTimer);
-          checkpointTimer = null;
-        }
-        await pendingDbPersist;
-
-        totalGeneratedTokens += genResult.generatedTokens;
-        totalMs += genResult.totalMs;
-        if (round === 0) firstRoundTtftMs = genResult.ttftMs;
-        lastBackend = genResult.backend;
-        lastFinishReason = genResult.finishReason;
-
-        const cleanRoundBody = genResult.cleanText || roundPlainBuffer;
-        const rawCandidate = (exactBuilt.assistantOpeningPrefix || '') + cleanRoundBody;
-        const fullRoundRaw =
-          genResult.finishReason === 'abort' || userAbortedGeneration
-            ? keptPartial(rawCandidate) || rawCandidate
-            : rawCandidate;
-
-        if (roundParser) {
-          const finalParsed = roundParser.finalize();
-          finalRawContent = fullRoundRaw;
-          finalThinking = finalParsed.thinking;
-          finalAnswer =
-            finalParsed.answer || (finalParsed.usedFallbackRaw ? finalParsed.raw : '');
-        } else {
-          finalRawContent = fullRoundRaw;
-          finalThinking = '';
-          const callAt = fullRoundRaw.indexOf('<tool_call>');
-          finalAnswer = (callAt === -1 ? fullRoundRaw : fullRoundRaw.slice(0, callAt)).trim();
-        }
-
-        // Check for tool calls if tools are enabled and not aborted
-        if (
-          enabledTools.length === 0 ||
-          genResult.finishReason === 'abort' ||
-          userAbortedGeneration
-        ) {
-          break;
-        }
-
-        const calls = parseToolCalls(fullRoundRaw);
-        if (calls.length === 0) {
-          break;
-        }
-
-        const roundToolOutputs: string[] = [];
-        let limitHit = false;
-        for (const call of calls) {
-          if (userAbortedGeneration) break;
-          if (
-            call.name === 'calculator' &&
-            steps.filter((s) => s.tool === 'calculator').length >= MAX_TOOL_CALCS
-          ) {
-            limitHit = true;
-            break;
-          }
-          if (
-            call.name === 'web_search' &&
-            steps.filter((s) => s.tool === 'search').length >= MAX_TOOL_SEARCHES
-          ) {
-            limitHit = true;
-            break;
-          }
-          if (
-            call.name !== 'calculator' &&
-            call.name !== 'web_search' &&
-            steps.filter((s) => s.tool !== 'calculator' && s.tool !== 'search').length >=
-              MAX_OTHER_TOOL_CALLS
-          ) {
-            limitHit = true;
-            break;
-          }
-
-          const pendingStep: ToolStep = {
-            tool: call.name === 'web_search' ? 'search' : call.name,
-            status: 'pending',
-            think: finalThinking,
-            query: call.name === 'web_search' ? String(call.arguments.query ?? '') : undefined,
-            expression:
-              call.name === 'calculator' ? String(call.arguments.expression ?? '') : undefined,
-            arguments: call.arguments,
-          };
-          const stepIdx = steps.length;
-          steps.push(pendingStep);
-          patchSlot(slot, { steps: [...steps], thinking: finalThinking, answer: '' });
-
-          const outcome = await executeToolCall(
-            call.name,
-            call.arguments,
-            enabledTools,
-            finalThinking
-          );
-          steps[stepIdx] = outcome.step;
-          roundToolOutputs.push(outcome.modelText);
-          patchSlot(slot, { steps: [...steps] });
-        }
-
-        if (limitHit || roundToolOutputs.length === 0 || userAbortedGeneration) {
-          break;
-        }
-        intermediateToolMessages.push({ role: 'assistant', content: fullRoundRaw });
-        for (const outText of roundToolOutputs) {
-          intermediateToolMessages.push({ role: 'tool', content: outText });
-        }
-      }
-
-      const finalStatus: ChatNode['status'] =
-        lastFinishReason === 'abort' || userAbortedGeneration
-          ? 'interrupted'
-          : lastFinishReason === 'error'
-            ? 'error'
-            : 'complete';
-
-      const thinkingDurationMs =
-        thinkingEndedMs !== null
-          ? Math.max(0, thinkingEndedMs - slotStartMs)
-          : finalThinking.trim()
-            ? totalMs
-            : undefined;
-
-      const avgTps = totalGeneratedTokens / Math.max(0.001, totalMs / 1000);
-      const metadata: AssistantMetadata = {
-        modelId: targetModelId,
-        modelName: manifest.displayName,
-        modelRepo: manifest.repo,
-        modelRevision: manifest.commit,
-        backend: lastBackend,
-        precision: 'float32',
-        temperature: settings.temperature,
-        topP: settings.topP,
-        repetitionPenalty: settings.repetitionPenalty,
-        maxNewTokens: effectiveBudgetForMetadata,
-        promptTokens: firstRoundPromptTokens,
-        generatedTokens: totalGeneratedTokens,
-        tokensPerSec: Number.isFinite(avgTps) ? avgTps : lastTps,
-        ttftMs: firstRoundTtftMs,
-        totalMs,
-        ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
-        finishReason: lastFinishReason,
-        multiTurnUsed: settings.multiTurnEnabled,
-        previousMessagesIncluded,
-        reasoningEnabled: manifest.isReasoningModel ? settings.reasoningEnabled : undefined,
-        promptMode: manifest.supportsChatML ? undefined : settings.boris2PromptMode,
-      };
-
-      patchSlot(
-        slot,
-        {
-          rawContent: finalRawContent,
-          thinking: finalThinking,
-          answer: finalAnswer,
-          steps: steps.length > 0 ? steps : undefined,
-          status: finalStatus,
-          metadata,
-        },
-        true
-      );
-      set({
-        liveTokensPerSec: metadata.tokensPerSec,
-        liveContextUsed: firstRoundPromptTokens + totalGeneratedTokens,
-        liveContextWindow: manifest.contextLength,
-      });
-    } catch (err) {
-      if (checkpointTimer) {
-        clearInterval(checkpointTimer);
-        checkpointTimer = null;
-      }
-      const msg = err instanceof Error ? err.message : String(err);
-      patchSlot(slot, { status: 'error', errorMessage: msg }, true);
-      if (slot === 'primary') {
-        set({ runtimeError: msg });
-      }
-    } finally {
-      if (checkpointTimer) {
-        clearInterval(checkpointTimer);
-      }
-      await pendingDbPersist;
-    }
-  };
+  const awaitPendingDb = () => pendingDbPersist;
 
   try {
-    // Primary model trajectory
-    await executeModelSlot(primaryModelId, 'primary');
+    await executeSlotTrajectory({
+      asstNodeId: asstNode.id,
+      userPromptText: userNode.rawContent,
+      priorNodes,
+      targetModelId: primaryModelId,
+      slot: 'primary',
+      patchSlot,
+      awaitPendingDb,
+      set,
+      get,
+    });
 
-    // Sequential Side-by-Side Compare model trajectory (if selected & not aborted)
     if (compareModelId && !userAbortedGeneration) {
-      await executeModelSlot(compareModelId, 'compare');
-      // Restore primary model in worker afterward if both are cached so next turn is fast
+      await executeSlotTrajectory({
+        asstNodeId: asstNode.id,
+        userPromptText: userNode.rawContent,
+        priorNodes,
+        targetModelId: compareModelId,
+        slot: 'compare',
+        patchSlot,
+        awaitPendingDb,
+        set,
+        get,
+      });
       if (!userAbortedGeneration && get().cachedModels[primaryModelId]?.ready) {
         try {
           await ensureModelReadyInWorker(primaryModelId, set, get);
@@ -1705,7 +1796,6 @@ async function runGenerationBeneathUserNode(
       swarmProgress: null,
       loadProgress: null,
     });
-    // Generation finalized
   }
 }
 
@@ -1729,13 +1819,15 @@ async function retryCompareSlotOnExistingNode(
   const settings = get().settings;
   const compareModelId = asstNode.compareResult.modelId;
   const primaryModelId = settings.activeModelId;
-  const manifest = getModelManifest(compareModelId);
-
   const branch = getActiveBranchNodes({ ...conv, activeLeafId: userNode.id }, get().nodesById);
   const priorNodes = branch.slice(0, -1);
 
-  const updateCompare = (
-    patch: Partial<CompareBranchResult>,
+  let lastDbPersistMs = Date.now();
+  let pendingDbPersist: Promise<void> = Promise.resolve();
+
+  const patchSlot = (
+    _slot: 'primary' | 'compare',
+    patch: SlotPatch,
     flushImmediate = false
   ) => {
     const curNode = get().nodesById[asstNode.id];
@@ -1752,12 +1844,17 @@ async function retryCompareSlotOnExistingNode(
         ? { ...s.nodesById, [updated.id]: updated }
         : s.nodesById,
     }));
-    if (flushImmediate) {
-      void saveNodeOnly(updated);
+    const now = Date.now();
+    if (flushImmediate || now - lastDbPersistMs > 600) {
+      lastDbPersistMs = now;
+      pendingDbPersist = pendingDbPersist
+        .then(() => (get().nodesById[updated.id] ? saveNodeOnly(updated) : undefined))
+        .catch(() => {});
     }
   };
 
-  updateCompare(
+  patchSlot(
+    'compare',
     {
       rawContent: '',
       thinking: '',
@@ -1771,211 +1868,25 @@ async function retryCompareSlotOnExistingNode(
   );
 
   try {
-    await ensureModelReadyInWorker(compareModelId, set, get);
-    const enabledTools = enabledToolsFromSettings(settings);
-    const historyInputs = priorNodes.map((n) => ({
-      role: n.role,
-      text: n.role === 'user' ? n.rawContent : n.answer || n.rawContent,
-      thinking: n.thinking,
-    }));
-    const slotStartMs = Date.now();
-    set({ thinkingStartTimeMs: slotStartMs, liveTokensPerSec: 0 });
-
-    if (settings.agentMode) {
-      const outcome = await runAgentSwarm({
-        modelId: compareModelId,
-        boris2PromptMode: settings.boris2PromptMode,
-        userMessage: userNode.rawContent,
-        history: historyInputs,
-        systemPrompt: settings.systemPrompt,
-        reasoningEnabled: settings.reasoningEnabled,
-        keepReasoning: settings.keepReasoning,
-        multiTurnEnabled: settings.multiTurnEnabled,
-        multiTurnCount: settings.multiTurnCount,
-        temperature: settings.temperature,
-        topP: settings.topP,
-        repetitionPenalty: settings.repetitionPenalty,
-        maxNewTokens: settings.maxNewTokens,
-        enabledTools,
-        agentCount: settings.agentInstances,
-        returnTrace: settings.agentTrace,
-        onProgress: (p) => set({ swarmProgress: p }),
-        isCancelled: () => userAbortedGeneration,
-      });
-      const finalStatus: ChatNode['status'] =
-        userAbortedGeneration || outcome.stopped ? 'interrupted' : 'complete';
-      updateCompare(
-        {
-          rawContent: outcome.winnerRawOutput,
-          thinking: outcome.winnerThinking,
-          answer: outcome.winnerAnswer || outcome.winnerRawOutput,
-          steps: outcome.steps.length > 0 ? outcome.steps : undefined,
-          agent: outcome.agentMeta,
-          status: finalStatus,
-          metadata: {
-            modelId: compareModelId,
-            modelName: manifest.displayName,
-            modelRepo: manifest.repo,
-            modelRevision: manifest.commit,
-            backend: outcome.backend,
-            precision: 'float32',
-            temperature: settings.temperature <= 0 ? 0.7 : settings.temperature,
-            topP: settings.topP,
-            repetitionPenalty: settings.repetitionPenalty,
-            maxNewTokens: settings.maxNewTokens,
-            promptTokens: outcome.promptTokens,
-            generatedTokens: outcome.totalGeneratedTokens,
-            tokensPerSec: outcome.tokensPerSec,
-            ttftMs: outcome.agentMeta.routeMs,
-            totalMs: outcome.latencyMs,
-            finishReason: userAbortedGeneration || outcome.stopped ? 'abort' : 'stop',
-            multiTurnUsed: settings.multiTurnEnabled,
-            reasoningEnabled: manifest.isReasoningModel ? settings.reasoningEnabled : undefined,
-            promptMode: manifest.supportsChatML ? undefined : settings.boris2PromptMode,
-          },
-        },
-        true
-      );
-    } else {
-      const tokenCache = new Map<string, number>();
-      const encodeAsync = (s: string) => inferenceClient.encodeText(s, compareModelId);
-      const warmCount = async (serialized: string): Promise<number> => {
-        const cached = tokenCache.get(serialized);
-        if (cached !== undefined) return cached;
-        const ids = await encodeAsync(serialized);
-        tokenCache.set(serialized, ids.length);
-        return ids.length;
-      };
-      const toolsSysPrompt =
-        enabledTools.length > 0 ? buildToolsSystemPrompt(enabledTools) : '';
-      let exactBuilt = buildPrompt({
-        currentUserMessage: userNode.rawContent,
-        historyOnActiveBranch: historyInputs,
-        systemPrompt: settings.systemPrompt,
-        toolsSystemPrompt: toolsSysPrompt,
-        modelId: compareModelId,
-        boris2PromptMode: settings.boris2PromptMode,
-        reasoningEnabled: settings.reasoningEnabled,
-        keepReasoning: settings.keepReasoning,
-        multiTurnEnabled: settings.multiTurnEnabled,
-        multiTurnCount: settings.multiTurnCount,
-        maxNewTokens: settings.maxNewTokens,
-        countTokens: (s) => tokenCache.get(s) ?? Math.ceil(s.length / 3) + 16,
-      });
-      for (let iter = 0; iter < 32; iter++) {
-        const missing = new Set<string>();
-        exactBuilt = buildPrompt({
-          currentUserMessage: userNode.rawContent,
-          historyOnActiveBranch: historyInputs,
-          systemPrompt: settings.systemPrompt,
-          toolsSystemPrompt: toolsSysPrompt,
-          modelId: compareModelId,
-          boris2PromptMode: settings.boris2PromptMode,
-          reasoningEnabled: settings.reasoningEnabled,
-          keepReasoning: settings.keepReasoning,
-          multiTurnEnabled: settings.multiTurnEnabled,
-          multiTurnCount: settings.multiTurnCount,
-          maxNewTokens: settings.maxNewTokens,
-          countTokens: (s) => {
-            const c = tokenCache.get(s);
-            if (c === undefined) missing.add(s);
-            return c ?? Math.ceil(s.length / 3) + 16;
-          },
-        });
-        if (missing.size === 0) break;
-        await Promise.all(Array.from(missing, (s) => warmCount(s)));
-      }
-      const promptIds = await encodeAsync(exactBuilt.serialized);
-      const effectiveMaxNew = Math.max(
-        1,
-        Math.min(settings.maxNewTokens, manifest.contextLength - promptIds.length)
-      );
-      const useThinkParser =
-        (manifest.supportsChatML || Boolean(manifest.supportsThinkingTokens)) &&
-        settings.reasoningEnabled;
-      const parser = useThinkParser ? new ThinkingStreamParser() : null;
-      let plainBuf = '';
-      let rafLocal = false;
-      const genResult = await inferenceClient.generate(
-        {
-          promptIds,
-          maxNewTokens: effectiveMaxNew,
-          temperature: settings.temperature,
-          topP: settings.topP,
-          repetitionPenalty: settings.repetitionPenalty,
-          stopStrings: exactBuilt.stopStrings,
-          eosTokenId: manifest.architecture.eosTokenId,
-          suppressTokenIds: manifest.suppressedTokenIds,
-        },
-        (ev) => {
-          if (ev.textDelta) {
-            if (parser) parser.push(ev.textDelta);
-            else plainBuf += ev.textDelta;
-          }
-          if (!rafLocal) {
-            rafLocal = true;
-            requestAnimationFrame(() => {
-              rafLocal = false;
-              if (parser) {
-                const p = parser.current();
-                updateCompare({
-                  rawContent: (exactBuilt.assistantOpeningPrefix || '') + p.raw,
-                  thinking: p.thinking,
-                  answer: p.answer,
-                });
-              } else {
-                updateCompare({
-                  rawContent: (exactBuilt.assistantOpeningPrefix || '') + plainBuf,
-                  thinking: '',
-                  answer: plainBuf,
-                });
-              }
-            });
-          }
-        }
-      );
-      const fullRaw = (exactBuilt.assistantOpeningPrefix || '') + (genResult.cleanText || plainBuf);
-      const fin = parser ? parser.finalize() : null;
-      updateCompare(
-        {
-          rawContent: fullRaw,
-          thinking: fin ? fin.thinking : '',
-          answer: fin ? fin.answer || (fin.usedFallbackRaw ? fin.raw : '') : fullRaw.trim(),
-          status:
-            genResult.finishReason === 'abort' || userAbortedGeneration
-              ? 'interrupted'
-              : 'complete',
-          metadata: {
-            modelId: compareModelId,
-            modelName: manifest.displayName,
-            modelRepo: manifest.repo,
-            modelRevision: manifest.commit,
-            backend: genResult.backend,
-            precision: 'float32',
-            temperature: settings.temperature,
-            topP: settings.topP,
-            repetitionPenalty: settings.repetitionPenalty,
-            maxNewTokens: effectiveMaxNew,
-            promptTokens: promptIds.length,
-            generatedTokens: genResult.generatedTokens,
-            tokensPerSec: genResult.tokensPerSec,
-            ttftMs: genResult.ttftMs,
-            totalMs: genResult.totalMs,
-            finishReason: genResult.finishReason,
-            multiTurnUsed: settings.multiTurnEnabled,
-            reasoningEnabled: manifest.isReasoningModel ? settings.reasoningEnabled : undefined,
-            promptMode: manifest.supportsChatML ? undefined : settings.boris2PromptMode,
-          },
-        },
-        true
-      );
-    }
-    if (!userAbortedGeneration && primaryModelId !== compareModelId && get().cachedModels[primaryModelId]?.ready) {
+    await executeSlotTrajectory({
+      asstNodeId: asstNode.id,
+      userPromptText: userNode.rawContent,
+      priorNodes,
+      targetModelId: compareModelId,
+      slot: 'compare',
+      patchSlot,
+      awaitPendingDb: () => pendingDbPersist,
+      set,
+      get,
+    });
+    if (
+      !userAbortedGeneration &&
+      primaryModelId !== compareModelId &&
+      get().cachedModels[primaryModelId]?.ready
+    ) {
       await ensureModelReadyInWorker(primaryModelId, set, get).catch(() => {});
     }
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    updateCompare({ status: 'error', errorMessage: msg }, true);
+    await pendingDbPersist;
   } finally {
     set({
       isGenerating: false,

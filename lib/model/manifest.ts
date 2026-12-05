@@ -66,6 +66,17 @@ export interface KlmArchitectureConfig {
 
 export type ModelArchitectureConfig = Boris2ArchitectureConfig | KlmArchitectureConfig;
 
+export interface RecommendedGenerationSettings {
+  temperature: number;
+  topP: number;
+  repetitionPenalty: number;
+  maxNewTokens: number;
+  reasoningEnabled: boolean;
+  promptMode: 'qa' | 'completion';
+  doSample: boolean;
+  notes: string;
+}
+
 export interface ModelManifest {
   id: ModelId;
   displayName: string;
@@ -81,6 +92,7 @@ export interface ModelManifest {
   author: string;
   contextLength: number;
   defaultMaxNewTokens: number;
+  recommendedSettings: RecommendedGenerationSettings;
   stopStrings: string[];
   suppressedTokenIds?: number[];
   eosToken: string;
@@ -219,6 +231,16 @@ export const BORIS2_THINK_MANIFEST: ModelManifest = {
   author: 'OpenCerebral',
   contextLength: 2048,
   defaultMaxNewTokens: 512,
+  recommendedSettings: {
+    temperature: 0.7,
+    topP: 0.9,
+    repetitionPenalty: 1.1,
+    maxNewTokens: 512,
+    reasoningEnabled: true,
+    promptMode: 'qa',
+    doSample: true,
+    notes: 'HF generation_config.json: sample at temp 0.7, top_p 0.9, rep_penalty 1.1, max 512 with ChatML <think> reasoning.',
+  },
   stopStrings: ['<|im_end|>'],
   eosToken: '<|endoftext|>',
   dtype: 'float32',
@@ -299,7 +321,17 @@ export const BORIS2_MANIFEST: ModelManifest = {
   license: 'Apache-2.0',
   author: 'OpenCerebral',
   contextLength: 2048,
-  defaultMaxNewTokens: 512,
+  defaultMaxNewTokens: 128,
+  recommendedSettings: {
+    temperature: 0.8,
+    topP: 0.95,
+    repetitionPenalty: 1.0,
+    maxNewTokens: 128,
+    reasoningEnabled: false,
+    promptMode: 'qa',
+    doSample: true,
+    notes: 'HF generation_config.json: base continuation model (sample temp 0.8, top_p 0.95, max 128; avoid greedy temp 0).',
+  },
   stopStrings: ['<|endoftext|>', '<|im_end|>'],
   eosToken: '<|endoftext|>',
   dtype: 'float32',
@@ -387,7 +419,17 @@ export const KLM_1_6_MANIFEST: ModelManifest = {
   license: 'Apache-2.0',
   author: 'MinimaLabs',
   contextLength: 2048,
-  defaultMaxNewTokens: 512,
+  defaultMaxNewTokens: 200,
+  recommendedSettings: {
+    temperature: 0.7,
+    topP: 0.9,
+    repetitionPenalty: 1.0,
+    maxNewTokens: 200,
+    reasoningEnabled: false,
+    promptMode: 'qa',
+    doSample: true,
+    notes: 'HF generation_config.json: hybrid GDN-2 + GQA base model (sample temp 0.7, top_p 0.9, max 200; padded tokens suppressed).',
+  },
   stopStrings: ['<eos>', '<|im_end|>'],
   suppressedTokenIds: KLM_SUPPRESSED_TOKEN_IDS,
   eosToken: '<eos>',
@@ -425,6 +467,10 @@ export function getModelManifest(id?: string | null): ModelManifest {
   if (id === 'boris-2') return BORIS2_MANIFEST;
   if (id === 'klm-1.6') return KLM_1_6_MANIFEST;
   return BORIS2_THINK_MANIFEST;
+}
+
+export function getRecommendedSettings(id?: string | null): RecommendedGenerationSettings {
+  return getModelManifest(id).recommendedSettings;
 }
 
 export function getModelLoadTotalSteps(manifest: ModelManifest): number {

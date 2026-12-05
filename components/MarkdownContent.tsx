@@ -240,6 +240,13 @@ export function MarkdownContent({ content }: { content: string }) {
             }
             return <CodeBlock>{children}</CodeBlock>;
           },
+          table({ children }) {
+            return (
+              <div className="my-3 w-full overflow-x-auto">
+                <table>{children}</table>
+              </div>
+            );
+          },
         }}
       >
         {prepared}

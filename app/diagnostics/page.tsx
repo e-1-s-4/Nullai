@@ -147,8 +147,8 @@ export default function DiagnosticsPage() {
           </div>
         </header>
 
-        <main className="mx-auto max-w-4xl space-y-6 px-6 py-8">
-          <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6">
+        <main className="mx-auto max-w-4xl space-y-6 px-4 py-6 sm:px-6 sm:py-8">
+          <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-6">
             <h1 className="text-lg font-semibold">Browser Parity &amp; Hardware Verification</h1>
             <p className="mt-1.5 text-sm text-[var(--text-secondary)]">
               Runs pinned PyTorch FP32 reference fixtures (220 tokenizer strings, teacher-forced
@@ -163,11 +163,13 @@ export default function DiagnosticsPage() {
                 <div className="mt-0.5 font-medium">
                   {!hydrated
                     ? 'Checking…'
-                    : capabilities?.hasWebGpu
-                      ? 'Available'
-                      : capabilities?.hasWebGpuApi
-                        ? 'No GPU adapter (CPU fallback)'
-                        : 'Not available'}
+                    : capabilities?.hasFullBorisWebGpu
+                      ? 'Available (≥64 MiB)'
+                      : capabilities?.hasWebGpu
+                        ? 'Available (KLM only · <64 MiB)'
+                        : capabilities?.hasWebGpuApi
+                          ? 'No GPU adapter (CPU fallback)'
+                          : 'Not available'}
                 </div>
               </div>
               <div>
@@ -188,14 +190,14 @@ export default function DiagnosticsPage() {
               </div>
             </div>
 
-            <div className="mt-5 flex flex-wrap items-center gap-3">
-              <label className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
+            <div className="mt-5 flex flex-col items-stretch gap-3 sm:flex-row sm:flex-wrap sm:items-center">
+              <label className="flex items-center justify-between gap-2 text-xs text-[var(--text-secondary)] sm:justify-start">
                 <span>Model:</span>
                 <select
                   value={selectedModelId}
                   onChange={(e) => setSelectedModelId(e.target.value as ModelId)}
                   disabled={running || isDownloadingOrLoading}
-                  className="min-h-10 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
+                  className="min-h-10 flex-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] sm:flex-none"
                 >
                   {MODEL_LIST.map((m) => (
                     <option key={m.id} value={m.id}>
@@ -205,13 +207,13 @@ export default function DiagnosticsPage() {
                 </select>
               </label>
 
-              <label className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
+              <label className="flex items-center justify-between gap-2 text-xs text-[var(--text-secondary)] sm:justify-start">
                 <span>Backend:</span>
                 <select
                   value={selectedBackend}
                   onChange={(e) => setSelectedBackend(e.target.value as 'auto' | BackendKind)}
                   disabled={running || isDownloadingOrLoading}
-                  className="min-h-10 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
+                  className="min-h-10 flex-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] sm:flex-none"
                 >
                   <option value="auto">Auto (WebGPU preferred)</option>
                   <option value="webgpu">WebGPU only</option>
@@ -223,7 +225,7 @@ export default function DiagnosticsPage() {
                 type="button"
                 disabled={running || isDownloadingOrLoading}
                 onClick={() => void handleRunDiagnostics()}
-                className="inline-flex min-h-10 items-center gap-2 rounded-lg bg-[var(--accent)] px-4 py-2 text-xs font-medium text-[var(--accent-fg)] hover:bg-[var(--accent-hover)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] disabled:opacity-50"
+                className="inline-flex min-h-10 items-center justify-center gap-2 rounded-lg bg-[var(--accent)] px-4 py-2 text-xs font-medium text-[var(--accent-fg)] hover:bg-[var(--accent-hover)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] disabled:opacity-50"
               >
                 <Play className="h-3.5 w-3.5" />
                 <span>
@@ -241,7 +243,7 @@ export default function DiagnosticsPage() {
                 <button
                   type="button"
                   onClick={() => void handleCopyReport()}
-                  className="inline-flex min-h-10 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
+                  className="inline-flex min-h-10 items-center justify-center gap-1.5 rounded-lg border border-[var(--border-subtle)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
                 >
                   {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
                   <span>{copied ? 'Report copied' : 'Copy JSON report'}</span>
@@ -284,7 +286,7 @@ export default function DiagnosticsPage() {
           </section>
 
           {report && (
-            <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6">
+            <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-6">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-4">
                 <div>
                   <h2 className="text-base font-semibold">

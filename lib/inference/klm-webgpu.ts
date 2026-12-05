@@ -2082,7 +2082,12 @@ export class KlmWebGpuEngine implements InferenceEngine {
       req.suppressTokenIds && req.suppressTokenIds.length > 0
         ? req.suppressTokenIds
         : this.manifest.suppressedTokenIds;
-    const usingManifestSuppress = !req.suppressTokenIds || req.suppressTokenIds.length === 0;
+    const manifestSuppress = this.manifest.suppressedTokenIds ?? [];
+    const usingManifestSuppress =
+      !req.suppressTokenIds ||
+      req.suppressTokenIds.length === 0 ||
+      (req.suppressTokenIds.length === manifestSuppress.length &&
+        req.suppressTokenIds.every((id, idx) => id === manifestSuppress[idx]));
 
     let finishReason: GenerationResult['finishReason'] = 'length';
     let rawText = '';
@@ -2139,6 +2144,12 @@ export class KlmWebGpuEngine implements InferenceEngine {
         generatedIds.push(nextId);
         ids.push(nextId);
 
+        if (nextId === req.eosTokenId) {
+          rawText = this.tokenizer.decode(generatedIds, { skipSpecialTokens: false });
+          finishReason = 'stop';
+          break;
+        }
+
         rawText = this.tokenizer.decode(generatedIds, { skipSpecialTokens: false });
         const safeText = rawText.endsWith('\uFFFD') ? rawText.replace(/\uFFFD+$/, '') : rawText;
         const delta = safeText.length > emittedRaw.length ? safeText.slice(emittedRaw.length) : '';
@@ -2159,7 +2170,7 @@ export class KlmWebGpuEngine implements InferenceEngine {
           });
         }
 
-        if (nextId === req.eosTokenId || matchRes.matched) {
+        if (matchRes.matched) {
           finishReason = 'stop';
           break;
         }
@@ -2261,6 +2272,12 @@ export class KlmWebGpuEngine implements InferenceEngine {
         docStart = t;
       }
       await this.stepForward(clampedIds, t, docStart, t === clampedIds.length - 1);
+      if ((t & 31) === 31 && this.device) {
+        await this.device.queue.onSubmittedWorkDone();
+        await new Promise((r) => setTimeout(r, 0));
+      } else if ((t & 15) === 15) {
+        await new Promise((r) => setTimeout(r, 0));
+      }
     }
     const logits = await this.readLastLogits();
     const temp = Math.max(0.05, req.temperature ?? 1.0);

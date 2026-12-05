@@ -14,6 +14,7 @@ import {
   BORIS2_MANIFEST,
   BORIS2_THINK_MANIFEST,
   getModelManifest,
+  getRecommendedSettings,
   KLM_1_6_MANIFEST,
   MODEL_LIST,
 } from '../lib/model/manifest';
@@ -129,6 +130,25 @@ test('Model manifests configure Boris-2-Think, Boris-2, and KLM 1.6 accurately',
   const thinkTok = BORIS2_THINK_MANIFEST.files.find((f) => f.id === 'tokenizer')!;
   const baseTok = BORIS2_MANIFEST.files.find((f) => f.id === 'tokenizer')!;
   assert.equal(thinkTok.sha256, baseTok.sha256);
+
+  // HF recommended generation settings per model
+  assert.equal(getRecommendedSettings('boris-2-think').temperature, 0.7);
+  assert.equal(getRecommendedSettings('boris-2-think').topP, 0.9);
+  assert.equal(getRecommendedSettings('boris-2-think').repetitionPenalty, 1.1);
+  assert.equal(getRecommendedSettings('boris-2-think').maxNewTokens, 512);
+  assert.equal(getRecommendedSettings('boris-2-think').reasoningEnabled, true);
+
+  assert.equal(getRecommendedSettings('boris-2').temperature, 0.8);
+  assert.equal(getRecommendedSettings('boris-2').topP, 0.95);
+  assert.equal(getRecommendedSettings('boris-2').repetitionPenalty, 1.0);
+  assert.equal(getRecommendedSettings('boris-2').maxNewTokens, 128);
+  assert.equal(getRecommendedSettings('boris-2').reasoningEnabled, false);
+
+  assert.equal(getRecommendedSettings('klm-1.6').temperature, 0.7);
+  assert.equal(getRecommendedSettings('klm-1.6').topP, 0.9);
+  assert.equal(getRecommendedSettings('klm-1.6').repetitionPenalty, 1.0);
+  assert.equal(getRecommendedSettings('klm-1.6').maxNewTokens, 200);
+  assert.equal(getRecommendedSettings('klm-1.6').reasoningEnabled, false);
 });
 
 test('buildPrompt supports Boris-2 Q&A/completion, reasoning toggle, keepReasoning, and tool turns', () => {
@@ -193,6 +213,9 @@ test('buildPrompt supports Boris-2 Q&A/completion, reasoning toggle, keepReasoni
   });
   assert.ok(borisQa.serialized.includes('User: What is water?'));
   assert.ok(borisQa.serialized.includes('Assistant: Let me think step by step.'));
+  assert.ok(borisQa.stopStrings.includes('\nUser:'));
+  assert.ok(borisQa.stopStrings.includes('\nHuman:'));
+  assert.ok(borisQa.stopStrings.includes('\nQuestion:'));
 
   const borisCompletion = buildPrompt({
     currentUserMessage: 'Once upon a time',

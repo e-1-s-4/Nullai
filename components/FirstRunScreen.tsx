@@ -49,10 +49,15 @@ export function FirstRunScreen() {
     return `${mins}m ${rem}s left`;
   };
 
+  const supportsSelectedWebGpu = Boolean(
+    capabilities?.hasWebGpu &&
+      (activeManifest.architecture.modelType === 'klm' || capabilities?.hasFullBorisWebGpu)
+  );
+
   return (
-    <div className="mx-auto flex w-full max-w-[820px] flex-col justify-center px-5 py-10 sm:px-6 sm:py-12">
-      <div className="mb-8 flex items-center gap-3">
-        <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)]">
+    <div className="mx-auto flex w-full max-w-[820px] flex-col justify-center px-4 py-6 sm:px-6 sm:py-12">
+      <div className="mb-6 flex items-center gap-3 sm:mb-8">
+        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)]">
           <NullMark className="h-5 w-5" />
         </div>
         <div>
@@ -65,15 +70,15 @@ export function FirstRunScreen() {
         </div>
       </div>
 
-      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6">
+      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-6">
         <h2 className="text-base font-semibold text-balance text-[var(--text-primary)]">
           Choose a local model
         </h2>
         <p className="mt-1.5 text-sm leading-relaxed text-[var(--text-secondary)]">
           Null AI runs OpenCerebral&apos;s <strong>Boris-2-Think</strong> &amp;{' '}
           <strong>Boris-2</strong> and MinimaLabs&apos; <strong>KLM 1.6</strong> completely inside
-          your browser via WebGPU or WebAssembly — with optional tools, Agent Swarm consensus, and
-          side-by-side comparison.
+          your browser via WebGPU or WebAssembly — each preconfigured with its Hugging Face
+          recommended sampling settings.
         </p>
 
         {/* Three-model selector cards */}
@@ -82,6 +87,7 @@ export function FirstRunScreen() {
             const selected = settings.activeModelId === m.id;
             const c = cachedModels[m.id];
             const isCached = Boolean(c?.ready);
+            const rec = m.recommendedSettings;
             return (
               <button
                 key={m.id}
@@ -101,7 +107,7 @@ export function FirstRunScreen() {
                     {m.displayName}
                   </span>
                   <span
-                    className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium ${
+                    className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium ${
                       isCached
                         ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
                         : 'bg-[var(--bg-muted)] text-[var(--text-muted)]'
@@ -119,9 +125,12 @@ export function FirstRunScreen() {
                       ? 'AttnRes · Q&A'
                       : 'Base Q&A / Continue'}
                 </div>
-                <p className="mt-1.5 text-xs leading-snug text-[var(--text-secondary)]">
+                <p className="mt-1.5 flex-1 text-xs leading-snug text-[var(--text-secondary)]">
                   {m.description}
                 </p>
+                <div className="mt-2.5 border-t border-[var(--border-subtle)] pt-2 font-mono text-[10px] text-[var(--text-muted)]">
+                  HF: temp {rec.temperature} · p{rec.topP} · max {rec.maxNewTokens}
+                </div>
               </button>
             );
           })}
@@ -141,11 +150,13 @@ export function FirstRunScreen() {
           <div className="col-span-2 sm:col-span-1">
             <dt className="text-xs text-[var(--text-muted)]">Detected runtime</dt>
             <dd className="mt-0.5 font-medium text-[var(--text-primary)]">
-              {capabilities?.hasWebGpu
+              {supportsSelectedWebGpu
                 ? 'WebGPU available'
-                : capabilities?.hasWebGpuApi
-                  ? 'CPU / WASM (no GPU adapter)'
-                  : 'CPU / WASM fallback'}
+                : capabilities?.hasWebGpu
+                  ? 'CPU / WASM (GPU <64 MiB buffer)'
+                  : capabilities?.hasWebGpuApi
+                    ? 'CPU / WASM (no GPU adapter)'
+                    : 'CPU / WASM fallback'}
             </dd>
           </div>
         </dl>
@@ -251,7 +262,7 @@ export function FirstRunScreen() {
           </div>
         )}
 
-        <div className="mt-6 flex flex-wrap items-center gap-3">
+        <div className="mt-6 flex flex-col items-stretch gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:gap-3">
           {!isDownloadingOrLoading ? (
             <>
               <button
@@ -262,7 +273,7 @@ export function FirstRunScreen() {
                     : void downloadAndStart('auto', activeManifest.id)
                 }
                 disabled={capabilities ? !capabilities.opfsSupported : false}
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-[var(--accent)] px-5 py-2.5 text-sm font-medium text-[var(--accent-fg)] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] whitespace-nowrap"
+                className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-[var(--accent)] px-5 py-2.5 text-sm font-medium text-[var(--accent-fg)] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] whitespace-nowrap"
               >
                 <Download className="h-4 w-4" />
                 <span>
@@ -274,7 +285,7 @@ export function FirstRunScreen() {
                 </span>
               </button>
 
-              {capabilities?.hasWebGpu && (
+              {supportsSelectedWebGpu && (
                 <button
                   type="button"
                   onClick={() =>
@@ -282,8 +293,8 @@ export function FirstRunScreen() {
                       ? void loadCachedModel('wasm-cpu', activeManifest.id)
                       : void downloadAndStart('wasm-cpu', activeManifest.id)
                   }
-                  disabled={!capabilities.opfsSupported}
-                  className="inline-flex min-h-[44px] items-center rounded-lg border border-[var(--border-subtle)] px-4 py-2 text-sm font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] whitespace-nowrap"
+                  disabled={!capabilities?.opfsSupported}
+                  className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-[var(--border-subtle)] px-4 py-2 text-sm font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] whitespace-nowrap"
                 >
                   Use CPU / WASM
                 </button>
@@ -293,7 +304,7 @@ export function FirstRunScreen() {
                 <button
                   type="button"
                   onClick={() => void clearModelCacheOnly(activeManifest.id)}
-                  className="inline-flex min-h-[44px] items-center rounded-lg border border-[var(--border-subtle)] px-4 py-2 text-sm font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] whitespace-nowrap"
+                  className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-[var(--border-subtle)] px-4 py-2 text-sm font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] whitespace-nowrap"
                 >
                   Clear incomplete cache
                 </button>
@@ -303,7 +314,7 @@ export function FirstRunScreen() {
             <button
               type="button"
               onClick={() => void abortLoadOrGeneration()}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-4 py-2 text-sm font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] whitespace-nowrap"
+              className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-4 py-2 text-sm font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] whitespace-nowrap"
             >
               <X className="h-4 w-4" />
               <span>Cancel</span>
@@ -313,7 +324,7 @@ export function FirstRunScreen() {
           <button
             type="button"
             onClick={() => setSettingsOpen(true)}
-            className="inline-flex min-h-[44px] items-center rounded-lg border border-[var(--border-subtle)] px-4 py-2 text-sm font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] whitespace-nowrap"
+            className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-[var(--border-subtle)] px-4 py-2 text-sm font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] whitespace-nowrap"
           >
             Settings
           </button>

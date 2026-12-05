@@ -223,7 +223,7 @@ export function Sidebar() {
                   setRenamingId(conv.id);
                 }}
                 aria-label={`Rename ${conv.title}`}
-                className="flex h-8 w-8 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+                className="flex h-9 w-9 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
               >
                 <Pencil className="h-3.5 w-3.5" />
               </button>
@@ -234,7 +234,7 @@ export function Sidebar() {
                   void togglePinConversation(conv.id);
                 }}
                 aria-label={conv.pinned ? `Unpin ${conv.title}` : `Pin ${conv.title}`}
-                className="flex h-8 w-8 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+                className="flex h-9 w-9 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
               >
                 {conv.pinned ? (
                   <PinOff className="h-3.5 w-3.5" />
@@ -246,7 +246,7 @@ export function Sidebar() {
                 type="button"
                 onClick={() => setConfirmDeleteId(conv.id)}
                 aria-label={`Delete ${conv.title}`}
-                className="flex h-8 w-8 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-red-600 focus-visible:outline-2 focus-visible:outline-[var(--accent)] dark:hover:text-red-400"
+                className="flex h-9 w-9 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-red-600 focus-visible:outline-2 focus-visible:outline-[var(--accent)] dark:hover:text-red-400"
               >
                 <Trash2 className="h-3.5 w-3.5" />
               </button>
@@ -277,7 +277,7 @@ export function Sidebar() {
       {sidebarOpen && (
         <aside
           aria-label="Conversations sidebar"
-          className="fixed inset-y-0 left-0 z-40 flex w-[272px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] md:static md:w-[264px]"
+          className="fixed inset-y-0 left-0 z-40 flex w-[280px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] md:static md:w-[264px]"
         >
           <div className="flex h-14 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4">
             <Link
@@ -374,7 +374,7 @@ export function Sidebar() {
             </div>
           )}
 
-          <div className="border-t border-[var(--border-subtle)] p-2.5 text-xs">
+          <div className="border-t border-[var(--border-subtle)] p-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))] text-xs">
             <div className="mb-1.5 flex items-center gap-1">
               <button
                 type="button"

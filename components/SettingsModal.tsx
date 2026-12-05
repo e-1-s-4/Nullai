@@ -4,8 +4,18 @@ import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { CheckCircle2, Download, Trash2, X } from 'lucide-react';
 import { useAppStore } from '../lib/store/app-store';
-import type { AccentId, FontSizeId, ThemeMode } from '../lib/chat/db';
-import { formatBytes, MODEL_LIST, type ModelId } from '../lib/model/manifest';
+import {
+  resolveGenerationSettings,
+  type AccentId,
+  type FontSizeId,
+  type ThemeMode,
+} from '../lib/chat/db';
+import {
+  formatBytes,
+  getModelManifest,
+  MODEL_LIST,
+  type ModelId,
+} from '../lib/model/manifest';
 
 export function SettingsModal() {
   const {
@@ -16,6 +26,7 @@ export function SettingsModal() {
     resetSettings,
     cachedModels,
     quotaInfo,
+    capabilities,
     engineStatus,
     isDownloadingOrLoading,
     selectActiveModel,
@@ -82,7 +93,9 @@ export function SettingsModal() {
     };
   }, [settingsOpen, closeSettings]);
 
-  const isGreedy = settings.temperature === 0;
+  const activeManifest = getModelManifest(settings.activeModelId);
+  const resolvedGen = resolveGenerationSettings(settings, activeManifest.id);
+  const isGreedy = resolvedGen.temperature === 0;
   const anyModelCached = MODEL_LIST.some(
     (m) => cachedModels[m.id]?.ready || (cachedModels[m.id]?.partialBytes ?? 0) > 0
   );
@@ -95,7 +108,7 @@ export function SettingsModal() {
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
           transition={{ duration: 0.14 }}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 p-0 sm:items-center sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-labelledby="settings-title"
@@ -105,13 +118,13 @@ export function SettingsModal() {
         >
           <motion.div
             ref={dialogRef}
-            initial={{ opacity: 0, scale: 0.98, y: 6 }}
+            initial={{ opacity: 0, scale: 0.98, y: 12 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.98, y: 6 }}
+            exit={{ opacity: 0, scale: 0.98, y: 12 }}
             transition={{ duration: 0.14 }}
-            className="flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]"
+            className="flex max-h-[92dvh] w-full max-w-lg flex-col overflow-hidden rounded-t-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] sm:max-h-[88vh] sm:rounded-xl"
           >
-            <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3">
+            <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-4 py-3 sm:px-5">
               <h2 id="settings-title" className="text-base font-semibold text-[var(--text-primary)]">
                 Settings
               </h2>
@@ -126,7 +139,7 @@ export function SettingsModal() {
               </button>
             </div>
 
-            <div className="flex-1 space-y-6 overflow-y-auto px-5 py-5 text-sm">
+            <div className="flex-1 space-y-6 overflow-y-auto px-4 py-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] text-sm sm:px-5">
               {/* Models & Comparison */}
               <section>
                 <h3 className="text-xs font-semibold text-[var(--text-muted)]">
@@ -160,6 +173,9 @@ export function SettingsModal() {
                             <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
                               {m.paramLabel} · {formatBytes(m.totalDownloadBytes)}
                             </div>
+                            <div className="mt-1 font-mono text-[10px] text-[var(--text-muted)]">
+                              HF preset: temp {m.recommendedSettings.temperature} · p{m.recommendedSettings.topP} · rep {m.recommendedSettings.repetitionPenalty} · max {m.recommendedSettings.maxNewTokens}
+                            </div>
                           </div>
                           <div className="flex items-center gap-1.5">
                             {!isActive && (
@@ -167,7 +183,7 @@ export function SettingsModal() {
                                 type="button"
                                 disabled={isDownloadingOrLoading}
                                 onClick={() => void selectActiveModel(m.id)}
-                                className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] disabled:opacity-40"
+                                className="min-h-8 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] disabled:opacity-40"
                               >
                                 Use
                               </button>
@@ -179,7 +195,7 @@ export function SettingsModal() {
                                     type="button"
                                     disabled={isDownloadingOrLoading}
                                     onClick={() => void loadCachedModel('auto', m.id)}
-                                    className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)]"
+                                    className="min-h-8 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)]"
                                   >
                                     Load
                                   </button>
@@ -196,7 +212,7 @@ export function SettingsModal() {
                                     )
                                   }
                                   aria-label={`Clear ${m.displayName} cache`}
-                                  className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-muted)] hover:text-red-600"
+                                  className="rounded p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-muted)] hover:text-red-600"
                                 >
                                   <Trash2 className="h-3.5 w-3.5" />
                                 </button>
@@ -206,7 +222,7 @@ export function SettingsModal() {
                                 type="button"
                                 disabled={isDownloadingOrLoading}
                                 onClick={() => void downloadAndStart('auto', m.id)}
-                                className="inline-flex items-center gap-1 rounded bg-[var(--accent)] px-2.5 py-1 font-medium text-[var(--accent-fg)] hover:bg-[var(--accent-hover)] disabled:opacity-40"
+                                className="inline-flex min-h-8 items-center gap-1 rounded bg-[var(--accent)] px-2.5 py-1 font-medium text-[var(--accent-fg)] hover:bg-[var(--accent-hover)] disabled:opacity-40"
                               >
                                 <Download className="h-3 w-3" />
                                 <span>Download</span>
@@ -218,7 +234,7 @@ export function SettingsModal() {
                     );
                   })}
 
-                  <div className="flex items-center justify-between gap-4 pt-1">
+                  <div className="flex flex-col gap-2 pt-1 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
                     <label htmlFor="compare-select" className="text-[var(--text-primary)]">
                       Compare side-by-side with
                     </label>
@@ -230,7 +246,7 @@ export function SettingsModal() {
                           compareModelId: (e.target.value || null) as ModelId | null,
                         })
                       }
-                      className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                      className="min-h-9 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
                     >
                       <option value="">Disabled</option>
                       {MODEL_LIST.filter((m) => m.id !== settings.activeModelId).map((m) => (
@@ -241,11 +257,11 @@ export function SettingsModal() {
                     </select>
                   </div>
 
-                  <div className="flex items-center justify-between gap-4">
+                  <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
                     <span className="text-[var(--text-primary)]">
                       Base model prompt mode (Boris-2 / KLM 1.6)
                     </span>
-                    <div className="flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
+                    <div className="inline-flex self-start rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 sm:self-auto">
                       {(
                         [
                           ['qa', 'Q&A'],
@@ -278,14 +294,21 @@ export function SettingsModal() {
                 </h3>
                 <div className="mt-3 space-y-2.5">
                   <label className="flex items-center justify-between gap-4">
-                    <span className="text-[var(--text-primary)]">Enable reasoning (&lt;think&gt;)</span>
+                    <span className="text-[var(--text-primary)]">
+                      Enable reasoning (&lt;think&gt;)
+                      {settings.useRecommendedSettings && !activeManifest.isReasoningModel && (
+                        <span className="block text-[11px] text-[var(--text-muted)]">
+                          Boris-2-Think only in HF recommended mode
+                        </span>
+                      )}
+                    </span>
                     <input
                       type="checkbox"
                       checked={settings.reasoningEnabled}
                       onChange={(e) =>
                         void updateSettings({ reasoningEnabled: e.target.checked })
                       }
-                      className="h-4 w-4 accent-[var(--accent)]"
+                      className="h-4 w-4 shrink-0 accent-[var(--accent)]"
                     />
                   </label>
                   <label className="flex items-center justify-between gap-4">
@@ -296,7 +319,7 @@ export function SettingsModal() {
                       onChange={(e) =>
                         void updateSettings({ keepReasoning: e.target.checked })
                       }
-                      className="h-4 w-4 accent-[var(--accent)]"
+                      className="h-4 w-4 shrink-0 accent-[var(--accent)]"
                     />
                   </label>
                   <label className="flex items-center justify-between gap-4">
@@ -307,11 +330,11 @@ export function SettingsModal() {
                       onChange={(e) =>
                         void updateSettings({ expandThinkingByDefault: e.target.checked })
                       }
-                      className="h-4 w-4 accent-[var(--accent)]"
+                      className="h-4 w-4 shrink-0 accent-[var(--accent)]"
                     />
                   </label>
 
-                  <div className="grid grid-cols-2 gap-2 pt-2 text-xs">
+                  <div className="grid grid-cols-1 gap-2 pt-2 text-xs sm:grid-cols-2">
                     {(
                       [
                         { key: 'toolSearch', label: 'Web search', val: settings.toolSearch },
@@ -408,9 +431,9 @@ export function SettingsModal() {
                   Appearance
                 </h3>
                 <div className="mt-3 space-y-3">
-                  <div className="flex items-center justify-between gap-4">
+                  <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
                     <span className="text-[var(--text-primary)]">Theme</span>
-                    <div className="flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
+                    <div className="inline-flex self-start rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 sm:self-auto">
                       {(['light', 'dark', 'system'] as ThemeMode[]).map((t) => (
                         <button
                           key={t}
@@ -429,9 +452,9 @@ export function SettingsModal() {
                     </div>
                   </div>
 
-                  <div className="flex items-center justify-between gap-4">
+                  <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
                     <span className="text-[var(--text-primary)]">Accent</span>
-                    <div className="flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
+                    <div className="inline-flex flex-wrap self-start rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 sm:self-auto">
                       {(['slate', 'emerald', 'indigo', 'amber'] as AccentId[]).map((a) => (
                         <button
                           key={a}
@@ -450,9 +473,9 @@ export function SettingsModal() {
                     </div>
                   </div>
 
-                  <div className="flex items-center justify-between gap-4">
+                  <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
                     <span className="text-[var(--text-primary)]">Font size</span>
-                    <div className="flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
+                    <div className="inline-flex self-start rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 sm:self-auto">
                       {([
                         ['sm', 'Small'],
                         ['md', 'Medium'],
@@ -483,6 +506,50 @@ export function SettingsModal() {
                   Generation (FP32)
                 </h3>
                 <div className="mt-3 space-y-4">
+                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 text-xs">
+                    <label className="flex items-center justify-between gap-3">
+                      <div>
+                        <span className="font-medium text-[var(--text-primary)]">
+                          Use Hugging Face recommended settings per model
+                        </span>
+                        <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                          {activeManifest.recommendedSettings.notes}
+                        </p>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={settings.useRecommendedSettings}
+                        onChange={(e) =>
+                          void updateSettings({ useRecommendedSettings: e.target.checked })
+                        }
+                        className="h-4 w-4 shrink-0 accent-[var(--accent)]"
+                      />
+                    </label>
+                    {settings.useRecommendedSettings && (
+                      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
+                        <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                          Active ({activeManifest.displayName}): t={resolvedGen.temperature} · p={resolvedGen.topP} · rep={resolvedGen.repetitionPenalty} · max={resolvedGen.maxNewTokens}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const rec = activeManifest.recommendedSettings;
+                            void updateSettings({
+                              useRecommendedSettings: false,
+                              temperature: rec.temperature,
+                              topP: rec.topP,
+                              repetitionPenalty: rec.repetitionPenalty,
+                              maxNewTokens: rec.maxNewTokens,
+                            });
+                          }}
+                          className="font-medium text-[var(--accent)] hover:underline"
+                        >
+                          Customize manually
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
                   <div>
                     <label
                       htmlFor="sys-prompt"
@@ -500,17 +567,21 @@ export function SettingsModal() {
                     />
                   </div>
 
-                  <div className="grid grid-cols-2 gap-4">
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                     <div>
                       <label
                         htmlFor="temp-input"
-                        className="flex items-center justify-between text-xs text-[var(--text-primary)]"
+                        className={`flex items-center justify-between text-xs ${
+                          settings.useRecommendedSettings
+                            ? 'text-[var(--text-muted)]'
+                            : 'text-[var(--text-primary)]'
+                        }`}
                       >
                         <span>Temperature</span>
                         <span className="font-mono tabular-nums text-[var(--text-muted)]">
-                          {settings.temperature === 0
+                          {resolvedGen.temperature === 0
                             ? '0 (greedy)'
-                            : settings.temperature.toFixed(2)}
+                            : resolvedGen.temperature.toFixed(2)}
                         </span>
                       </label>
                       <input
@@ -519,11 +590,12 @@ export function SettingsModal() {
                         min={0}
                         max={1.5}
                         step={0.05}
-                        value={settings.temperature}
+                        disabled={settings.useRecommendedSettings}
+                        value={resolvedGen.temperature}
                         onChange={(e) =>
                           void updateSettings({ temperature: parseFloat(e.target.value) })
                         }
-                        className="mt-1.5 w-full accent-[var(--accent)]"
+                        className="mt-1.5 w-full accent-[var(--accent)] disabled:opacity-40"
                       />
                     </div>
 
@@ -531,12 +603,14 @@ export function SettingsModal() {
                       <label
                         htmlFor="topp-input"
                         className={`flex items-center justify-between text-xs ${
-                          isGreedy ? 'text-[var(--text-muted)]' : 'text-[var(--text-primary)]'
+                          isGreedy || settings.useRecommendedSettings
+                            ? 'text-[var(--text-muted)]'
+                            : 'text-[var(--text-primary)]'
                         }`}
                       >
                         <span>Top-p</span>
                         <span className="font-mono tabular-nums">
-                          {isGreedy ? 'Disabled (greedy)' : settings.topP.toFixed(2)}
+                          {isGreedy ? 'Disabled (greedy)' : resolvedGen.topP.toFixed(2)}
                         </span>
                       </label>
                       <input
@@ -545,8 +619,8 @@ export function SettingsModal() {
                         min={0.1}
                         max={1.0}
                         step={0.05}
-                        disabled={isGreedy}
-                        value={settings.topP}
+                        disabled={isGreedy || settings.useRecommendedSettings}
+                        value={resolvedGen.topP}
                         onChange={(e) =>
                           void updateSettings({ topP: parseFloat(e.target.value) })
                         }
@@ -559,13 +633,17 @@ export function SettingsModal() {
                     <div>
                       <label
                         htmlFor="rep-penalty-input"
-                        className="flex items-center justify-between text-xs text-[var(--text-primary)]"
+                        className={`flex items-center justify-between text-xs ${
+                          settings.useRecommendedSettings
+                            ? 'text-[var(--text-muted)]'
+                            : 'text-[var(--text-primary)]'
+                        }`}
                       >
                         <span>Repetition penalty</span>
                         <span className="font-mono tabular-nums text-[var(--text-muted)]">
-                          {settings.repetitionPenalty <= 1.0
+                          {resolvedGen.repetitionPenalty <= 1.0
                             ? '1.00 (off)'
-                            : settings.repetitionPenalty.toFixed(2)}
+                            : resolvedGen.repetitionPenalty.toFixed(2)}
                         </span>
                       </label>
                       <input
@@ -574,24 +652,29 @@ export function SettingsModal() {
                         min={1.0}
                         max={1.5}
                         step={0.05}
-                        value={settings.repetitionPenalty}
+                        disabled={settings.useRecommendedSettings}
+                        value={resolvedGen.repetitionPenalty}
                         onChange={(e) =>
                           void updateSettings({
                             repetitionPenalty: parseFloat(e.target.value),
                           })
                         }
-                        className="mt-1.5 w-full accent-[var(--accent)]"
+                        className="mt-1.5 w-full accent-[var(--accent)] disabled:opacity-40"
                       />
                     </div>
 
                     <div>
                       <label
                         htmlFor="max-tokens-input"
-                        className="flex items-center justify-between text-xs text-[var(--text-primary)]"
+                        className={`flex items-center justify-between text-xs ${
+                          settings.useRecommendedSettings
+                            ? 'text-[var(--text-muted)]'
+                            : 'text-[var(--text-primary)]'
+                        }`}
                       >
                         <span>Max new tokens</span>
                         <span className="font-mono tabular-nums text-[var(--text-muted)]">
-                          {settings.maxNewTokens}
+                          {resolvedGen.maxNewTokens}
                         </span>
                       </label>
                       <input
@@ -600,11 +683,12 @@ export function SettingsModal() {
                         min={64}
                         max={1536}
                         step={32}
-                        value={settings.maxNewTokens}
+                        disabled={settings.useRecommendedSettings}
+                        value={resolvedGen.maxNewTokens}
                         onChange={(e) =>
                           void updateSettings({ maxNewTokens: parseInt(e.target.value, 10) })
                         }
-                        className="mt-1.5 w-full accent-[var(--accent)]"
+                        className="mt-1.5 w-full accent-[var(--accent)] disabled:opacity-40"
                       />
                     </div>
                   </div>
@@ -681,6 +765,11 @@ export function SettingsModal() {
                 </h3>
                 <p className="mt-1.5 text-xs text-[var(--text-secondary)]">
                   Backend: {engineStatus.backend ?? 'Not loaded'}
+                  {capabilities?.hasFullBorisWebGpu
+                    ? ' · WebGPU (≥64 MiB)'
+                    : capabilities?.hasWebGpu
+                      ? ' · WebGPU (KLM only)'
+                      : ' · CPU/WASM'}
                   {quotaInfo?.supported ? ` · ${formatBytes(quotaInfo.usageBytes)} OPFS used` : ''}
                 </p>
                 {cacheNotice && (
