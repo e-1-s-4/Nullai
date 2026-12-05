@@ -3,15 +3,30 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  Calculator,
   Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Clock,
+  CloudSun,
   Copy,
+  ExternalLink,
+  FileText,
+  Globe,
+  Loader2,
   Pencil,
   RotateCcw,
+  Sparkles,
 } from 'lucide-react';
-import { getBranchInfo, type ChatNode } from '../lib/chat/tree';
+import type { AgentSwarmMeta } from '../lib/inference/agent-swarm';
+import type { ToolStep } from '../lib/tools/tool-parser';
+import {
+  getBranchInfo,
+  type AssistantMetadata,
+  type ChatNode,
+  type NodeStatus,
+} from '../lib/chat/tree';
 import { useAppStore } from '../lib/store/app-store';
 import { copyToClipboard } from '../lib/utils';
 import { MarkdownContent } from './MarkdownContent';
@@ -57,6 +72,464 @@ function BranchSwitcher({
   );
 }
 
+function getHostname(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, '');
+  } catch {
+    return url.slice(0, 24);
+  }
+}
+
+function ToolStepCard({ step }: { step: ToolStep }) {
+  const [open, setOpen] = useState(false);
+
+  if (step.status === 'pending') {
+    const label =
+      step.tool === 'search'
+        ? `Searching web: "${step.query || ''}"`
+        : step.tool === 'calculator'
+          ? `Computing: ${step.expression || ''}`
+          : `Running ${step.tool}…`;
+    return (
+      <div className="flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-secondary)]">
+        <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+        <span className="truncate font-mono">{label}</span>
+      </div>
+    );
+  }
+
+  if (step.tool === 'calculator') {
+    return (
+      <div
+        className={`flex items-center justify-between gap-3 rounded-lg border px-3 py-2 text-xs ${
+          step.status === 'error'
+            ? 'border-red-300 bg-red-50/70 text-red-800 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300'
+            : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)]'
+        }`}
+      >
+        <div className="flex min-w-0 items-center gap-2 font-mono">
+          <Calculator className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+          <span className="truncate text-[var(--text-secondary)]">{step.expression}</span>
+          <span className="text-[var(--text-muted)]">=</span>
+          <span className="font-semibold text-[var(--text-primary)]">{step.result ?? ''}</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (step.tool === 'search') {
+    const results = step.results ?? [];
+    return (
+      <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs">
+        <button
+          type="button"
+          onClick={() => setOpen((o) => !o)}
+          aria-expanded={open}
+          className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-[var(--bg-muted)]/60 focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <Globe className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+            <span className="truncate font-medium text-[var(--text-primary)]">
+              Searched: <span className="font-normal text-[var(--text-secondary)]">{step.query}</span>
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5 text-[var(--text-muted)]">
+            <span className="tabular-nums">{results.length} sources</span>
+            <ChevronDown
+              className={`h-3.5 w-3.5 transition-transform ${open ? 'rotate-0' : '-rotate-90'}`}
+            />
+          </div>
+        </button>
+
+        {results.length > 0 && !open && (
+          <div className="flex flex-wrap gap-1.5 border-t border-[var(--border-subtle)] px-3 py-1.5">
+            {results.map((r, idx) => (
+              <a
+                key={`${r.url}_${idx}`}
+                href={r.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex max-w-[180px] items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+              >
+                <Globe className="h-2.5 w-2.5 shrink-0 text-[var(--text-muted)]" />
+                <span className="truncate">{getHostname(r.url)}</span>
+              </a>
+            ))}
+          </div>
+        )}
+
+        {open && (
+          <div className="divide-y divide-[var(--border-subtle)] border-t border-[var(--border-subtle)] px-3 py-1">
+            {results.length === 0 ? (
+              <p className="py-2 text-[var(--text-muted)]">No results returned.</p>
+            ) : (
+              results.map((r, idx) => (
+                <div key={`${r.url}_${idx}`} className="py-2">
+                  <a
+                    href={r.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 font-medium text-[var(--text-primary)] hover:underline"
+                  >
+                    <span>{r.title || getHostname(r.url)}</span>
+                    <ExternalLink className="h-3 w-3 shrink-0 opacity-70" />
+                  </a>
+                  <div className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                    {r.url}
+                  </div>
+                  {r.snippet && (
+                    <p className="mt-1 leading-relaxed text-[var(--text-secondary)]">{r.snippet}</p>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const icon =
+    step.tool === 'current_time' ? (
+      <Clock className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+    ) : step.tool === 'get_weather' ? (
+      <CloudSun className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+    ) : (
+      <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+    );
+
+  const summary =
+    step.tool === 'read_web_page'
+      ? `Read page: ${String(step.arguments?.url ?? '')}`
+      : step.tool === 'get_weather'
+        ? `Weather: ${String(step.arguments?.location ?? '')}`
+        : step.tool === 'current_time'
+          ? `Time (${String(step.arguments?.timezone ?? 'UTC')})`
+          : `Tool: ${step.tool}`;
+
+  return (
+    <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs">
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        aria-expanded={open}
+        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-[var(--bg-muted)]/60"
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          {icon}
+          <span className="truncate font-medium text-[var(--text-primary)]">{summary}</span>
+        </div>
+        <ChevronDown
+          className={`h-3.5 w-3.5 shrink-0 text-[var(--text-muted)] transition-transform ${
+            open ? 'rotate-0' : '-rotate-90'
+          }`}
+        />
+      </button>
+      {open && (
+        <pre className="max-h-48 overflow-auto border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 font-mono text-[11px] whitespace-pre-wrap text-[var(--text-secondary)]">
+          {step.result || 'No output'}
+        </pre>
+      )}
+    </div>
+  );
+}
+
+function AgentSwarmCard({ agent }: { agent: AgentSwarmMeta }) {
+  const [open, setOpen] = useState(false);
+  const confPct = Math.round(agent.confidence * 100);
+
+  return (
+    <div className="mb-3 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs">
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        aria-expanded={open}
+        className="flex w-full flex-wrap items-center justify-between gap-2 px-3 py-2 text-left hover:bg-[var(--bg-muted)]/60 focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+      >
+        <div className="flex items-center gap-2">
+          <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+          <span className="font-medium text-[var(--text-primary)]">
+            Agent Swarm ({agent.instances} agents)
+          </span>
+          <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--text-primary)]">
+            {confPct}% conf
+          </span>
+        </div>
+        <div className="flex items-center gap-2 text-[11px] font-mono text-[var(--text-muted)]">
+          <span>
+            {agent.votes} votes · {agent.unique} unique · tools:{agent.toolMode}
+          </span>
+          <ChevronDown
+            className={`h-3.5 w-3.5 transition-transform ${open ? 'rotate-0' : '-rotate-90'}`}
+          />
+        </div>
+      </button>
+
+      {open && (
+        <div className="space-y-2 border-t border-[var(--border-subtle)] px-3 py-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-[var(--text-muted)]">
+            <span>Decider: {agent.decider}</span>
+            <span>
+              route {agent.routeMs}ms · gen {agent.genMs}ms · judge {agent.judgeMs}ms
+            </span>
+          </div>
+
+          <div className="space-y-1.5">
+            {agent.candidates.map((cand) => {
+              const barPct = Math.max(2, Math.min(100, Math.round(cand.prob * 100)));
+              return (
+                <div
+                  key={cand.index}
+                  className={`rounded-md border px-2.5 py-2 ${
+                    cand.selected
+                      ? 'border-[var(--accent)] bg-[var(--accent-soft)]/50'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-mono text-[11px]">
+                      <span className="font-semibold text-[var(--text-primary)]">
+                        #{cand.index + 1}
+                      </span>
+                      {cand.selected && (
+                        <span className="rounded bg-[var(--accent)] px-1 py-0.5 text-[10px] font-semibold text-[var(--accent-fg)]">
+                          WINNER
+                        </span>
+                      )}
+                      <span className="text-[var(--text-muted)]">
+                        {cand.votes}v{cand.usedTools ? ' · tools' : ''}
+                      </span>
+                    </div>
+                    <div className="font-mono text-[11px] tabular-nums text-[var(--text-secondary)]">
+                      {Math.round(cand.prob * 100)}%
+                      {cand.probFwd !== undefined && cand.probRev !== undefined
+                        ? ` (fwd ${Math.round(cand.probFwd * 100)}% / rev ${Math.round(cand.probRev * 100)}%)`
+                        : ''}
+                    </div>
+                  </div>
+                  <div className="mt-1 h-1.5 w-full overflow-hidden rounded bg-[var(--border-subtle)]">
+                    <div
+                      className="h-full bg-[var(--accent)]"
+                      style={{ width: `${barPct}%` }}
+                    />
+                  </div>
+                  <p className="mt-1.5 line-clamp-2 text-[11px] text-[var(--text-secondary)]">
+                    {cand.preview || '(empty)'}
+                  </p>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AssistantColumn({
+  modelLabel,
+  rawContent,
+  thinking,
+  answer,
+  status,
+  errorMessage,
+  steps,
+  agent,
+  metadata,
+  isThisStreaming,
+  thinkingStartTimeMs,
+  expandThinkingByDefault,
+  isGenerating,
+  onRetry,
+}: {
+  modelLabel?: string;
+  rawContent: string;
+  thinking: string;
+  answer: string;
+  status: NodeStatus;
+  errorMessage?: string;
+  steps?: ToolStep[];
+  agent?: AgentSwarmMeta;
+  metadata?: AssistantMetadata;
+  isThisStreaming: boolean;
+  thinkingStartTimeMs: number | null;
+  expandThinkingByDefault: boolean;
+  isGenerating: boolean;
+  onRetry?: () => void;
+}) {
+  const hasThinking = thinking.trim().length > 0;
+  const hasAnswer = answer.trim().length > 0;
+  const defaultThinkingOpen =
+    isThisStreaming ||
+    expandThinkingByDefault ||
+    (status !== 'streaming' && hasThinking && !hasAnswer);
+
+  const [thinkingOverride, setThinkingOverride] = useState<{
+    forStreaming: boolean;
+    open: boolean;
+  } | null>(null);
+  const thinkingOpen =
+    thinkingOverride && thinkingOverride.forStreaming === isThisStreaming
+      ? thinkingOverride.open
+      : defaultThinkingOpen;
+  const [elapsedSec, setElapsedSec] = useState<number>(0);
+
+  useEffect(() => {
+    if (!isThisStreaming || !thinkingStartTimeMs) return;
+    const tick = () => {
+      setElapsedSec(Math.max(1, Math.round((Date.now() - thinkingStartTimeMs) / 1000)));
+    };
+    tick();
+    const id = setInterval(tick, 500);
+    return () => clearInterval(id);
+  }, [isThisStreaming, thinkingStartTimeMs]);
+
+  const recordedThinkMs = metadata?.thinkingDurationMs ?? metadata?.totalMs;
+  const durationLabel = isThisStreaming
+    ? elapsedSec > 0
+      ? `Thinking · ${elapsedSec}s`
+      : 'Thinking…'
+    : recordedThinkMs
+      ? `Thought for ${Math.max(1, Math.round(recordedThinkMs / 1000))}s`
+      : 'Reasoning';
+
+  return (
+    <div className="flex min-w-0 flex-col">
+      {modelLabel && (
+        <div className="mb-2 flex items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--text-primary)]">
+            {modelLabel}
+          </span>
+          {status === 'streaming' && (
+            <span className="text-[11px] font-mono text-[var(--text-muted)]">Running…</span>
+          )}
+        </div>
+      )}
+
+      {/* Thinking block */}
+      {isThisStreaming || hasThinking ? (
+        <div className="mb-3 w-full">
+          <button
+            type="button"
+            aria-expanded={thinkingOpen}
+            onClick={() =>
+              setThinkingOverride({ forStreaming: isThisStreaming, open: !thinkingOpen })
+            }
+            className="inline-flex min-h-8 items-center gap-1.5 rounded-md px-1 text-xs font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+          >
+            <ChevronDown
+              className={`h-3.5 w-3.5 transition-transform duration-150 ${
+                thinkingOpen ? 'rotate-0' : '-rotate-90'
+              }`}
+            />
+            <span className="tabular-nums">{durationLabel}</span>
+          </button>
+
+          <AnimatePresence initial={false}>
+            {thinkingOpen && (
+              <motion.div
+                initial={{ opacity: 0, y: -4 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -4 }}
+                transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+                className="mt-2 max-h-72 overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--text-secondary)]"
+              >
+                {hasThinking ? (
+                  <p className="whitespace-pre-wrap">{thinking}</p>
+                ) : (
+                  <p className="italic text-[var(--text-muted)]">
+                    {isThisStreaming ? 'Generating reasoning trace…' : 'No reasoning for this answer.'}
+                  </p>
+                )}
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </div>
+      ) : null}
+
+      {/* Tool execution trace */}
+      {steps && steps.length > 0 && (
+        <div className="mb-3 w-full space-y-2">
+          {steps.map((step, i) => (
+            <ToolStepCard key={`${step.tool}_${i}`} step={step} />
+          ))}
+        </div>
+      )}
+
+      {/* Agent Swarm summary */}
+      {agent && <AgentSwarmCard agent={agent} />}
+
+      {/* Main Answer */}
+      <div className="w-full min-w-0">
+        {hasAnswer ? (
+          <MarkdownContent content={answer} />
+        ) : status === 'streaming' ? (
+          <span className="text-sm text-[var(--text-muted)]">
+            {hasThinking ? 'Reasoning…' : 'Generating…'}
+          </span>
+        ) : hasThinking ? (
+          <p className="text-xs italic text-[var(--text-muted)]">
+            {status === 'interrupted'
+              ? 'Stopped during reasoning before a final answer.'
+              : 'Model ended during reasoning without a final answer.'}
+          </p>
+        ) : rawContent.trim().length > 0 && !rawContent.includes('<think>') ? (
+          <MarkdownContent content={rawContent} />
+        ) : null}
+      </div>
+
+      {/* Status notices */}
+      {status === 'interrupted' && (
+        <p className="mt-2 text-xs text-amber-700 dark:text-amber-400">
+          Interrupted — partial output saved.
+        </p>
+      )}
+      {metadata?.finishReason === 'length' && (
+        <p className="mt-2 text-xs text-amber-700 dark:text-amber-400">
+          Reached length limit ({metadata.maxNewTokens} tokens).
+        </p>
+      )}
+      {status === 'error' && (
+        <div role="alert" className="mt-2 flex flex-wrap items-center gap-2 text-xs text-red-600 dark:text-red-400">
+          <span>Error: {errorMessage || 'Generation failed.'}</span>
+          {onRetry && (
+            <button
+              type="button"
+              disabled={isGenerating}
+              onClick={onRetry}
+              className="inline-flex items-center gap-1 rounded border border-red-300 px-2 py-0.5 font-medium text-red-700 hover:bg-red-50 disabled:opacity-40 dark:border-red-900/60 dark:text-red-300 dark:hover:bg-red-950/40"
+            >
+              <RotateCcw className="h-3 w-3" />
+              <span>Retry</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {metadata && (
+        <div
+          title={`Prompt: ${metadata.promptTokens} tok · TTFT: ${Math.round(metadata.ttftMs)} ms · Total: ${(metadata.totalMs / 1000).toFixed(2)}s`}
+          className="mt-2 flex flex-wrap items-center gap-1.5 font-mono text-[11px] tabular-nums text-[var(--text-muted)]"
+        >
+          <span>{metadata.modelName || 'Boris-2-Think'}</span>
+          <span>·</span>
+          <span>{metadata.tokensPerSec.toFixed(1)} tok/s</span>
+          <span>·</span>
+          <span>{metadata.backend === 'webgpu' ? 'WebGPU' : 'CPU/WASM'}</span>
+          <span>·</span>
+          <span>{metadata.generatedTokens} tok</span>
+          {metadata.promptMode && (
+            <>
+              <span>·</span>
+              <span>{metadata.promptMode}</span>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function MessageItem({
   node,
   conversationId,
@@ -70,6 +543,7 @@ export function MessageItem({
     settings,
     isGenerating,
     activeStreamingNodeId,
+    activeCompareStreamingNodeId,
     thinkingStartTimeMs,
     editUserNode,
     regenerateAssistantNode,
@@ -85,23 +559,13 @@ export function MessageItem({
   const [editDraft, setEditDraft] = useState(node.rawContent);
   const [copied, setCopied] = useState(false);
   const editTextareaRef = useRef<HTMLTextAreaElement>(null);
-  const isThisStreaming = isGenerating && activeStreamingNodeId === node.id;
-  const hasThinking = node.thinking.trim().length > 0;
-  const hasAnswer = node.answer.trim().length > 0;
-  const defaultThinkingOpen =
-    isThisStreaming ||
-    settings.expandThinkingByDefault ||
-    (node.status !== 'streaming' && hasThinking && !hasAnswer);
 
-  const [thinkingOverride, setThinkingOverride] = useState<{
-    forStreaming: boolean;
-    open: boolean;
-  } | null>(null);
-  const thinkingOpen =
-    thinkingOverride && thinkingOverride.forStreaming === isThisStreaming
-      ? thinkingOverride.open
-      : defaultThinkingOpen;
-  const [elapsedSec, setElapsedSec] = useState<number>(0);
+  const isPrimaryStreaming =
+    isGenerating &&
+    activeStreamingNodeId === node.id &&
+    activeCompareStreamingNodeId !== node.id;
+  const isCompareStreaming =
+    isGenerating && activeCompareStreamingNodeId === node.id;
 
   useEffect(() => {
     if (!isEditing) return;
@@ -114,16 +578,6 @@ export function MessageItem({
     }, 10);
     return () => clearTimeout(t);
   }, [isEditing]);
-
-  useEffect(() => {
-    if (!isThisStreaming || !thinkingStartTimeMs) return;
-    const tick = () => {
-      setElapsedSec(Math.max(1, Math.round((Date.now() - thinkingStartTimeMs) / 1000)));
-    };
-    tick();
-    const id = setInterval(tick, 500);
-    return () => clearInterval(id);
-  }, [isThisStreaming, thinkingStartTimeMs]);
 
   const handleCopy = async () => {
     const text =
@@ -235,15 +689,7 @@ export function MessageItem({
     );
   }
 
-  // Assistant message (unboxed)
-  const recordedThinkMs = node.metadata?.thinkingDurationMs ?? node.metadata?.totalMs;
-  const durationLabel = isThisStreaming
-    ? elapsedSec > 0
-      ? `Thinking · ${elapsedSec}s`
-      : 'Thinking…'
-    : recordedThinkMs
-      ? `Thought for ${Math.max(1, Math.round(recordedThinkMs / 1000))}s`
-      : 'Reasoning';
+  const hasCompare = Boolean(node.compareResult);
 
   return (
     <article
@@ -252,7 +698,7 @@ export function MessageItem({
       className="group flex flex-col items-start"
     >
       <span className="sr-only" aria-live="polite">
-        {isThisStreaming
+        {isPrimaryStreaming || isCompareStreaming
           ? 'Generating local response'
           : node.status === 'complete'
             ? 'Response complete'
@@ -260,95 +706,66 @@ export function MessageItem({
               ? 'Response interrupted'
               : ''}
       </span>
-      {/* Thinking block */}
-      {isThisStreaming || hasThinking ? (
-        <div className="mb-3 w-full">
-          <button
-            type="button"
-            aria-expanded={thinkingOpen}
-            onClick={() =>
-              setThinkingOverride({ forStreaming: isThisStreaming, open: !thinkingOpen })
-            }
-            className="inline-flex min-h-8 items-center gap-1.5 rounded-md px-1 text-xs font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
-          >
-            <ChevronDown
-              className={`h-3.5 w-3.5 transition-transform duration-150 ${
-                thinkingOpen ? 'rotate-0' : '-rotate-90'
-              }`}
+
+      {hasCompare && node.compareResult ? (
+        <div className="grid w-full grid-cols-1 gap-4 lg:grid-cols-2">
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+            <AssistantColumn
+              modelLabel={`${node.metadata?.modelName || 'Primary'} · 144M FP32`}
+              rawContent={node.rawContent}
+              thinking={node.thinking}
+              answer={node.answer}
+              status={node.status}
+              errorMessage={node.errorMessage}
+              steps={node.steps}
+              agent={node.agent}
+              metadata={node.metadata}
+              isThisStreaming={isPrimaryStreaming}
+              thinkingStartTimeMs={thinkingStartTimeMs}
+              expandThinkingByDefault={settings.expandThinkingByDefault}
+              isGenerating={isGenerating}
+              onRetry={() => void regenerateAssistantNode(node.id)}
             />
-            <span className="tabular-nums">{durationLabel}</span>
-          </button>
-
-          <AnimatePresence initial={false}>
-            {thinkingOpen && (
-              <motion.div
-                initial={{ opacity: 0, y: -4 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -4 }}
-                transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
-                className="mt-2 max-h-72 overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--text-secondary)]"
-              >
-                {hasThinking ? (
-                  <p className="whitespace-pre-wrap">{node.thinking}</p>
-                ) : (
-                  <p className="italic text-[var(--text-muted)]">
-                    {isThisStreaming ? 'Generating reasoning trace…' : 'No reasoning for this answer.'}
-                  </p>
-                )}
-              </motion.div>
-            )}
-          </AnimatePresence>
+          </div>
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+            <AssistantColumn
+              modelLabel={`${node.compareResult.modelName} · 144M FP32`}
+              rawContent={node.compareResult.rawContent}
+              thinking={node.compareResult.thinking}
+              answer={node.compareResult.answer}
+              status={node.compareResult.status}
+              errorMessage={node.compareResult.errorMessage}
+              steps={node.compareResult.steps}
+              agent={node.compareResult.agent}
+              metadata={node.compareResult.metadata}
+              isThisStreaming={isCompareStreaming}
+              thinkingStartTimeMs={thinkingStartTimeMs}
+              expandThinkingByDefault={settings.expandThinkingByDefault}
+              isGenerating={isGenerating}
+            />
+          </div>
         </div>
-      ) : node.status === 'complete' ? (
-        <p className="mb-2 text-xs text-[var(--text-muted)]">No reasoning for this answer</p>
-      ) : null}
-
-      {/* Main Answer */}
-      <div className="w-full min-w-0">
-        {hasAnswer ? (
-          <MarkdownContent content={node.answer} />
-        ) : node.status === 'streaming' ? (
-          <span className="text-sm text-[var(--text-muted)]">
-            {hasThinking ? 'Reasoning…' : 'Generating…'}
-          </span>
-        ) : hasThinking ? (
-          <p className="text-xs italic text-[var(--text-muted)]">
-            {node.status === 'interrupted'
-              ? 'Stopped during reasoning before a final answer.'
-              : 'Model ended during reasoning without a final answer.'}
-          </p>
-        ) : node.rawContent.trim().length > 0 && !node.rawContent.includes('<think>') ? (
-          <MarkdownContent content={node.rawContent} />
-        ) : null}
-      </div>
-
-      {/* Status notices */}
-      {node.status === 'interrupted' && (
-        <p className="mt-2 text-xs text-amber-700 dark:text-amber-400">
-          Interrupted — partial output saved.
-        </p>
-      )}
-      {node.metadata?.finishReason === 'length' && (
-        <p className="mt-2 text-xs text-amber-700 dark:text-amber-400">
-          Reached length limit ({node.metadata.maxNewTokens} tokens).
-        </p>
-      )}
-      {node.status === 'error' && (
-        <div role="alert" className="mt-2 flex flex-wrap items-center gap-2 text-xs text-red-600 dark:text-red-400">
-          <span>Error: {node.errorMessage || 'Generation failed.'}</span>
-          <button
-            type="button"
-            disabled={isGenerating}
-            onClick={() => void regenerateAssistantNode(node.id)}
-            className="inline-flex items-center gap-1 rounded border border-red-300 px-2 py-0.5 font-medium text-red-700 hover:bg-red-50 disabled:opacity-40 dark:border-red-900/60 dark:text-red-300 dark:hover:bg-red-950/40"
-          >
-            <RotateCcw className="h-3 w-3" />
-            <span>Retry</span>
-          </button>
+      ) : (
+        <div className="w-full">
+          <AssistantColumn
+            rawContent={node.rawContent}
+            thinking={node.thinking}
+            answer={node.answer}
+            status={node.status}
+            errorMessage={node.errorMessage}
+            steps={node.steps}
+            agent={node.agent}
+            metadata={node.metadata}
+            isThisStreaming={isPrimaryStreaming}
+            thinkingStartTimeMs={thinkingStartTimeMs}
+            expandThinkingByDefault={settings.expandThinkingByDefault}
+            isGenerating={isGenerating}
+            onRetry={() => void regenerateAssistantNode(node.id)}
+          />
         </div>
       )}
 
-      {/* Action & metadata bar */}
+      {/* Action & branch bar */}
       <div className="mt-2 flex flex-wrap items-center gap-3 text-xs text-[var(--text-muted)]">
         <BranchSwitcher
           siblingsCount={branchInfo.siblings.length}
@@ -378,17 +795,6 @@ export function MessageItem({
           <RotateCcw className="h-3.5 w-3.5" />
           <span>Regenerate</span>
         </button>
-
-        {node.metadata && (
-          <span
-            title={`Prompt: ${node.metadata.promptTokens} tok · TTFT: ${Math.round(node.metadata.ttftMs)} ms · Total: ${(node.metadata.totalMs / 1000).toFixed(2)}s`}
-            className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]"
-          >
-            {node.metadata.tokensPerSec.toFixed(1)} tok/s ·{' '}
-            {node.metadata.backend === 'webgpu' ? 'WebGPU' : 'CPU/WASM'} ·{' '}
-            {node.metadata.generatedTokens} tok
-          </span>
-        )}
       </div>
     </article>
   );

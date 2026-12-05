@@ -4,25 +4,37 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  Brain,
+  Calculator,
+  Clock,
+  CloudSun,
+  Columns2,
   Download,
+  FileText,
+  Globe,
   Menu,
   PanelLeft,
   Plus,
   RefreshCw,
   Search,
   Settings,
+  SlidersHorizontal,
+  Sparkles,
   Square,
+  Trash2,
+  Undo2,
   WifiOff,
   X,
 } from 'lucide-react';
 import { useAppStore } from '../lib/store/app-store';
 import { getActiveBranchNodes } from '../lib/chat/tree';
 import { useOnlineStatus } from '../hooks/use-pwa-install';
+import { formatBytes, getModelManifest, MODEL_LIST, type ModelId } from '../lib/model/manifest';
 import { FirstRunScreen } from './FirstRunScreen';
 import { MessageItem } from './MessageItem';
 import { NullMark } from './NullMark';
 
-const EXAMPLE_PROMPTS = [
+const THINK_EXAMPLE_PROMPTS = [
   {
     label: 'Word problem',
     prompt: 'Tom has 3 boxes with 6 pencils each. He gives away 5 pencils. How many are left?',
@@ -45,6 +57,40 @@ const EXAMPLE_PROMPTS = [
   },
 ];
 
+const BASE_QA_PROMPTS = [
+  {
+    label: 'Physics',
+    prompt: 'Explain in two clear sentences why the sky appears blue during the day.',
+  },
+  {
+    label: 'History',
+    prompt: 'Who invented the movable-type printing press in Europe and around what year?',
+  },
+  {
+    label: 'Word problem',
+    prompt: 'A bakery bakes 14 loaves per hour for 6 hours and sells 59 loaves. How many remain?',
+  },
+  {
+    label: 'Comparison',
+    prompt: 'What is the main difference between RAM and long-term storage on a computer?',
+  },
+];
+
+const BASE_COMPLETION_PROMPTS = [
+  {
+    label: 'Science prose',
+    prompt: 'On a clear winter night away from city lights, the most striking feature of the sky is',
+  },
+  {
+    label: 'Story opening',
+    prompt: 'The old lighthouse keeper checked the barometer one last time before opening the heavy brass door to',
+  },
+  {
+    label: 'Technical note',
+    prompt: 'When designing a browser-based inference engine, keeping tensor buffers resident in GPU memory matters because',
+  },
+];
+
 export function ChatWorkspace() {
   const {
     hydrated,
@@ -52,6 +98,7 @@ export function ChatWorkspace() {
     nodesById,
     activeConversationId,
     settings,
+    cachedModels,
     modelCached,
     isDownloadingOrLoading,
     loadProgress,
@@ -59,16 +106,26 @@ export function ChatWorkspace() {
     isGenerating,
     liveTokensPerSec,
     liveWarning,
+    liveContextUsed,
+    liveContextWindow,
+    swarmProgress,
+    undoClearData,
     runtimeError,
     sidebarOpen,
     setSidebarOpen,
     setSearchOpen,
     setSettingsOpen,
     createNewChat,
+    selectActiveModel,
+    downloadAndStart,
     loadCachedModel,
     sendPrompt,
     abortLoadOrGeneration,
     updateSettings,
+    clearCurrentChatWithUndo,
+    undoClearChat,
+    dismissUndoClear,
+    estimateContextTokens,
     exportCurrentMarkdown,
     dismissRuntimeError,
     dismissLiveWarning,
@@ -76,6 +133,7 @@ export function ChatWorkspace() {
 
   const isOnline = useOnlineStatus();
   const [composerText, setComposerText] = useState('');
+  const [quickToolsOpen, setQuickToolsOpen] = useState(false);
   const [scrollPausedConvId, setScrollPausedConvId] = useState<string | null>(null);
   const [isScrollable, setIsScrollable] = useState(false);
   const [swWaiting, setSwWaiting] = useState<ServiceWorker | null>(null);
@@ -84,6 +142,7 @@ export function ChatWorkspace() {
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
 
   const activeConv = useMemo(
     () => conversations.find((c) => c.id === activeConversationId) ?? null,
@@ -95,7 +154,31 @@ export function ChatWorkspace() {
     return getActiveBranchNodes(activeConv, nodesById);
   }, [activeConv, nodesById]);
 
-  // Register Service Worker in production only; in development, unregister stale SWs so dev chunks stay fresh
+  const activeManifest = getModelManifest(settings.activeModelId);
+  const compareManifest = settings.compareModelId
+    ? getModelManifest(settings.compareModelId)
+    : null;
+  const usesBoris2Base =
+    settings.activeModelId === 'boris-2' || settings.compareModelId === 'boris-2';
+  const usesThinkingModel =
+    settings.activeModelId === 'boris-2-think' || settings.compareModelId === 'boris-2-think';
+
+  const activeToolCount = [
+    settings.toolSearch,
+    settings.toolCalculator,
+    settings.toolWebPage,
+    settings.toolClock,
+    settings.toolWeather,
+  ].filter(Boolean).length;
+
+  const examplePrompts =
+    settings.activeModelId === 'boris-2'
+      ? settings.boris2PromptMode === 'completion'
+        ? BASE_COMPLETION_PROMPTS
+        : BASE_QA_PROMPTS
+      : THINK_EXAMPLE_PROMPTS;
+
+  // Register Service Worker in production only
   useEffect(() => {
     if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
     if (process.env.NODE_ENV !== 'production') {
@@ -145,10 +228,47 @@ export function ChatWorkspace() {
           void document.fonts?.ready?.then(warm);
         });
       })
-      .catch(() => {
-        // SW registration optional in unsupported environments
-      });
+      .catch(() => {});
   }, []);
+
+  // Debounced live context window calculation
+  useEffect(() => {
+    if (!hydrated || isGenerating) return;
+    const t = setTimeout(() => {
+      void estimateContextTokens(composerText);
+    }, 180);
+    return () => clearTimeout(t);
+  }, [
+    hydrated,
+    isGenerating,
+    composerText,
+    activeConversationId,
+    settings.activeModelId,
+    settings.boris2PromptMode,
+    settings.multiTurnEnabled,
+    settings.multiTurnCount,
+    settings.reasoningEnabled,
+    settings.keepReasoning,
+    settings.systemPrompt,
+    settings.toolSearch,
+    settings.toolCalculator,
+    settings.toolWebPage,
+    settings.toolClock,
+    settings.toolWeather,
+    estimateContextTokens,
+  ]);
+
+  // Close popover on outside click
+  useEffect(() => {
+    if (!quickToolsOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
+        setQuickToolsOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onDown);
+    return () => window.removeEventListener('mousedown', onDown);
+  }, [quickToolsOpen]);
 
   // Auto-resize composer textarea
   useEffect(() => {
@@ -158,7 +278,7 @@ export function ChatWorkspace() {
     el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
   }, [composerText]);
 
-  // Auto-scroll when streaming if user has not scrolled up, and track whether container overflows
+  // Auto-scroll when streaming
   useEffect(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
@@ -169,18 +289,22 @@ export function ChatWorkspace() {
       setIsScrollable(el.scrollHeight - el.clientHeight > 24);
     });
     return () => window.cancelAnimationFrame(rafId);
-  }, [visibleNodes, autoScrollEnabled, isGenerating]);
+  }, [visibleNodes, autoScrollEnabled, isGenerating, swarmProgress]);
 
-  // Esc aborts active generation
+  // Esc aborts active generation or closes popover
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && isGenerating) {
-        void abortLoadOrGeneration();
+      if (e.key === 'Escape') {
+        if (quickToolsOpen) {
+          setQuickToolsOpen(false);
+        } else if (isGenerating) {
+          void abortLoadOrGeneration();
+        }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [isGenerating, abortLoadOrGeneration]);
+  }, [isGenerating, quickToolsOpen, abortLoadOrGeneration]);
 
   const handleScroll = () => {
     const el = scrollContainerRef.current;
@@ -197,9 +321,15 @@ export function ChatWorkspace() {
     setScrollPausedConvId(null);
   };
 
+  const isActiveModelReady =
+    (engineStatus.state === 'ready' || engineStatus.state === 'generating') &&
+    engineStatus.modelId === settings.activeModelId;
+  const canSubmitPrompt =
+    Boolean(cachedModels[settings.activeModelId]?.ready) || isActiveModelReady;
+
   const handleSubmit = (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!composerText.trim() || isGenerating || engineStatus.state !== 'ready') return;
+    if (!composerText.trim() || isGenerating || !canSubmitPrompt) return;
     const text = composerText;
     setComposerText('');
     setScrollPausedConvId(null);
@@ -221,19 +351,36 @@ export function ChatWorkspace() {
   const statusLabel =
     engineStatus.state === 'ready' || engineStatus.state === 'generating'
       ? engineStatus.backend === 'webgpu'
-        ? 'Running locally on your device (WebGPU)'
-        : 'Running locally on your device (CPU fallback)'
+        ? 'Local · WebGPU'
+        : 'Local · CPU fallback'
       : engineStatus.state === 'loading'
-        ? 'Initializing local model…'
-        : 'Local runtime idle';
+        ? 'Loading model…'
+        : 'Runtime idle';
 
-  const isModelReady = engineStatus.state === 'ready' || engineStatus.state === 'generating';
+  const compareNotCached =
+    Boolean(compareManifest) && !cachedModels[compareManifest!.id]?.ready;
+  const maxWidthClass =
+    settings.compareModelId || visibleNodes.some((n) => Boolean(n.compareResult))
+      ? 'max-w-[1040px]'
+      : 'max-w-[740px]';
+
+  const ctxRatio = liveContextWindow > 0 ? Math.min(1, liveContextUsed / liveContextWindow) : 0;
+  const ctxPct = Math.round(ctxRatio * 100);
+  const ctxColor =
+    ctxRatio >= 0.95
+      ? 'bg-red-500'
+      : ctxRatio >= 0.75
+        ? 'bg-amber-500'
+        : 'bg-[var(--accent)]';
+
+  const showFirstRun =
+    !isActiveModelReady && !modelCached && visibleNodes.length === 0;
 
   return (
     <div className="flex min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]">
       {/* Top Workspace Header */}
-      <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4">
-        <div className="flex min-w-0 items-center gap-1.5 sm:gap-2.5">
+      <header className="flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 sm:px-4">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
           {!sidebarOpen && (
             <div className="hidden items-center gap-1 md:flex">
               <button
@@ -241,7 +388,7 @@ export function ChatWorkspace() {
                 onClick={() => setSidebarOpen(true)}
                 aria-label="Open sidebar"
                 aria-expanded={sidebarOpen}
-                className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+                className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
               >
                 <PanelLeft className="h-4 w-4" />
               </button>
@@ -250,7 +397,7 @@ export function ChatWorkspace() {
                 onClick={() => setSearchOpen(true)}
                 aria-label="Search conversations (Ctrl+K)"
                 title="Search (Ctrl+K)"
-                className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+                className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
               >
                 <Search className="h-4 w-4" />
               </button>
@@ -259,7 +406,7 @@ export function ChatWorkspace() {
                 onClick={createNewChat}
                 aria-label="New chat"
                 title="New chat"
-                className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+                className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
               >
                 <Plus className="h-4 w-4" />
               </button>
@@ -270,21 +417,108 @@ export function ChatWorkspace() {
             onClick={() => setSidebarOpen(true)}
             aria-label="Open menu"
             aria-expanded={sidebarOpen}
-            className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] md:hidden"
+            className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] md:hidden"
           >
             <Menu className="h-4 w-4" />
           </button>
-          <span className="truncate text-sm font-medium text-[var(--text-primary)]">
-            {activeConv ? activeConv.title : 'Null AI'}
-          </span>
+
+          {/* Primary Model Selector */}
+          <label className="flex items-center gap-1.5 text-xs">
+            <span className="sr-only">Active model</span>
+            <select
+              aria-label="Active model"
+              disabled={isGenerating || isDownloadingOrLoading}
+              value={settings.activeModelId}
+              onChange={(e) => void selectActiveModel(e.target.value as ModelId)}
+              className="h-9 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 text-xs font-semibold text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] disabled:opacity-50"
+            >
+              {MODEL_LIST.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.displayName}
+                  {cachedModels[m.id]?.ready ? '' : ' (not downloaded)'}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          {/* Compare With Selector */}
+          <label className="hidden items-center gap-1 text-xs sm:flex">
+            <Columns2 className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+            <span className="sr-only">Compare with model</span>
+            <select
+              aria-label="Compare with model"
+              disabled={isGenerating}
+              value={settings.compareModelId ?? ''}
+              onChange={(e) =>
+                void updateSettings({
+                  compareModelId: (e.target.value || null) as ModelId | null,
+                })
+              }
+              className="h-9 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 text-xs text-[var(--text-secondary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] disabled:opacity-50"
+            >
+              <option value="">No compare</option>
+              {MODEL_LIST.filter((m) => m.id !== settings.activeModelId).map((m) => (
+                <option key={m.id} value={m.id}>
+                  vs {m.displayName}
+                  {cachedModels[m.id]?.ready ? '' : ' (download needed)'}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          {/* Boris-2 prompt mode toggle when Boris-2 is active or compared */}
+          {usesBoris2Base && (
+            <div
+              className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-[11px]"
+              role="group"
+              aria-label="Boris-2 prompt mode"
+            >
+              <button
+                type="button"
+                disabled={isGenerating}
+                onClick={() => void updateSettings({ boris2PromptMode: 'qa' })}
+                className={`rounded-md px-2 py-1 font-medium transition-colors ${
+                  settings.boris2PromptMode === 'qa'
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                Q&amp;A
+              </button>
+              <button
+                type="button"
+                disabled={isGenerating}
+                onClick={() => void updateSettings({ boris2PromptMode: 'completion' })}
+                className={`rounded-md px-2 py-1 font-medium transition-colors ${
+                  settings.boris2PromptMode === 'completion'
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                Continue
+              </button>
+            </div>
+          )}
         </div>
 
-        <div className="flex items-center gap-2 sm:gap-3 text-xs text-[var(--text-secondary)]">
-          <span className="hidden truncate sm:inline">{statusLabel}</span>
+        <div className="flex items-center gap-1.5 text-xs text-[var(--text-secondary)] sm:gap-2">
+          <span className="hidden truncate md:inline">{statusLabel}</span>
           {isGenerating && liveTokensPerSec > 0 && (
             <span className="font-mono tabular-nums text-[var(--text-muted)] whitespace-nowrap">
               {liveTokensPerSec.toFixed(1)} tok/s
             </span>
+          )}
+          {activeConv && visibleNodes.length > 0 && (
+            <button
+              type="button"
+              onClick={() => void clearCurrentChatWithUndo()}
+              aria-label="Clear conversation"
+              title="Clear chat (with undo)"
+              className="inline-flex h-9 items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-2.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] whitespace-nowrap"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              <span className="hidden lg:inline">Clear</span>
+            </button>
           )}
           {activeConv && (
             <button
@@ -292,28 +526,28 @@ export function ChatWorkspace() {
               onClick={handleExportCurrentMd}
               aria-label="Export conversation as Markdown"
               title="Export Markdown"
-              className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] whitespace-nowrap"
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] px-2.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] whitespace-nowrap"
             >
               <Download className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Markdown</span>
+              <span className="hidden lg:inline">Markdown</span>
             </button>
           )}
           <button
             type="button"
             onClick={() => setSettingsOpen(true)}
             aria-label="Open settings"
-            className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+            className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
           >
             <Settings className="h-4 w-4" />
           </button>
         </div>
       </header>
 
-      {/* Banners (offline, SW update, CPU fallback notice) */}
+      {/* Banners (offline, SW update, compare cache prompt) */}
       {!isOnline && (
         <div className="flex items-center justify-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-muted)] px-4 py-1.5 text-xs text-[var(--text-secondary)]">
           <WifiOff className="h-3.5 w-3.5" />
-          <span>Offline — Null AI continues running from your local browser cache.</span>
+          <span>Offline — Local inference continues from browser OPFS cache.</span>
         </div>
       )}
 
@@ -341,12 +575,39 @@ export function ChatWorkspace() {
         </div>
       )}
 
+      {compareNotCached && compareManifest && !showFirstRun && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-amber-50/70 px-4 py-2 text-xs text-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
+          <span>
+            Compare model <strong>{compareManifest.displayName}</strong> is not cached locally yet (
+            {formatBytes(compareManifest.totalDownloadBytes)}).
+          </span>
+          <div className="flex items-center gap-3">
+            {!isDownloadingOrLoading && (
+              <button
+                type="button"
+                onClick={() => void downloadAndStart('auto', compareManifest.id)}
+                className="font-semibold underline"
+              >
+                Download {compareManifest.displayName}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void updateSettings({ compareModelId: null })}
+              className="opacity-80 hover:opacity-100"
+            >
+              Disable compare
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Main Content Area */}
       {!hydrated ? (
         <div className="flex flex-1 items-center justify-center text-sm text-[var(--text-muted)]">
           Loading workspace…
         </div>
-      ) : !isModelReady && visibleNodes.length === 0 ? (
+      ) : showFirstRun ? (
         <main className="flex flex-1 overflow-y-auto">
           <FirstRunScreen />
         </main>
@@ -355,11 +616,11 @@ export function ChatWorkspace() {
           {/* Limitations Notice */}
           {!settings.limitationsDismissed && (
             <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2 text-xs text-[var(--text-secondary)]">
-              <div className="mx-auto flex max-w-[720px] items-start justify-between gap-3">
+              <div className={`mx-auto flex ${maxWidthClass} items-start justify-between gap-3`}>
                 <p>
-                  Boris-2-Think is a 144M-parameter research model designed primarily for short
-                  questions, arithmetic, and simple reasoning. It can make mistakes and is not
-                  designed for general-purpose conversation.
+                  {activeManifest.displayName} is a 144M-parameter local model running completely in
+                  your browser. It excels at short questions, arithmetic, tool-assisted lookups, and
+                  swarm verification, and can still make mistakes.
                 </p>
                 <button
                   type="button"
@@ -374,30 +635,62 @@ export function ChatWorkspace() {
           )}
 
           {/* If model not loaded yet while viewing an existing conversation */}
-          {!isModelReady && visibleNodes.length > 0 && (
+          {!isActiveModelReady && visibleNodes.length > 0 && (
             <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-muted)] px-4 py-2.5">
-              <div className="mx-auto flex max-w-[720px] flex-wrap items-center justify-between gap-2 text-xs">
+              <div className={`mx-auto flex ${maxWidthClass} flex-wrap items-center justify-between gap-2 text-xs`}>
                 <span className="text-[var(--text-secondary)]">
                   {isDownloadingOrLoading
-                    ? loadProgress?.message || 'Loading cached Boris-2-Think weights…'
+                    ? loadProgress?.message || `Loading ${activeManifest.displayName}…`
                     : modelCached
-                      ? 'Cached model is idle. Load Boris-2-Think into memory to continue this chat.'
-                      : 'Model not downloaded yet. Set up Boris-2-Think to continue this conversation.'}
+                      ? `Cached ${activeManifest.displayName} is idle. Load weights to continue.`
+                      : `${activeManifest.displayName} is not downloaded yet (${formatBytes(activeManifest.totalDownloadBytes)}).`}
                 </span>
                 {!isDownloadingOrLoading && (
                   <button
                     type="button"
                     onClick={() => {
                       if (modelCached) {
-                        void loadCachedModel('auto');
+                        void loadCachedModel('auto', activeManifest.id);
                       } else {
-                        useAppStore.getState().createNewChat();
+                        void downloadAndStart('auto', activeManifest.id);
                       }
                     }}
                     className="font-medium text-[var(--text-primary)] underline"
                   >
-                    {modelCached ? 'Load cached model' : 'Go to setup'}
+                    {modelCached
+                      ? `Load ${activeManifest.displayName}`
+                      : `Download ${activeManifest.displayName}`}
                   </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Download/load progress bar inside workspace */}
+          {isDownloadingOrLoading && loadProgress && (
+            <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2 text-xs">
+              <div className={`mx-auto ${maxWidthClass} space-y-1.5`}>
+                <div className="flex items-center justify-between">
+                  <span className="font-medium text-[var(--text-primary)]">
+                    {loadProgress.message || 'Loading…'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void abortLoadOrGeneration()}
+                    className="text-[var(--text-muted)] hover:text-[var(--text-primary)] underline"
+                  >
+                    Cancel
+                  </button>
+                </div>
+                {loadProgress.totalBytes > 0 && (
+                  <div className="h-1.5 w-full overflow-hidden rounded bg-[var(--border-subtle)]">
+                    <div
+                      className="h-full bg-[var(--accent)] transition-all duration-150"
+                      style={{
+                        width: `${Math.min(100, Math.round((loadProgress.loadedBytes / loadProgress.totalBytes) * 100))}%`,
+                      }}
+                    />
+                  </div>
                 )}
               </div>
             </div>
@@ -409,30 +702,34 @@ export function ChatWorkspace() {
             onScroll={handleScroll}
             className="flex-1 overflow-y-auto px-4 py-6"
           >
-            <div className="mx-auto w-full max-w-[720px]">
+            <div className={`mx-auto w-full ${maxWidthClass}`}>
               {visibleNodes.length === 0 ? (
                 <div className="py-10">
                   <div className="flex items-center gap-2.5 text-[var(--text-primary)]">
                     <NullMark className="h-6 w-6" />
-                    <h1 className="text-xl font-semibold tracking-tight">Ask Boris-2-Think</h1>
+                    <h1 className="text-xl font-semibold tracking-tight">
+                      Ask {activeManifest.displayName}
+                      {compareManifest ? ` vs ${compareManifest.displayName}` : ''}
+                    </h1>
                   </div>
                   <p className="mt-2 text-sm text-[var(--text-secondary)]">
+                    {activeManifest.description}{' '}
                     {settings.multiTurnEnabled
-                      ? `Experimental multi-turn enabled (up to ${settings.multiTurnCount} prior messages).`
-                      : 'Single-turn Q&A mode — each question is answered independently.'}
+                      ? `Multi-turn enabled (last ${settings.multiTurnCount} messages).`
+                      : 'Single-turn mode.'}
                   </p>
                   {engineStatus.backend === 'wasm-cpu' && (
                     <p className="mt-1.5 text-xs text-[var(--text-muted)]">
-                      Running locally on your device (CPU fallback). Generation may be slower.
+                      Running locally on CPU/WASM fallback.
                     </p>
                   )}
 
                   <div className="mt-6 grid gap-2 sm:grid-cols-2">
-                    {EXAMPLE_PROMPTS.map((ex) => (
+                    {examplePrompts.map((ex) => (
                       <button
                         key={ex.label}
                         type="button"
-                        disabled={!isModelReady || isGenerating}
+                        disabled={!canSubmitPrompt || isGenerating}
                         onClick={() => {
                           setScrollPausedConvId(null);
                           void sendPrompt(ex.prompt);
@@ -460,12 +757,87 @@ export function ChatWorkspace() {
                   ))}
                 </div>
               )}
+
+              {/* Live Agent Swarm progress card */}
+              {swarmProgress && (
+                <div className="mt-6 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 font-medium text-[var(--text-primary)]">
+                      <Sparkles className="h-4 w-4 text-[var(--accent)]" />
+                      <span>
+                        Agent Swarm ·{' '}
+                        {swarmProgress.phase === 'routing'
+                          ? 'Evaluating tool need…'
+                          : swarmProgress.phase === 'judging'
+                            ? 'Comparing & judging candidates…'
+                            : `Running candidates (${swarmProgress.done}/${swarmProgress.total})`}
+                      </span>
+                    </div>
+                    <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                      tools:{swarmProgress.toolMode}
+                      {swarmProgress.toolProb !== null
+                        ? ` (${Math.round(swarmProgress.toolProb * 100)}%)`
+                        : ''}
+                      {swarmProgress.tools > 0 ? ` · ${swarmProgress.tools} calls` : ''}
+                    </span>
+                  </div>
+
+                  <div className="mt-3 flex flex-wrap gap-1.5">
+                    {swarmProgress.agentStates.map((st, idx) => (
+                      <span
+                        key={idx}
+                        className={`inline-flex h-6 w-8 items-center justify-center rounded border font-mono text-[11px] ${
+                          st === 'done'
+                            ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                            : st === 'running'
+                              ? 'border-[var(--accent)] bg-[var(--accent-soft)] font-semibold text-[var(--text-primary)]'
+                              : st === 'error'
+                                ? 'border-red-400/50 bg-red-500/15 text-red-700 dark:text-red-300'
+                                : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-muted)]'
+                        }`}
+                      >
+                        {idx + 1}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
 
+          {/* Undo clear conversation toast */}
+          {undoClearData && (
+            <div className="pointer-events-none fixed bottom-28 left-0 right-0 z-30 flex justify-center px-4">
+              <div
+                role="status"
+                className="pointer-events-auto flex items-center gap-3 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2 text-xs shadow-lg"
+              >
+                <span className="text-[var(--text-primary)]">
+                  Cleared &ldquo;{undoClearData.conv.title}&rdquo;
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void undoClearChat()}
+                  className="inline-flex items-center gap-1 font-semibold text-[var(--accent)] hover:underline"
+                >
+                  <Undo2 className="h-3.5 w-3.5" />
+                  <span>Undo</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={dismissUndoClear}
+                  aria-label="Dismiss undo notification"
+                  className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Jump to latest button */}
           {!autoScrollEnabled && isScrollable && visibleNodes.length > 0 && (
-            <div className="pointer-events-none absolute bottom-28 left-0 right-0 flex justify-center">
+            <div className="pointer-events-none absolute bottom-36 left-0 right-0 flex justify-center">
               <button
                 type="button"
                 onClick={jumpToLatest}
@@ -477,9 +849,9 @@ export function ChatWorkspace() {
             </div>
           )}
 
-          {/* Composer */}
+          {/* Composer + Controls Strip */}
           <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-4 py-3">
-            <div className="mx-auto w-full max-w-[720px]">
+            <div className={`mx-auto w-full ${maxWidthClass}`}>
               {(runtimeError || liveWarning) && (
                 <div
                   role={runtimeError ? 'alert' : 'status'}
@@ -507,6 +879,245 @@ export function ChatWorkspace() {
                 </div>
               )}
 
+              {/* Quick KLM Controls Bar & Context Meter */}
+              <div className="relative mb-2 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    aria-pressed={settings.agentMode}
+                    onClick={() => void updateSettings({ agentMode: !settings.agentMode })}
+                    className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors ${
+                      settings.agentMode
+                        ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    <span>Swarm · {settings.agentInstances}</span>
+                  </button>
+
+                  {usesThinkingModel && (
+                    <button
+                      type="button"
+                      aria-pressed={settings.reasoningEnabled}
+                      onClick={() =>
+                        void updateSettings({ reasoningEnabled: !settings.reasoningEnabled })
+                      }
+                      className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors ${
+                        settings.reasoningEnabled
+                          ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <Brain className="h-3.5 w-3.5" />
+                      <span>Think {settings.reasoningEnabled ? 'On' : 'Off'}</span>
+                    </button>
+                  )}
+
+                  <div ref={popoverRef} className="relative">
+                    <button
+                      type="button"
+                      aria-expanded={quickToolsOpen}
+                      onClick={() => setQuickToolsOpen((o) => !o)}
+                      className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors ${
+                        activeToolCount > 0 || settings.systemPrompt.trim().length > 0
+                          ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <SlidersHorizontal className="h-3.5 w-3.5" />
+                      <span>
+                        Tools &amp; Params{activeToolCount > 0 ? ` (${activeToolCount})` : ''}
+                      </span>
+                    </button>
+
+                    {quickToolsOpen && (
+                      <div className="absolute bottom-10 left-0 z-40 w-80 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3.5 text-xs shadow-lg">
+                        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-2">
+                          <span className="font-semibold text-[var(--text-primary)]">
+                            Tools &amp; Generation Controls
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setQuickToolsOpen(false);
+                              setSettingsOpen(true);
+                            }}
+                            className="text-[11px] font-medium text-[var(--accent)] hover:underline"
+                          >
+                            All settings
+                          </button>
+                        </div>
+
+                        <div className="mt-2.5 space-y-2">
+                          <div className="text-[11px] font-medium text-[var(--text-muted)]">
+                            Local &amp; Web Tools
+                          </div>
+                          <div className="grid grid-cols-2 gap-1.5">
+                            {(
+                              [
+                                {
+                                  key: 'toolSearch',
+                                  label: 'Web search',
+                                  icon: Globe,
+                                  val: settings.toolSearch,
+                                },
+                                {
+                                  key: 'toolCalculator',
+                                  label: 'Calculator',
+                                  icon: Calculator,
+                                  val: settings.toolCalculator,
+                                },
+                                {
+                                  key: 'toolWebPage',
+                                  label: 'Web pages',
+                                  icon: FileText,
+                                  val: settings.toolWebPage,
+                                },
+                                {
+                                  key: 'toolClock',
+                                  label: 'Clock',
+                                  icon: Clock,
+                                  val: settings.toolClock,
+                                },
+                                {
+                                  key: 'toolWeather',
+                                  label: 'Weather',
+                                  icon: CloudSun,
+                                  val: settings.toolWeather,
+                                },
+                              ] as const
+                            ).map((t) => {
+                              const Icon = t.icon;
+                              return (
+                                <button
+                                  key={t.key}
+                                  type="button"
+                                  aria-pressed={t.val}
+                                  onClick={() => void updateSettings({ [t.key]: !t.val })}
+                                  className={`flex items-center gap-1.5 rounded-md border px-2 py-1.5 text-left transition-colors ${
+                                    t.val
+                                      ? 'border-[var(--accent)] bg-[var(--accent-soft)] font-medium text-[var(--text-primary)]'
+                                      : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)]'
+                                  }`}
+                                >
+                                  <Icon className="h-3.5 w-3.5 shrink-0" />
+                                  <span className="truncate">{t.label}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          <div className="space-y-2 border-t border-[var(--border-subtle)] pt-2">
+                            <label className="flex items-center justify-between">
+                              <span className="text-[var(--text-primary)]">Keep thinking in history</span>
+                              <input
+                                type="checkbox"
+                                checked={settings.keepReasoning}
+                                onChange={(e) =>
+                                  void updateSettings({ keepReasoning: e.target.checked })
+                                }
+                                className="h-3.5 w-3.5 accent-[var(--accent)]"
+                              />
+                            </label>
+                            <label className="flex items-center justify-between">
+                              <span className="text-[var(--text-primary)]">Multi-turn context</span>
+                              <input
+                                type="checkbox"
+                                checked={settings.multiTurnEnabled}
+                                onChange={(e) =>
+                                  void updateSettings({ multiTurnEnabled: e.target.checked })
+                                }
+                                className="h-3.5 w-3.5 accent-[var(--accent)]"
+                              />
+                            </label>
+                            <div>
+                              <div className="flex justify-between text-[var(--text-secondary)]">
+                                <span>Temperature</span>
+                                <span className="font-mono">
+                                  {settings.temperature === 0
+                                    ? '0 (greedy)'
+                                    : settings.temperature.toFixed(2)}
+                                </span>
+                              </div>
+                              <input
+                                type="range"
+                                min={0}
+                                max={1.5}
+                                step={0.05}
+                                value={settings.temperature}
+                                onChange={(e) =>
+                                  void updateSettings({
+                                    temperature: parseFloat(e.target.value),
+                                  })
+                                }
+                                className="mt-1 w-full accent-[var(--accent)]"
+                              />
+                            </div>
+                            <div>
+                              <div className="flex justify-between text-[var(--text-secondary)]">
+                                <span>Max tokens</span>
+                                <span className="font-mono">{settings.maxNewTokens}</span>
+                              </div>
+                              <input
+                                type="range"
+                                min={64}
+                                max={1536}
+                                step={32}
+                                value={settings.maxNewTokens}
+                                onChange={(e) =>
+                                  void updateSettings({
+                                    maxNewTokens: parseInt(e.target.value, 10),
+                                  })
+                                }
+                                className="mt-1 w-full accent-[var(--accent)]"
+                              />
+                            </div>
+                            {settings.agentMode && (
+                              <div>
+                                <div className="flex justify-between text-[var(--text-secondary)]">
+                                  <span>Swarm agents</span>
+                                  <span className="font-mono">{settings.agentInstances}</span>
+                                </div>
+                                <input
+                                  type="range"
+                                  min={2}
+                                  max={16}
+                                  step={1}
+                                  value={settings.agentInstances}
+                                  onChange={(e) =>
+                                    void updateSettings({
+                                      agentInstances: parseInt(e.target.value, 10),
+                                    })
+                                  }
+                                  className="mt-1 w-full accent-[var(--accent)]"
+                                />
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Live Context Window Meter */}
+                <div
+                  title={`Prompt & active context: ${liveContextUsed} / ${liveContextWindow} tokens (${ctxPct}%)`}
+                  className="flex items-center gap-2 text-[11px] font-mono tabular-nums text-[var(--text-muted)]"
+                >
+                  <div className="h-1.5 w-16 overflow-hidden rounded bg-[var(--border-subtle)] sm:w-24">
+                    <div
+                      className={`h-full transition-all duration-150 ${ctxColor}`}
+                      style={{ width: `${ctxPct}%` }}
+                    />
+                  </div>
+                  <span>
+                    {liveContextUsed} / {liveContextWindow} tok
+                  </span>
+                </div>
+              </div>
+
               <form
                 onSubmit={handleSubmit}
                 className="flex items-end gap-2 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2 focus-within:border-[var(--accent)]"
@@ -527,11 +1138,14 @@ export function ChatWorkspace() {
                     }
                   }}
                   placeholder={
-                    isModelReady
-                      ? 'Ask a math, logic, or short reasoning question…'
-                      : 'Load the model to start chatting…'
+                    canSubmitPrompt
+                      ? settings.activeModelId === 'boris-2' &&
+                        settings.boris2PromptMode === 'completion'
+                        ? 'Enter text for Boris-2 to continue…'
+                        : `Message ${activeManifest.displayName}${compareManifest ? ` vs ${compareManifest.displayName}` : ''}…`
+                      : `Download ${activeManifest.displayName} to start chatting…`
                   }
-                  disabled={!isModelReady}
+                  disabled={!canSubmitPrompt}
                   className="max-h-[180px] min-h-[38px] flex-1 resize-none bg-transparent px-2 py-1.5 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none disabled:opacity-50"
                 />
 
@@ -548,7 +1162,7 @@ export function ChatWorkspace() {
                 ) : (
                   <button
                     type="submit"
-                    disabled={!isModelReady || !composerText.trim()}
+                    disabled={!canSubmitPrompt || !composerText.trim()}
                     aria-label="Send message"
                     className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
                   >
@@ -559,9 +1173,12 @@ export function ChatWorkspace() {
 
               <div className="mt-1.5 flex items-center justify-between gap-2 px-1 text-[11px] text-[var(--text-muted)]">
                 <span>
-                  {settings.multiTurnEnabled
-                    ? `Experimental multi-turn (last ${settings.multiTurnCount} msgs)`
-                    : 'Single-turn mode · Answers generated locally'}
+                  {settings.agentMode
+                    ? `Agent Swarm (${settings.agentInstances} candidates)`
+                    : settings.multiTurnEnabled
+                      ? `Multi-turn (last ${settings.multiTurnCount} msgs)`
+                      : 'Single-turn mode'}
+                  {activeToolCount > 0 ? ` · ${activeToolCount} tool(s) active` : ''}
                 </span>
                 <span className="hidden sm:inline whitespace-nowrap">
                   Enter to send · Shift+Enter newline · Ctrl+K search

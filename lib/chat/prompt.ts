@@ -1,20 +1,31 @@
-import { BORIS2_THINK_MANIFEST } from '../model/manifest';
+import { getModelManifest, type ModelId } from '../model/manifest';
+import { EMPTY_THINK_PREFIX } from '../tools/execute-tool';
+
+export type Boris2PromptMode = 'qa' | 'completion';
 
 export interface ChatTurnMessage {
-  role: 'system' | 'user' | 'assistant';
+  role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
 }
 
 export interface HistoryTurnInput {
   role: 'user' | 'assistant';
-  /** For user turns, raw user prompt; for assistant turns, final answer text (not reasoning). */
+  /** For user turns, raw user prompt; for assistant turns, final answer text. */
   text: string;
+  /** Optional reasoning trace preserved when keepReasoning is enabled. */
+  thinking?: string;
 }
 
 export interface BuildPromptOptions {
   currentUserMessage: string;
   historyOnActiveBranch: HistoryTurnInput[];
   systemPrompt?: string;
+  toolsSystemPrompt?: string;
+  modelId?: ModelId;
+  boris2PromptMode?: Boris2PromptMode;
+  reasoningEnabled?: boolean;
+  keepReasoning?: boolean;
+  intermediateToolMessages?: Array<{ role: 'assistant' | 'tool'; content: string }>;
   multiTurnEnabled: boolean;
   multiTurnCount: number; // number of individual previous messages
   maxNewTokens: number;
@@ -27,6 +38,8 @@ export interface BuildPromptOptions {
 export interface BuiltPromptResult {
   messages: ChatTurnMessage[];
   serialized: string;
+  assistantOpeningPrefix: string;
+  stopStrings: string[];
   promptTokens: number;
   effectiveMaxNewTokens: number;
   droppedHistoryMessages: number;
@@ -58,52 +71,127 @@ export function neutralizeTemplateMarkers(text: string): {
 }
 
 /**
- * Exact ChatML serialization matching tokenizer_config.json:
- * {% for m in messages %}<|im_start|>{{ m['role'] }}\n{{ m['content'] | trim }}<|im_end|>\n{% endfor %}
- * {% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}
+ * Exact ChatML serialization matching Boris-2-Think tokenizer_config.json.
  */
 export function serializeChatML(
   messages: ChatTurnMessage[],
-  addGenerationPrompt = true
+  addGenerationPrompt = true,
+  assistantPrefix = ''
 ): string {
   let out = '';
   for (const m of messages) {
     out += `<|im_start|>${m.role}\n${m.content.trim()}<|im_end|>\n`;
   }
   if (addGenerationPrompt) {
-    out += '<|im_start|>assistant\n';
+    out += `<|im_start|>assistant\n${assistantPrefix}`;
   }
   return out;
 }
 
+/**
+ * Serialize prompts for the base Boris-2 model (non-ChatML pretrained LM)
+ * in either structured Q&A mode or pure Text Continuation mode.
+ */
+export function serializeBoris2Base(
+  messages: ChatTurnMessage[],
+  mode: Boris2PromptMode,
+  reasoningEnabled: boolean
+): string {
+  if (mode === 'completion') {
+    const parts: string[] = [];
+    for (const m of messages) {
+      if (m.role === 'system') {
+        if (m.content.trim()) parts.push(m.content.trim());
+      } else if (m.role === 'tool') {
+        parts.push(`[Tool result]: ${m.content.trim()}`);
+      } else {
+        parts.push(m.content);
+      }
+    }
+    return parts.join('\n\n');
+  }
+
+  // Q&A structured mode for Boris-2 base model
+  const lines: string[] = [];
+  for (const m of messages) {
+    if (m.role === 'system') {
+      if (m.content.trim()) lines.push(`Instruction: ${m.content.trim()}`);
+    } else if (m.role === 'user') {
+      lines.push(`User: ${m.content.trim()}`);
+    } else if (m.role === 'assistant') {
+      lines.push(`Assistant: ${m.content.trim()}`);
+    } else if (m.role === 'tool') {
+      lines.push(`Tool Output: ${m.content.trim()}`);
+    }
+  }
+  if (reasoningEnabled) {
+    lines.push('Assistant: Let me think step by step.');
+  } else {
+    lines.push('Assistant:');
+  }
+  return lines.join('\n\n');
+}
+
 export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
-  const ctxLen = opts.contextLength ?? BORIS2_THINK_MANIFEST.contextLength;
+  const manifest = getModelManifest(opts.modelId);
+  const ctxLen = opts.contextLength ?? manifest.contextLength;
   const requestedMaxNew = Math.max(1, Math.floor(opts.maxNewTokens));
+  const isChatML = manifest.supportsChatML;
+  const boris2Mode = opts.boris2PromptMode ?? 'qa';
+  const reasoningEnabled = opts.reasoningEnabled ?? true;
+  const keepReasoning = opts.keepReasoning ?? true;
+
   let templateMarkersNeutralized = false;
 
-  const cleanSystem = opts.systemPrompt?.trim() ?? '';
-  let sysMsg: ChatTurnMessage | null = cleanSystem
+  const assistantOpeningPrefix =
+    isChatML && !reasoningEnabled ? EMPTY_THINK_PREFIX : '';
+
+  const stopStrings = isChatML
+    ? [...manifest.stopStrings]
+    : boris2Mode === 'completion'
+      ? [...manifest.stopStrings]
+      : [...manifest.stopStrings, '\nUser:', '\n\nUser:'];
+
+  const serializeMessages = (msgs: ChatTurnMessage[], withPrompt: boolean): string => {
+    if (isChatML) {
+      return serializeChatML(msgs, withPrompt, withPrompt ? assistantOpeningPrefix : '');
+    }
+    return serializeBoris2Base(msgs, boris2Mode, reasoningEnabled);
+  };
+
+  const userSys = opts.systemPrompt?.trim() ?? '';
+  const toolSys = opts.toolsSystemPrompt?.trim() ?? '';
+  const combinedSystem = [toolSys, userSys].filter(Boolean).join('\n\n');
+
+  let sysMsg: ChatTurnMessage | null = combinedSystem
     ? (() => {
-        const res = neutralizeTemplateMarkers(cleanSystem);
+        const res = neutralizeTemplateMarkers(combinedSystem);
         if (res.neutralized) templateMarkersNeutralized = true;
         return { role: 'system', content: res.text };
       })()
     : null;
 
-  const userNeutral = neutralizeTemplateMarkers(opts.currentUserMessage.trim());
+  const userNeutral = neutralizeTemplateMarkers(
+    boris2Mode === 'completion' && !isChatML
+      ? opts.currentUserMessage
+      : opts.currentUserMessage.trim()
+  );
   if (userNeutral.neutralized) templateMarkersNeutralized = true;
   let currentMsg: ChatTurnMessage = { role: 'user', content: userNeutral.text };
 
   const hardPromptLimit = Math.max(16, ctxLen - 16);
   if (sysMsg) {
-    const sysReserveLimit = Math.max(16, Math.floor(hardPromptLimit * 0.5));
+    const sysReserveLimit = Math.max(16, Math.floor(hardPromptLimit * 0.55));
     const sysOnlyTokens = opts.countTokens(
-      serializeChatML([sysMsg, { role: 'user', content: '' }], true)
+      serializeMessages([sysMsg, { role: 'user', content: '' }], true)
     );
     if (sysOnlyTokens > sysReserveLimit) {
       if (opts.encode && opts.decode) {
         const overhead = opts.countTokens(
-          serializeChatML([{ role: 'system', content: '' }, { role: 'user', content: '' }], true)
+          serializeMessages(
+            [{ role: 'system', content: '' }, { role: 'user', content: '' }],
+            true
+          )
         );
         const allowedSys = Math.max(1, sysReserveLimit - overhead - 2);
         const sysIds = opts.encode(sysMsg.content);
@@ -114,7 +202,10 @@ export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
           const midTok = (loTok + hiTok) >>> 1;
           const candText = `${opts.decode(sysIds.slice(0, midTok)).trimEnd()}…`;
           const t = opts.countTokens(
-            serializeChatML([{ role: 'system', content: candText }, { role: 'user', content: '' }], true)
+            serializeMessages(
+              [{ role: 'system', content: candText }, { role: 'user', content: '' }],
+              true
+            )
           );
           if (t <= sysReserveLimit) {
             bestSys = candText;
@@ -135,7 +226,7 @@ export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
             content: `${sysMsg.content.slice(0, mid)}…`,
           };
           const t = opts.countTokens(
-            serializeChatML([candidateSys, { role: 'user', content: '' }], true)
+            serializeMessages([candidateSys, { role: 'user', content: '' }], true)
           );
           if (t <= sysReserveLimit) {
             best = candidateSys.content;
@@ -149,7 +240,6 @@ export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
     }
   }
 
-  // Experimental multi-turn: disabled state ignores stored count
   const prevLimit = opts.multiTurnEnabled ? Math.max(0, Math.floor(opts.multiTurnCount)) : 0;
   const selectedRaw =
     prevLimit > 0 ? opts.historyOnActiveBranch.slice(-prevLimit) : [];
@@ -158,9 +248,18 @@ export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
     if (h.role === 'assistant') {
       const n = neutralizeTemplateMarkers(h.text.trim());
       if (n.neutralized) templateMarkersNeutralized = true;
+      const thinkTrim = h.thinking?.trim() ?? '';
+      if (isChatML && keepReasoning && thinkTrim) {
+        const tn = neutralizeTemplateMarkers(thinkTrim);
+        if (tn.neutralized) templateMarkersNeutralized = true;
+        return {
+          role: 'assistant',
+          content: `<think>\n${tn.text}\n</think>\n\nFinal answer: ${n.text}`,
+        };
+      }
       return {
         role: 'assistant',
-        content: BORIS2_THINK_MANIFEST.promptFormat.priorAssistantTemplate(n.text),
+        content: manifest.promptFormat.priorAssistantTemplate(n.text),
       };
     }
     const n = neutralizeTemplateMarkers(h.text.trim());
@@ -168,7 +267,12 @@ export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
     return { role: 'user', content: n.text };
   });
 
-  // Budget = contextLength - requestedMaxNew; drop oldest whole previous messages first
+  const intermediateMsgs: ChatTurnMessage[] = (opts.intermediateToolMessages ?? []).map((m) => {
+    const n = neutralizeTemplateMarkers(m.content);
+    if (n.neutralized) templateMarkersNeutralized = true;
+    return { role: m.role, content: n.text };
+  });
+
   const targetMaxPromptTokens = Math.max(1, ctxLen - requestedMaxNew);
   let droppedHistoryMessages = 0;
 
@@ -177,8 +281,9 @@ export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
       ...(sysMsg ? [sysMsg] : []),
       ...historyMsgs,
       currentMsg,
+      ...intermediateMsgs,
     ];
-    const ser = serializeChatML(candidate, true);
+    const ser = serializeMessages(candidate, true);
     if (opts.countTokens(ser) <= targetMaxPromptTokens) {
       break;
     }
@@ -187,16 +292,24 @@ export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
   }
 
   let currentMessageTruncated = false;
-  let messages = [...(sysMsg ? [sysMsg] : []), ...historyMsgs, currentMsg];
-  let serialized = serializeChatML(messages, true);
+  let messages = [
+    ...(sysMsg ? [sysMsg] : []),
+    ...historyMsgs,
+    currentMsg,
+    ...intermediateMsgs,
+  ];
+  let serialized = serializeMessages(messages, true);
   let promptTokens = opts.countTokens(serialized);
 
-  // If current question alone exceeds hardPromptLimit (even after dropping all history), truncate it
   if (promptTokens > hardPromptLimit) {
     currentMessageTruncated = true;
     if (opts.encode && opts.decode) {
-      const overheadMsgs = [...(sysMsg ? [sysMsg] : []), { role: 'user' as const, content: '' }];
-      const overheadTokens = opts.countTokens(serializeChatML(overheadMsgs, true));
+      const overheadMsgs = [
+        ...(sysMsg ? [sysMsg] : []),
+        { role: 'user' as const, content: '' },
+        ...intermediateMsgs,
+      ];
+      const overheadTokens = opts.countTokens(serializeMessages(overheadMsgs, true));
       const allowedUserTokens = Math.max(1, hardPromptLimit - overheadTokens - 2);
       const userIds = opts.encode(currentMsg.content);
       let loTok = 0;
@@ -209,7 +322,10 @@ export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
           content: `${opts.decode(userIds.slice(0, midTok)).trimEnd()}…`,
         };
         const t = opts.countTokens(
-          serializeChatML([...(sysMsg ? [sysMsg] : []), candMsg], true)
+          serializeMessages(
+            [...(sysMsg ? [sysMsg] : []), candMsg, ...intermediateMsgs],
+            true
+          )
         );
         if (t <= hardPromptLimit) {
           bestUser = candMsg.content;
@@ -220,14 +336,21 @@ export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
       }
       currentMsg = { role: 'user', content: bestUser };
     } else {
-      // Character binary search fallback if encode/decode not supplied
       let lo = 1;
       let hi = currentMsg.content.length;
       let best = currentMsg.content.slice(0, 32);
       while (lo <= hi) {
         const mid = (lo + hi) >>> 1;
-        const candidateMsg = { role: 'user' as const, content: `${currentMsg.content.slice(0, mid)}…` };
-        const t = opts.countTokens(serializeChatML([...(sysMsg ? [sysMsg] : []), candidateMsg], true));
+        const candidateMsg = {
+          role: 'user' as const,
+          content: `${currentMsg.content.slice(0, mid)}…`,
+        };
+        const t = opts.countTokens(
+          serializeMessages(
+            [...(sysMsg ? [sysMsg] : []), candidateMsg, ...intermediateMsgs],
+            true
+          )
+        );
         if (t <= hardPromptLimit) {
           best = candidateMsg.content;
           lo = mid + 1;
@@ -237,8 +360,8 @@ export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
       }
       currentMsg = { role: 'user', content: best };
     }
-    messages = [...(sysMsg ? [sysMsg] : []), currentMsg];
-    serialized = serializeChatML(messages, true);
+    messages = [...(sysMsg ? [sysMsg] : []), currentMsg, ...intermediateMsgs];
+    serialized = serializeMessages(messages, true);
     promptTokens = opts.countTokens(serialized);
   }
 
@@ -247,6 +370,8 @@ export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
   return {
     messages,
     serialized,
+    assistantOpeningPrefix,
+    stopStrings,
     promptTokens,
     effectiveMaxNewTokens,
     droppedHistoryMessages,

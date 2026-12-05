@@ -24,8 +24,65 @@ export function assertNoPrototypePollution(rawJson: string): unknown {
   return parsed;
 }
 
+const SearchResultSchema = z
+  .object({
+    title: z.string(),
+    url: z.string(),
+    snippet: z.string(),
+  })
+  .strict();
+
+const ToolStepSchema = z
+  .object({
+    tool: z.string(),
+    status: z.enum(['pending', 'done', 'error']),
+    think: z.string().optional(),
+    query: z.string().optional(),
+    results: z.array(SearchResultSchema).nullable().optional(),
+    expression: z.string().optional(),
+    arguments: z.record(z.string(), z.unknown()).optional(),
+    result: z.string().nullable().optional(),
+  })
+  .strict();
+
+const SwarmCandidateSchema = z
+  .object({
+    index: z.number(),
+    preview: z.string(),
+    answer: z.string(),
+    prob: z.number(),
+    probFwd: z.number().optional(),
+    probRev: z.number().optional(),
+    votes: z.number(),
+    usedTools: z.boolean(),
+    hadTools: z.boolean(),
+    selected: z.boolean(),
+  })
+  .strict();
+
+const AgentSwarmSchema = z
+  .object({
+    instances: z.number(),
+    valid: z.number(),
+    unique: z.number(),
+    confidence: z.number(),
+    votes: z.number(),
+    toolMode: z.enum(['on', 'off', 'hybrid', 'disabled']),
+    toolProb: z.number().nullable(),
+    winnerUsedTools: z.boolean(),
+    winnerHadTools: z.boolean(),
+    decider: z.string(),
+    routeMs: z.number(),
+    genMs: z.number(),
+    judgeMs: z.number(),
+    candidates: z.array(SwarmCandidateSchema),
+  })
+  .strict();
+
 const MetadataSchema = z
   .object({
+    modelId: z.enum(['boris-2-think', 'boris-2']).optional(),
+    modelName: z.string().optional(),
     modelRepo: z.string(),
     modelRevision: z.string(),
     backend: z.enum(['webgpu', 'wasm-cpu']),
@@ -43,6 +100,23 @@ const MetadataSchema = z
     finishReason: z.enum(['stop', 'length', 'abort', 'error']).optional(),
     multiTurnUsed: z.boolean().optional(),
     previousMessagesIncluded: z.number().optional(),
+    reasoningEnabled: z.boolean().optional(),
+    promptMode: z.enum(['qa', 'completion']).optional(),
+  })
+  .strict();
+
+const CompareResultSchema = z
+  .object({
+    modelId: z.enum(['boris-2-think', 'boris-2']),
+    modelName: z.string(),
+    rawContent: z.string(),
+    thinking: z.string(),
+    answer: z.string(),
+    status: z.enum(['complete', 'streaming', 'interrupted', 'error']),
+    errorMessage: z.string().optional(),
+    steps: z.array(ToolStepSchema).optional(),
+    agent: AgentSwarmSchema.optional(),
+    metadata: MetadataSchema.optional(),
   })
   .strict();
 
@@ -59,6 +133,9 @@ const NodeSchema = z
     status: z.enum(['complete', 'streaming', 'interrupted', 'error']),
     createdAt: z.number(),
     errorMessage: z.string().optional(),
+    steps: z.array(ToolStepSchema).optional(),
+    agent: AgentSwarmSchema.optional(),
+    compareResult: CompareResultSchema.optional(),
     metadata: MetadataSchema.optional(),
   })
   .strict();

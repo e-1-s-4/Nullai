@@ -1,9 +1,15 @@
+import type { AgentSwarmMeta } from '../inference/agent-swarm';
 import type { BackendKind, PrecisionKind } from '../inference/types';
+import type { ModelId } from '../model/manifest';
+import type { ToolStep } from '../tools/tool-parser';
+import type { Boris2PromptMode } from './prompt';
 
 export type NodeRole = 'user' | 'assistant';
 export type NodeStatus = 'complete' | 'streaming' | 'interrupted' | 'error';
 
 export interface AssistantMetadata {
+  modelId?: ModelId;
+  modelName?: string;
   modelRepo: string;
   modelRevision: string;
   backend: BackendKind;
@@ -21,6 +27,21 @@ export interface AssistantMetadata {
   finishReason?: 'stop' | 'length' | 'abort' | 'error';
   multiTurnUsed?: boolean;
   previousMessagesIncluded?: number;
+  reasoningEnabled?: boolean;
+  promptMode?: Boris2PromptMode;
+}
+
+export interface CompareBranchResult {
+  modelId: ModelId;
+  modelName: string;
+  rawContent: string;
+  thinking: string;
+  answer: string;
+  status: NodeStatus;
+  errorMessage?: string;
+  steps?: ToolStep[];
+  agent?: AgentSwarmMeta;
+  metadata?: AssistantMetadata;
 }
 
 export interface ChatNode {
@@ -35,6 +56,9 @@ export interface ChatNode {
   status: NodeStatus;
   createdAt: number;
   errorMessage?: string;
+  steps?: ToolStep[];
+  agent?: AgentSwarmMeta;
+  compareResult?: CompareBranchResult;
   metadata?: AssistantMetadata;
 }
 
@@ -74,9 +98,6 @@ export function createConversationRecord(id: string, now = Date.now()): Conversa
   };
 }
 
-/**
- * Returns the visible path from root to activeLeafId in chronological order.
- */
 export function getActiveBranchNodes(
   conv: Conversation,
   nodesById: Record<string, ChatNode>
@@ -87,7 +108,7 @@ export function getActiveBranchNodes(
   let curId: string | null = conv.activeLeafId;
 
   while (curId) {
-    if (visited.has(curId)) break; // cycle protection
+    if (visited.has(curId)) break;
     visited.add(curId);
     const node: ChatNode | undefined = nodesById[curId];
     if (!node) break;
@@ -98,10 +119,6 @@ export function getActiveBranchNodes(
   return path;
 }
 
-/**
- * Descend from `startNodeId` using remembered `selectedChildByParent` or latest child
- * until reaching a leaf node.
- */
 export function descendToLeaf(
   conv: Conversation,
   nodesById: Record<string, ChatNode>,
@@ -124,10 +141,6 @@ export function descendToLeaf(
   return curId;
 }
 
-/**
- * Append a new node beneath `parentId` (or root if null), updating parent's childIds,
- * conversation's rootNodeIds / selectedChildByParent / activeLeafId, and title if first user turn.
- */
 export function appendNodeToTree(
   conv: Conversation,
   nodesById: Record<string, ChatNode>,
@@ -169,9 +182,6 @@ export function appendNodeToTree(
   return { conversation: nextConv, updatedNodes };
 }
 
-/**
- * Get sibling list and 0-based active index for a given node.
- */
 export function getBranchInfo(
   conv: Conversation,
   nodesById: Record<string, ChatNode>,
@@ -188,9 +198,6 @@ export function getBranchInfo(
   return { siblings, index, parentKey };
 }
 
-/**
- * Switch active branch at `nodeId` to either `delta` (-1 / +1) or a specific sibling `targetChildId`.
- */
 export function switchBranchAtNode(
   conv: Conversation,
   nodesById: Record<string, ChatNode>,

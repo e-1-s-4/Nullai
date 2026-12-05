@@ -1,0 +1,327 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { calculate } from '../lib/tools/calculator';
+import {
+  buildToolsSystemPrompt,
+  formatSearchResultsText,
+  getEnabledToolDefs,
+  parseToolCalls,
+  runCurrentTimeTool,
+  withoutExtraThinking,
+} from '../lib/tools/tool-parser';
+import { EMPTY_THINK_PREFIX } from '../lib/tools/execute-tool';
+import {
+  BORIS2_MANIFEST,
+  BORIS2_THINK_MANIFEST,
+  getModelManifest,
+  MODEL_LIST,
+} from '../lib/model/manifest';
+import { buildPrompt } from '../lib/chat/prompt';
+import {
+  deduplicateSwarmCandidates,
+  extractVisibleAnswer,
+  isLoopedOutput,
+  type SwarmCandidateInstance,
+} from '../lib/inference/agent-swarm';
+import {
+  exportConversationsJson,
+  parseAndValidateJsonImport,
+} from '../lib/chat/export-import';
+import { appendNodeToTree, createConversationRecord, type ChatNode } from '../lib/chat/tree';
+
+test('Calculator evaluates arithmetic, constants, trig degrees, combinatorics, and errors safely', () => {
+  assert.equal(calculate('2 + 3 * 4'), '14');
+  assert.equal(calculate('(10 - 3)^2'), '49');
+  assert.equal(calculate('250 * 48%'), '120');
+  assert.equal(calculate('17 % 5'), '2');
+  assert.equal(calculate('sin(30)'), '0.5');
+  assert.equal(calculate('cos(60)'), '0.5');
+  assert.equal(calculate('sind(30)'), '0.5');
+  assert.equal(calculate('factorial(6)'), '720');
+  assert.equal(calculate('comb(10, 3)'), '120');
+  assert.equal(calculate('gcd(48, 18)'), '6');
+  assert.equal(calculate('lcm(12, 18)'), '36');
+  assert.equal(calculate('round(pi, 4)'), '3.1416');
+  assert.ok(calculate('1 / 0').startsWith('Error:'));
+  assert.ok(calculate('').startsWith('Error:'));
+  assert.ok(calculate('1+'.repeat(200)).startsWith('Error: expression longer than'));
+  assert.ok(calculate('unknownFunc(5)').startsWith('Error:'));
+});
+
+test('Tool parser extracts strict and truncated <tool_call> tags while ignoring <think>', () => {
+  const insideThink = '<think><tool_call>{"name":"calculator","arguments":{"expression":"1+1"}}</tool_call></think>Final answer: 2';
+  assert.deepEqual(parseToolCalls(insideThink), []);
+
+  const validCall = '<think>need math</think>\n<tool_call>{"name":"calculator","arguments":{"expression":"6*7"}}</tool_call>';
+  assert.deepEqual(parseToolCalls(validCall), [
+    { name: 'calculator', arguments: { expression: '6*7' } },
+  ]);
+
+  // Truncated closing tag from stopStrings
+  const truncated = '<think>checking</think><tool_call>{"name":"web_search","arguments":{"query":"OpenCerebral Boris-2"}}';
+  assert.deepEqual(parseToolCalls(truncated), [
+    { name: 'web_search', arguments: { query: 'OpenCerebral Boris-2' } },
+  ]);
+
+  assert.equal(withoutExtraThinking('<think>internal</think>\nhello'), 'hello');
+
+  const timeJson = JSON.parse(runCurrentTimeTool('UTC')) as {
+    timezone: string;
+    datetime: string;
+    weekday: string;
+  };
+  assert.equal(timeJson.timezone, 'UTC');
+  assert.ok(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/.test(timeJson.datetime));
+  assert.ok(runCurrentTimeTool('Invalid/Zone_XYZ').startsWith('Error:'));
+
+  const defs = getEnabledToolDefs({
+    search: true,
+    calculator: true,
+    webPage: false,
+    clock: true,
+    weather: false,
+  });
+  assert.deepEqual(
+    defs.map((d) => d.name),
+    ['web_search', 'calculator', 'current_time']
+  );
+  const sysPrompt = buildToolsSystemPrompt(defs);
+  assert.ok(sysPrompt.includes('"web_search"'));
+  assert.ok(sysPrompt.includes('<tool_call>'));
+  assert.equal(
+    formatSearchResultsText([{ title: 'T', url: 'https://example.com', snippet: 'S' }]),
+    '[1] T\nhttps://example.com\nS'
+  );
+});
+
+test('Model manifests configure both Boris-2-Think and Boris-2 accurately', () => {
+  assert.equal(MODEL_LIST.length, 2);
+  assert.equal(getModelManifest('boris-2-think').id, 'boris-2-think');
+  assert.equal(getModelManifest('boris-2').id, 'boris-2');
+  assert.equal(BORIS2_THINK_MANIFEST.supportsChatML, true);
+  assert.equal(BORIS2_THINK_MANIFEST.isReasoningModel, true);
+  assert.equal(BORIS2_MANIFEST.supportsChatML, false);
+  assert.equal(BORIS2_MANIFEST.isReasoningModel, false);
+  assert.equal(BORIS2_MANIFEST.repo, 'opencerebral/Boris-2');
+  assert.equal(BORIS2_MANIFEST.commit, '118661fe24f6234eaaad7b71324cfb146de46764');
+  // Shared tokenizer hash across both models
+  const thinkTok = BORIS2_THINK_MANIFEST.files.find((f) => f.id === 'tokenizer')!;
+  const baseTok = BORIS2_MANIFEST.files.find((f) => f.id === 'tokenizer')!;
+  assert.equal(thinkTok.sha256, baseTok.sha256);
+});
+
+test('buildPrompt supports Boris-2 Q&A/completion, reasoning toggle, keepReasoning, and tool turns', () => {
+  const charCount = (s: string) => s.length;
+
+  // Boris-2-Think with reasoning disabled emits EMPTY_THINK_PREFIX
+  const noThink = buildPrompt({
+    currentUserMessage: '2+2?',
+    historyOnActiveBranch: [],
+    modelId: 'boris-2-think',
+    reasoningEnabled: false,
+    multiTurnEnabled: false,
+    multiTurnCount: 4,
+    maxNewTokens: 128,
+    countTokens: charCount,
+  });
+  assert.equal(noThink.assistantOpeningPrefix, EMPTY_THINK_PREFIX);
+  assert.ok(noThink.serialized.endsWith(`<|im_start|>assistant\n${EMPTY_THINK_PREFIX}`));
+
+  // keepReasoning toggles preservation of <think> in prior history turns
+  const histWithThink = buildPrompt({
+    currentUserMessage: 'Follow up',
+    historyOnActiveBranch: [
+      { role: 'user', text: 'First?' },
+      { role: 'assistant', text: '42', thinking: '6 * 7 = 42' },
+    ],
+    modelId: 'boris-2-think',
+    keepReasoning: true,
+    multiTurnEnabled: true,
+    multiTurnCount: 4,
+    maxNewTokens: 128,
+    countTokens: charCount,
+  });
+  assert.ok(histWithThink.serialized.includes('<think>\n6 * 7 = 42\n</think>'));
+
+  const histNoKeepThink = buildPrompt({
+    currentUserMessage: 'Follow up',
+    historyOnActiveBranch: [
+      { role: 'user', text: 'First?' },
+      { role: 'assistant', text: '42', thinking: '6 * 7 = 42' },
+    ],
+    modelId: 'boris-2-think',
+    keepReasoning: false,
+    multiTurnEnabled: true,
+    multiTurnCount: 4,
+    maxNewTokens: 128,
+    countTokens: charCount,
+  });
+  assert.ok(!histNoKeepThink.serialized.includes('6 * 7 = 42'));
+
+  // Boris-2 Q&A vs completion mode
+  const borisQa = buildPrompt({
+    currentUserMessage: 'What is water?',
+    historyOnActiveBranch: [],
+    modelId: 'boris-2',
+    boris2PromptMode: 'qa',
+    reasoningEnabled: true,
+    multiTurnEnabled: false,
+    multiTurnCount: 4,
+    maxNewTokens: 128,
+    countTokens: charCount,
+  });
+  assert.ok(borisQa.serialized.includes('User: What is water?'));
+  assert.ok(borisQa.serialized.includes('Assistant: Let me think step by step.'));
+
+  const borisCompletion = buildPrompt({
+    currentUserMessage: 'Once upon a time',
+    historyOnActiveBranch: [],
+    modelId: 'boris-2',
+    boris2PromptMode: 'completion',
+    multiTurnEnabled: false,
+    multiTurnCount: 4,
+    maxNewTokens: 128,
+    countTokens: charCount,
+  });
+  assert.equal(borisCompletion.serialized, 'Once upon a time');
+  assert.ok(!borisCompletion.serialized.includes('<|im_start|>'));
+});
+
+test('Agent Swarm helpers detect loops, extract visible answers, and deduplicate candidates', () => {
+  assert.equal(isLoopedOutput([1, 2, 3]), false);
+  const looped = Array.from({ length: 160 }, (_, i) => (i % 4) + 10);
+  assert.equal(isLoopedOutput(looped), true);
+
+  const vis = extractVisibleAnswer('<think>\nstep 1\n</think>\n\nFinal answer: 18', true);
+  assert.equal(vis.complete, true);
+  assert.equal(vis.thinking, 'step 1');
+  assert.equal(vis.answer, '18');
+
+  const unclosed = extractVisibleAnswer('<think>\nstill thinking', true);
+  assert.equal(unclosed.complete, false);
+
+  const candidates: SwarmCandidateInstance[] = [
+    {
+      id: 0,
+      hasTools: false,
+      output: '<think>a</think>18',
+      visible: '18',
+      thinking: 'a',
+      answer: '18',
+      valid: true,
+      looped: false,
+      steps: [],
+      tokens: 12,
+      promptTokens: 20,
+    },
+    {
+      id: 1,
+      hasTools: true,
+      output: '<think>b</think>18',
+      visible: '18 ',
+      thinking: 'b',
+      answer: '18',
+      valid: true,
+      looped: false,
+      steps: [{ tool: 'calculator', status: 'done', expression: '3*6', result: '18' }],
+      tokens: 14,
+      promptTokens: 20,
+    },
+    {
+      id: 2,
+      hasTools: false,
+      output: '19',
+      visible: '19',
+      thinking: '',
+      answer: '19',
+      valid: true,
+      looped: false,
+      steps: [],
+      tokens: 8,
+      promptTokens: 20,
+    },
+  ];
+  const { groups, validCount } = deduplicateSwarmCandidates(candidates);
+  assert.equal(validCount, 3);
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].answer, '18');
+  assert.equal(groups[0].votes, 2);
+  assert.equal(groups[0].representative.steps.length, 1);
+});
+
+test('Export/import round-trips nodes with ToolSteps, AgentSwarmMeta, and CompareBranchResult', () => {
+  let conv = createConversationRecord('c_klm', 2000);
+  const nodes: Record<string, ChatNode> = {};
+  const uRes = appendNodeToTree(conv, nodes, {
+    id: 'u1',
+    conversationId: conv.id,
+    parentId: null,
+    childIds: [],
+    role: 'user',
+    rawContent: 'Compute 12*12',
+    thinking: '',
+    answer: 'Compute 12*12',
+    status: 'complete',
+    createdAt: 2001,
+  });
+  conv = uRes.conversation;
+  for (const n of uRes.updatedNodes) nodes[n.id] = n;
+
+  const aRes = appendNodeToTree(conv, nodes, {
+    id: 'a1',
+    conversationId: conv.id,
+    parentId: 'u1',
+    childIds: [],
+    role: 'assistant',
+    rawContent: '<think>use calc</think>Final answer: 144',
+    thinking: 'use calc',
+    answer: '144',
+    status: 'complete',
+    createdAt: 2002,
+    steps: [{ tool: 'calculator', status: 'done', expression: '12*12', result: '144' }],
+    agent: {
+      instances: 4,
+      valid: 4,
+      unique: 1,
+      confidence: 1,
+      votes: 4,
+      toolMode: 'on',
+      toolProb: 0.91,
+      winnerUsedTools: true,
+      winnerHadTools: true,
+      decider: 'Boris-2-Think (consensus)',
+      routeMs: 12,
+      genMs: 420,
+      judgeMs: 18,
+      candidates: [
+        {
+          index: 0,
+          preview: '144',
+          answer: '144',
+          prob: 1,
+          votes: 4,
+          usedTools: true,
+          hadTools: true,
+          selected: true,
+        },
+      ],
+    },
+    compareResult: {
+      modelId: 'boris-2',
+      modelName: 'Boris-2',
+      rawContent: '144',
+      thinking: '',
+      answer: '144',
+      status: 'complete',
+    },
+  });
+  conv = aRes.conversation;
+  for (const n of aRes.updatedNodes) nodes[n.id] = n;
+
+  const json = exportConversationsJson([conv], nodes);
+  const parsed = parseAndValidateJsonImport(json);
+  assert.equal(parsed.nodes.length, 2);
+  assert.equal(parsed.nodes[1].steps?.[0].result, '144');
+  assert.equal(parsed.nodes[1].agent?.toolMode, 'on');
+  assert.equal(parsed.nodes[1].compareResult?.modelId, 'boris-2');
+});

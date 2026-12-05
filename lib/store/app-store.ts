@@ -18,7 +18,9 @@ import {
   deriveLocalTitle,
   getActiveBranchNodes,
   switchBranchAtNode,
+  type AssistantMetadata,
   type ChatNode,
+  type CompareBranchResult,
   type Conversation,
 } from '../chat/tree';
 import { buildPrompt } from '../chat/prompt';
@@ -30,13 +32,30 @@ import {
   parseAndValidateJsonImport,
 } from '../chat/export-import';
 import {
-  checkCachedModelStatus,
+  checkAllCachedModelStatuses,
   getStorageQuotaInfo,
+  type CachedModelStatus,
   type StorageQuotaInfo,
 } from '../inference/opfs-storage';
 import { inferenceClient } from '../inference/client';
+import { runAgentSwarm, type SwarmLiveProgress } from '../inference/agent-swarm';
 import type { BackendKind, EngineStatus, LoadProgress } from '../inference/types';
-import { BORIS2_THINK_MANIFEST } from '../model/manifest';
+import {
+  getModelManifest,
+  type ModelId,
+} from '../model/manifest';
+import {
+  buildToolsSystemPrompt,
+  getEnabledToolDefs,
+  parseToolCalls,
+  type ToolStep,
+} from '../tools/tool-parser';
+import {
+  executeToolCall,
+  MAX_OTHER_TOOL_CALLS,
+  MAX_TOOL_CALCS,
+  MAX_TOOL_SEARCHES,
+} from '../tools/execute-tool';
 
 function newId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -55,6 +74,28 @@ export interface BrowserCapabilities {
   userAgent: string;
 }
 
+const INITIAL_CACHED_MODELS: Record<ModelId, CachedModelStatus> = {
+  'boris-2-think': {
+    modelId: 'boris-2-think',
+    ready: false,
+    corruptOrIncomplete: false,
+    partialBytes: 0,
+    verifiedRecord: null,
+  },
+  'boris-2': {
+    modelId: 'boris-2',
+    ready: false,
+    corruptOrIncomplete: false,
+    partialBytes: 0,
+    verifiedRecord: null,
+  },
+};
+
+export interface UndoClearData {
+  conv: Conversation;
+  nodes: ChatNode[];
+}
+
 export interface AppState {
   hydrated: boolean;
   conversations: Conversation[];
@@ -63,6 +104,7 @@ export interface AppState {
   settings: AppSettings;
 
   // Runtime & download state
+  cachedModels: Record<ModelId, CachedModelStatus>;
   modelCached: boolean;
   cacheCorruptOrIncomplete: boolean;
   partialCacheBytes: number;
@@ -75,9 +117,14 @@ export interface AppState {
   multiTabConflict: boolean;
   isGenerating: boolean;
   activeStreamingNodeId: string | null;
+  activeCompareStreamingNodeId: string | null;
   thinkingStartTimeMs: number | null;
   liveTokensPerSec: number;
   liveWarning: string | null;
+  liveContextUsed: number;
+  liveContextWindow: number;
+  swarmProgress: SwarmLiveProgress | null;
+  undoClearData: UndoClearData | null;
 
   // UI modals & panels
   sidebarOpen: boolean;
@@ -87,10 +134,11 @@ export interface AppState {
   // Actions
   bootstrap: () => Promise<void>;
   refreshStorageStatus: () => Promise<void>;
-  downloadAndStart: (preferredBackend?: 'auto' | BackendKind) => Promise<void>;
-  loadCachedModel: (preferredBackend?: 'auto' | BackendKind) => Promise<void>;
+  selectActiveModel: (modelId: ModelId) => Promise<void>;
+  downloadAndStart: (preferredBackend?: 'auto' | BackendKind, modelId?: ModelId) => Promise<void>;
+  loadCachedModel: (preferredBackend?: 'auto' | BackendKind, modelId?: ModelId) => Promise<void>;
   abortLoadOrGeneration: () => Promise<void>;
-  clearModelCacheOnly: () => Promise<void>;
+  clearModelCacheOnly: (modelId?: ModelId) => Promise<void>;
   deleteAllUserData: () => Promise<void>;
 
   createNewChat: () => void;
@@ -98,6 +146,10 @@ export interface AppState {
   renameConversation: (id: string, title: string) => Promise<void>;
   deleteConversation: (id: string) => Promise<void>;
   togglePinConversation: (id: string) => Promise<void>;
+  clearCurrentChatWithUndo: () => Promise<void>;
+  undoClearChat: () => Promise<void>;
+  dismissUndoClear: () => void;
+  estimateContextTokens: (draftText?: string) => Promise<void>;
 
   sendPrompt: (text: string) => Promise<void>;
   editUserNode: (nodeId: string, newText: string) => Promise<void>;
@@ -167,14 +219,22 @@ function sortConversations(list: Conversation[]): Conversation[] {
   });
 }
 
-let activeParser: ThinkingStreamParser | null = null;
-let activeAssistantNodeId: string | null = null;
-let rafPending = false;
-let lastDbPersistMs = 0;
+function enabledToolsFromSettings(settings: AppSettings) {
+  return getEnabledToolDefs({
+    search: settings.toolSearch,
+    calculator: settings.toolCalculator,
+    webPage: settings.toolWebPage,
+    clock: settings.toolClock,
+    weather: settings.toolWeather,
+  });
+}
+
 let bootstrapPromise: Promise<void> | null = null;
 let deviceLostUnsub: (() => void) | null = null;
 let generationLock = false;
 let userCancelledLoad = false;
+let userAbortedGeneration = false;
+let undoTimer: ReturnType<typeof setTimeout> | null = null;
 
 export const useAppStore = create<AppState>((set, get) => ({
   hydrated: false,
@@ -183,6 +243,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   activeConversationId: null,
   settings: DEFAULT_SETTINGS,
 
+  cachedModels: INITIAL_CACHED_MODELS,
   modelCached: false,
   cacheCorruptOrIncomplete: false,
   partialCacheBytes: 0,
@@ -190,6 +251,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   capabilities: null,
   engineStatus: {
     state: 'uninitialized',
+    modelId: null,
     backend: null,
     precision: 'float32',
     kvCacheEnabled: true,
@@ -201,9 +263,14 @@ export const useAppStore = create<AppState>((set, get) => ({
   multiTabConflict: false,
   isGenerating: false,
   activeStreamingNodeId: null,
+  activeCompareStreamingNodeId: null,
   thinkingStartTimeMs: null,
   liveTokensPerSec: 0,
   liveWarning: null,
+  liveContextUsed: 0,
+  liveContextWindow: 2048,
+  swarmProgress: null,
+  undoClearData: null,
 
   sidebarOpen: true,
   settingsOpen: false,
@@ -214,12 +281,15 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (bootstrapPromise) return bootstrapPromise;
 
     bootstrapPromise = (async () => {
-      const [caps, { conversations, nodes, settings }, cacheStat, quota] = await Promise.all([
+      const [caps, { conversations, nodes, settings }, allCached, quota] = await Promise.all([
         detectCapabilities(),
         loadAllConversationsAndNodes(),
-        checkCachedModelStatus(),
+        checkAllCachedModelStatuses(),
         getStorageQuotaInfo(),
       ]);
+
+      const activeModelId = settings.activeModelId ?? 'boris-2-think';
+      const activeCacheStat = allCached[activeModelId] ?? allCached['boris-2-think'];
 
       deviceLostUnsub?.();
       deviceLostUnsub = inferenceClient.onDeviceLost(async (reason) => {
@@ -231,13 +301,18 @@ export const useAppStore = create<AppState>((set, get) => ({
           });
           return;
         }
+        const targetId = cur.settings.activeModelId;
         set({
           runtimeError: `WebGPU device lost (${reason}). Re-initializing from local cache…`,
           isDownloadingOrLoading: true,
           engineStatus: { ...cur.engineStatus, state: 'loading', backend: null, error: reason },
         });
         try {
-          const status = await inferenceClient.loadCached('auto', (p) => set({ loadProgress: p }));
+          const status = await inferenceClient.loadCached(
+            'auto',
+            (p) => set({ loadProgress: p }),
+            targetId
+          );
           set({
             engineStatus: status,
             isDownloadingOrLoading: false,
@@ -255,23 +330,26 @@ export const useAppStore = create<AppState>((set, get) => ({
       });
 
       const sortedConvs = sortConversations(conversations);
+      const manifest = getModelManifest(activeModelId);
       set({
         hydrated: true,
         conversations: sortedConvs,
         nodesById: nodes,
         activeConversationId: sortedConvs[0]?.id ?? null,
         settings,
-        capabilities: caps,
-        modelCached: cacheStat.ready,
-        cacheCorruptOrIncomplete: cacheStat.corruptOrIncomplete,
-        partialCacheBytes: cacheStat.partialBytes,
+        cachedModels: allCached,
+        modelCached: activeCacheStat.ready,
+        cacheCorruptOrIncomplete: activeCacheStat.corruptOrIncomplete,
+        partialCacheBytes: activeCacheStat.partialBytes,
+        liveContextWindow: manifest.contextLength,
         quotaInfo: quota,
+        capabilities: caps,
         sidebarOpen: typeof window !== 'undefined' ? window.innerWidth >= 768 : true,
       });
 
-      // If cached weights exist and are intact, load them into the worker automatically on startup
-      if (cacheStat.ready) {
-        void get().loadCachedModel('auto');
+      // If cached weights exist for active model, auto-load on startup
+      if (activeCacheStat.ready) {
+        void get().loadCachedModel('auto', activeModelId);
       }
     })();
 
@@ -284,20 +362,68 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   async refreshStorageStatus() {
-    const [cacheStat, quota] = await Promise.all([
-      checkCachedModelStatus(),
+    const [allCached, quota] = await Promise.all([
+      checkAllCachedModelStatuses(),
       getStorageQuotaInfo(),
     ]);
+    const activeId = get().settings.activeModelId;
+    const activeCache = allCached[activeId];
     set({
-      modelCached: cacheStat.ready,
-      cacheCorruptOrIncomplete: cacheStat.corruptOrIncomplete,
-      partialCacheBytes: cacheStat.partialBytes,
+      cachedModels: allCached,
+      modelCached: activeCache.ready,
+      cacheCorruptOrIncomplete: activeCache.corruptOrIncomplete,
+      partialCacheBytes: activeCache.partialBytes,
       quotaInfo: quota,
     });
   },
 
-  async downloadAndStart(preferredBackend = 'auto') {
+  async selectActiveModel(modelId: ModelId) {
+    const curSettings = get().settings;
+    const nextCompare = curSettings.compareModelId === modelId ? null : curSettings.compareModelId;
+    const nextSettings: AppSettings = {
+      ...curSettings,
+      activeModelId: modelId,
+      compareModelId: nextCompare,
+    };
+    const manifest = getModelManifest(modelId);
+    const cacheStat = get().cachedModels[modelId];
+    set({
+      settings: nextSettings,
+      modelCached: cacheStat?.ready ?? false,
+      cacheCorruptOrIncomplete: cacheStat?.corruptOrIncomplete ?? false,
+      partialCacheBytes: cacheStat?.partialBytes ?? 0,
+      liveContextWindow: manifest.contextLength,
+      runtimeError: null,
+    });
+    await saveSettingsToDb(nextSettings);
+
+    if (get().isGenerating || get().isDownloadingOrLoading) {
+      return;
+    }
+    const status = get().engineStatus;
+    if (cacheStat?.ready) {
+      if (status.state !== 'ready' || status.modelId !== modelId) {
+        await get().loadCachedModel('auto', modelId);
+      }
+    } else if (status.modelId && status.modelId !== modelId) {
+      await inferenceClient.unload();
+      set({
+        engineStatus: {
+          state: 'uninitialized',
+          modelId: null,
+          backend: null,
+          precision: 'float32',
+          kvCacheEnabled: true,
+          adapterInfo: null,
+        },
+      });
+    }
+  },
+
+  async downloadAndStart(preferredBackend = 'auto', modelId?: ModelId) {
     if (get().isDownloadingOrLoading) return;
+    const targetId = modelId ?? get().settings.activeModelId;
+    const manifest = getModelManifest(targetId);
     userCancelledLoad = false;
     set({
       isDownloadingOrLoading: true,
@@ -306,19 +432,24 @@ export const useAppStore = create<AppState>((set, get) => ({
       loadProgress: {
         stage: 'checking',
         loadedBytes: 0,
-        totalBytes: BORIS2_THINK_MANIFEST.totalDownloadBytes,
-        message: 'Preparing local OPFS cache…',
+        totalBytes: manifest.totalDownloadBytes,
+        message: `Preparing ${manifest.displayName} OPFS cache…`,
       },
     });
     try {
-      const status = await inferenceClient.downloadAndLoad(preferredBackend, (progress) => {
-        set({ loadProgress: progress });
-      });
+      const status = await inferenceClient.downloadAndLoad(
+        preferredBackend,
+        (progress) => set({ loadProgress: progress }),
+        targetId
+      );
       await get().refreshStorageStatus();
+      const activeId = get().settings.activeModelId;
+      // If user downloaded the compare model while primary is active, preserve engine readiness info accurately
       set({
         engineStatus: status,
-        modelCached: true,
-        cacheCorruptOrIncomplete: false,
+        ...(activeId === targetId
+          ? { modelCached: true, cacheCorruptOrIncomplete: false }
+          : {}),
         isDownloadingOrLoading: false,
         loadProgress: null,
       });
@@ -327,7 +458,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       await get().refreshStorageStatus();
       const cancelled = userCancelledLoad;
       userCancelledLoad = false;
-      const msg = e.message || 'Failed to download or initialize model.';
+      const msg = e.message || `Failed to download or initialize ${manifest.displayName}.`;
       set({
         isDownloadingOrLoading: false,
         loadProgress: null,
@@ -343,8 +474,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  async loadCachedModel(preferredBackend = 'auto') {
+  async loadCachedModel(preferredBackend = 'auto', modelId?: ModelId) {
     if (get().isDownloadingOrLoading) return;
+    const targetId = modelId ?? get().settings.activeModelId;
+    const manifest = getModelManifest(targetId);
     userCancelledLoad = false;
     set({
       isDownloadingOrLoading: true,
@@ -354,16 +487,18 @@ export const useAppStore = create<AppState>((set, get) => ({
         stage: 'loading',
         loadedBytes: 0,
         totalBytes: 34,
-        message: 'Loading cached Boris-2-Think weights…',
+        message: `Loading cached ${manifest.displayName} weights…`,
       },
     });
     try {
-      const status = await inferenceClient.loadCached(preferredBackend, (progress) => {
-        set({ loadProgress: progress });
-      });
+      const status = await inferenceClient.loadCached(
+        preferredBackend,
+        (progress) => set({ loadProgress: progress }),
+        targetId
+      );
+      await get().refreshStorageStatus();
       set({
         engineStatus: status,
-        modelCached: true,
         isDownloadingOrLoading: false,
         loadProgress: null,
       });
@@ -372,7 +507,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       await get().refreshStorageStatus();
       const cancelled = userCancelledLoad;
       userCancelledLoad = false;
-      const msg = e.message || 'Failed to load cached model.';
+      const msg = e.message || `Failed to load cached ${manifest.displayName}.`;
       set({
         isDownloadingOrLoading: false,
         loadProgress: null,
@@ -392,25 +527,32 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (get().isDownloadingOrLoading) {
       userCancelledLoad = true;
     }
+    if (get().isGenerating) {
+      userAbortedGeneration = true;
+    }
     await inferenceClient.abort();
   },
 
-  async clearModelCacheOnly() {
+  async clearModelCacheOnly(modelId?: ModelId) {
     if (get().isGenerating) await inferenceClient.abort();
-    await inferenceClient.clearCache();
+    await inferenceClient.clearCache(modelId);
     await get().refreshStorageStatus();
-    set({
-      modelCached: false,
-      engineStatus: {
-        state: 'uninitialized',
-        backend: null,
-        precision: 'float32',
-        kvCacheEnabled: true,
-        adapterInfo: null,
-      },
-      loadProgress: null,
-      runtimeError: null,
-    });
+    const curEngineModel = get().engineStatus.modelId;
+    const shouldResetEngine = !modelId || curEngineModel === modelId;
+    if (shouldResetEngine) {
+      set({
+        engineStatus: {
+          state: 'uninitialized',
+          modelId: null,
+          backend: null,
+          precision: 'float32',
+          kvCacheEnabled: true,
+          adapterInfo: null,
+        },
+        loadProgress: null,
+        runtimeError: null,
+      });
+    }
   },
 
   async deleteAllUserData() {
@@ -424,7 +566,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           keys.filter((k) => k.startsWith('null-ai-shell-')).map((k) => caches.delete(k))
         );
       } catch {
-        // ignore cache storage cleanup failure
+        // ignore
       }
     }
     await get().refreshStorageStatus();
@@ -433,9 +575,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       nodesById: {},
       activeConversationId: null,
       settings: DEFAULT_SETTINGS,
+      cachedModels: INITIAL_CACHED_MODELS,
       modelCached: false,
       engineStatus: {
         state: 'uninitialized',
+        modelId: null,
         backend: null,
         precision: 'float32',
         kvCacheEnabled: true,
@@ -444,15 +588,18 @@ export const useAppStore = create<AppState>((set, get) => ({
       loadProgress: null,
       runtimeError: null,
       liveWarning: null,
+      liveContextUsed: 0,
+      undoClearData: null,
     });
   },
 
   createNewChat() {
-    set({ activeConversationId: null, liveWarning: null });
+    set({ activeConversationId: null, liveWarning: null, liveContextUsed: 0 });
   },
 
   selectConversation(id: string) {
     set({ activeConversationId: id, liveWarning: null });
+    void get().estimateContextTokens('');
   },
 
   async renameConversation(id: string, title: string) {
@@ -471,6 +618,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const activeStreamId = get().activeStreamingNodeId;
     const activeStreamNode = activeStreamId ? get().nodesById[activeStreamId] : undefined;
     if (get().isGenerating && activeStreamNode?.conversationId === id) {
+      userAbortedGeneration = true;
       await inferenceClient.abort();
     }
     await deleteConversationFromDb(id);
@@ -487,7 +635,13 @@ export const useAppStore = create<AppState>((set, get) => ({
       nodesById: nextNodes,
       activeConversationId: activeId,
       ...(deletedActiveStream
-        ? { isGenerating: false, activeStreamingNodeId: null, thinkingStartTimeMs: null }
+        ? {
+            isGenerating: false,
+            activeStreamingNodeId: null,
+            activeCompareStreamingNodeId: null,
+            thinkingStartTimeMs: null,
+            swarmProgress: null,
+          }
         : {}),
     });
   },
@@ -503,11 +657,127 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ conversations: next });
   },
 
+  async clearCurrentChatWithUndo() {
+    const activeId = get().activeConversationId;
+    if (!activeId) return;
+    const conv = get().conversations.find((c) => c.id === activeId);
+    if (!conv) return;
+    if (get().isGenerating) {
+      userAbortedGeneration = true;
+      await inferenceClient.abort();
+    }
+    const convNodes = Object.values(get().nodesById).filter((n) => n.conversationId === activeId);
+    await deleteConversationFromDb(activeId);
+
+    const nextConvs = get().conversations.filter((c) => c.id !== activeId);
+    const nextNodes = { ...get().nodesById };
+    for (const n of convNodes) delete nextNodes[n.id];
+
+    if (undoTimer) {
+      clearTimeout(undoTimer);
+      undoTimer = null;
+    }
+    undoTimer = setTimeout(() => {
+      set({ undoClearData: null });
+      undoTimer = null;
+    }, 8000);
+
+    set({
+      conversations: nextConvs,
+      nodesById: nextNodes,
+      activeConversationId: null,
+      liveContextUsed: 0,
+      liveWarning: null,
+      undoClearData: { conv, nodes: convNodes },
+    });
+  },
+
+  async undoClearChat() {
+    const undo = get().undoClearData;
+    if (!undo) return;
+    if (undoTimer) {
+      clearTimeout(undoTimer);
+      undoTimer = null;
+    }
+    await saveConversationAndNodes(undo.conv, undo.nodes);
+    const nextNodes = { ...get().nodesById };
+    for (const n of undo.nodes) nextNodes[n.id] = n;
+    set({
+      conversations: sortConversations([undo.conv, ...get().conversations]),
+      nodesById: nextNodes,
+      activeConversationId: undo.conv.id,
+      undoClearData: null,
+    });
+    void get().estimateContextTokens('');
+  },
+
+  dismissUndoClear() {
+    if (undoTimer) {
+      clearTimeout(undoTimer);
+      undoTimer = null;
+    }
+    set({ undoClearData: null });
+  },
+
+  async estimateContextTokens(draftText = '') {
+    const state = get();
+    if (state.isGenerating) return;
+    const settings = state.settings;
+    const manifest = getModelManifest(settings.activeModelId);
+    const conv = state.conversations.find((c) => c.id === state.activeConversationId);
+    const branch = conv ? getActiveBranchNodes(conv, state.nodesById) : [];
+    const historyInputs = branch.map((n) => ({
+      role: n.role,
+      text: n.role === 'user' ? n.rawContent : n.answer || n.rawContent,
+      thinking: n.thinking,
+    }));
+    const enabledTools = enabledToolsFromSettings(settings);
+    const toolsSysPrompt = buildToolsSystemPrompt(enabledTools);
+
+    const built = buildPrompt({
+      currentUserMessage: draftText,
+      historyOnActiveBranch: historyInputs,
+      systemPrompt: settings.systemPrompt,
+      toolsSystemPrompt: toolsSysPrompt,
+      modelId: settings.activeModelId,
+      boris2PromptMode: settings.boris2PromptMode,
+      reasoningEnabled: settings.reasoningEnabled,
+      keepReasoning: settings.keepReasoning,
+      multiTurnEnabled: settings.multiTurnEnabled,
+      multiTurnCount: settings.multiTurnCount,
+      maxNewTokens: settings.maxNewTokens,
+      countTokens: (s) => Math.ceil(s.length / 3.6) + 8,
+    });
+
+    if (state.engineStatus.state === 'ready') {
+      try {
+        const ids = await inferenceClient.encodeText(built.serialized, settings.activeModelId);
+        if (!get().isGenerating) {
+          set({
+            liveContextUsed: ids.length,
+            liveContextWindow: manifest.contextLength,
+          });
+        }
+        return;
+      } catch {
+        // fallback below
+      }
+    }
+    set({
+      liveContextUsed: built.promptTokens,
+      liveContextWindow: manifest.contextLength,
+    });
+  },
+
   async sendPrompt(text: string) {
     const trimmed = text.trim();
     if (!trimmed || get().isGenerating || generationLock) return;
-    if (get().engineStatus.state !== 'ready') {
-      set({ runtimeError: 'Model is not loaded yet. Click "Download and start" first.' });
+    const activeId = get().settings.activeModelId;
+    const activeCached = get().cachedModels[activeId]?.ready || get().engineStatus.state === 'ready';
+    if (!activeCached) {
+      set({
+        runtimeError: `${getModelManifest(activeId).displayName} is not downloaded yet. Download it first.`,
+      });
       return;
     }
 
@@ -625,9 +895,21 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({
       conversations: get().conversations.map((c) => (c.id === conv.id ? nextConv : c)),
     });
+    void get().estimateContextTokens('');
   },
 
   async updateSettings(patch: Partial<AppSettings>) {
+    if (patch.activeModelId && patch.activeModelId !== get().settings.activeModelId) {
+      const rest = { ...patch };
+      delete rest.activeModelId;
+      if (Object.keys(rest).length > 0) {
+        const merged = { ...get().settings, ...rest };
+        set({ settings: merged });
+        await saveSettingsToDb(merged);
+      }
+      await get().selectActiveModel(patch.activeModelId);
+      return;
+    }
     const next = { ...get().settings, ...patch };
     set({ settings: next });
     await saveSettingsToDb(next);
@@ -637,6 +919,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const next = { ...DEFAULT_SETTINGS };
     set({ settings: next });
     await saveSettingsToDb(next);
+    await get().selectActiveModel(next.activeModelId);
   },
 
   setSidebarOpen(open: boolean) {
@@ -707,6 +990,37 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 }));
 
+async function ensureModelReadyInWorker(
+  modelId: ModelId,
+  set: (partial: Partial<AppState> | ((s: AppState) => Partial<AppState>)) => void,
+  get: () => AppState
+): Promise<void> {
+  const curStatus = get().engineStatus;
+  if (curStatus.state === 'ready' && curStatus.modelId === modelId) {
+    return;
+  }
+  const cacheStat = get().cachedModels[modelId];
+  if (!cacheStat?.ready) {
+    const manifest = getModelManifest(modelId);
+    throw new Error(`${manifest.displayName} is not downloaded yet. Download it from Settings or Setup.`);
+  }
+  const manifest = getModelManifest(modelId);
+  set({
+    loadProgress: {
+      stage: 'loading',
+      loadedBytes: 0,
+      totalBytes: 34,
+      message: `Switching to ${manifest.displayName}…`,
+    },
+  });
+  const nextStatus = await inferenceClient.loadCached(
+    'auto',
+    (p) => set({ loadProgress: p }),
+    modelId
+  );
+  set({ engineStatus: nextStatus, loadProgress: null });
+}
+
 async function runGenerationBeneathUserNode(
   conversationId: string,
   userNodeId: string,
@@ -720,11 +1034,17 @@ async function runGenerationBeneathUserNode(
     return;
   }
 
+  userAbortedGeneration = false;
   const settings = get().settings;
-  const branch = getActiveBranchNodes({ ...conv, activeLeafId: userNodeId }, get().nodesById);
-  const priorNodes = branch.slice(0, -1); // exclude current userNode
+  const primaryModelId = settings.activeModelId;
+  const compareModelId =
+    settings.compareModelId && settings.compareModelId !== primaryModelId
+      ? settings.compareModelId
+      : null;
 
-  // Create streaming assistant node early so any prompt/tokenizer error is also recorded on it cleanly
+  const branch = getActiveBranchNodes({ ...conv, activeLeafId: userNodeId }, get().nodesById);
+  const priorNodes = branch.slice(0, -1);
+
   const asstNode: ChatNode = {
     id: newId('node'),
     conversationId: conv.id,
@@ -736,18 +1056,23 @@ async function runGenerationBeneathUserNode(
     answer: '',
     status: 'streaming',
     createdAt: Date.now(),
+    ...(compareModelId
+      ? {
+          compareResult: {
+            modelId: compareModelId,
+            modelName: getModelManifest(compareModelId).displayName,
+            rawContent: '',
+            thinking: '',
+            answer: '',
+            status: 'streaming',
+          },
+        }
+      : {}),
   };
 
   const resAsst = appendNodeToTree(conv, get().nodesById, asstNode);
   const startNodes = { ...get().nodesById };
   for (const u of resAsst.updatedNodes) startNodes[u.id] = u;
-
-  activeParser = new ThinkingStreamParser();
-  activeAssistantNodeId = asstNode.id;
-  lastDbPersistMs = Date.now();
-  const thinkingStartMs = Date.now();
-  let thinkingEndedMs: number | null = null;
-  let pendingDbPersist: Promise<void> = Promise.resolve();
 
   set({
     conversations: sortConversations(
@@ -756,247 +1081,554 @@ async function runGenerationBeneathUserNode(
     nodesById: startNodes,
     isGenerating: true,
     activeStreamingNodeId: asstNode.id,
-    thinkingStartTimeMs: thinkingStartMs,
+    activeCompareStreamingNodeId: null,
+    thinkingStartTimeMs: Date.now(),
     liveTokensPerSec: 0,
     liveWarning: null,
     runtimeError: null,
+    swarmProgress: null,
   });
 
-  let checkpointTimer: ReturnType<typeof setInterval> | null = null;
-  let lastTps = 0;
+  await saveConversationAndNodes(resAsst.conversation, resAsst.updatedNodes);
 
-  try {
-    await saveConversationAndNodes(resAsst.conversation, resAsst.updatedNodes);
+  let lastDbPersistMs = Date.now();
+  let pendingDbPersist: Promise<void> = Promise.resolve();
 
-    const tokenCache = new Map<string, number>();
-    const encodeAsync = async (s: string) => inferenceClient.encodeText(s);
+  const patchSlot = (
+    slot: 'primary' | 'compare',
+    patch: Partial<CompareBranchResult> & { status?: ChatNode['status']; errorMessage?: string },
+    flushImmediate = false
+  ) => {
+    const curNode = get().nodesById[asstNode.id];
+    if (!curNode) return;
+    let updated: ChatNode;
+    if (slot === 'primary') {
+      updated = {
+        ...curNode,
+        ...patch,
+      };
+    } else {
+      const existingCompare: CompareBranchResult = curNode.compareResult ?? {
+        modelId: compareModelId!,
+        modelName: getModelManifest(compareModelId!).displayName,
+        rawContent: '',
+        thinking: '',
+        answer: '',
+        status: 'streaming',
+      };
+      updated = {
+        ...curNode,
+        compareResult: {
+          ...existingCompare,
+          ...patch,
+        },
+      };
+    }
+    set((s) => ({
+      nodesById: s.nodesById[updated.id]
+        ? { ...s.nodesById, [updated.id]: updated }
+        : s.nodesById,
+    }));
+    const now = Date.now();
+    if (flushImmediate || now - lastDbPersistMs > 600) {
+      lastDbPersistMs = now;
+      pendingDbPersist = pendingDbPersist
+        .then(() => (get().nodesById[updated.id] ? saveNodeOnly(updated) : undefined))
+        .catch(() => {});
+    }
+  };
 
+  const executeModelSlot = async (
+    targetModelId: ModelId,
+    slot: 'primary' | 'compare'
+  ): Promise<void> => {
+    const manifest = getModelManifest(targetModelId);
+    const enabledTools = enabledToolsFromSettings(settings);
     const historyInputs = priorNodes.map((n) => ({
       role: n.role,
       text: n.role === 'user' ? n.rawContent : n.answer || n.rawContent,
+      thinking: n.thinking,
     }));
 
-    const warmCount = async (serialized: string): Promise<number> => {
-      const cached = tokenCache.get(serialized);
-      if (cached !== undefined) return cached;
-      const ids = await encodeAsync(serialized);
-      tokenCache.set(serialized, ids.length);
-      return ids.length;
-    };
+    const slotStartMs = Date.now();
+    set({ thinkingStartTimeMs: slotStartMs, liveTokensPerSec: 0 });
+    if (slot === 'compare') {
+      set({ activeCompareStreamingNodeId: asstNode.id });
+    }
 
-    // Re-run buildPrompt iteratively until every candidate evaluated by buildPrompt has exact worker token counts
-    let exactBuilt = buildPrompt({
-      currentUserMessage: userNode.rawContent,
-      historyOnActiveBranch: historyInputs,
-      systemPrompt: settings.systemPrompt,
-      multiTurnEnabled: settings.multiTurnEnabled,
-      multiTurnCount: settings.multiTurnCount,
-      maxNewTokens: settings.maxNewTokens,
-      countTokens: (s) => tokenCache.get(s) ?? Math.ceil(s.length / 3) + 16,
-    });
-
-    for (let iter = 0; iter < 64; iter++) {
-      const missing = new Set<string>();
-      exactBuilt = buildPrompt({
-        currentUserMessage: userNode.rawContent,
-        historyOnActiveBranch: historyInputs,
-        systemPrompt: settings.systemPrompt,
-        multiTurnEnabled: settings.multiTurnEnabled,
-        multiTurnCount: settings.multiTurnCount,
-        maxNewTokens: settings.maxNewTokens,
-        countTokens: (s) => {
-          const c = tokenCache.get(s);
-          if (c === undefined) missing.add(s);
-          return c ?? Math.ceil(s.length / 3) + 16;
+    try {
+      await ensureModelReadyInWorker(targetModelId, set, get);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      patchSlot(
+        slot,
+        {
+          status: 'error',
+          errorMessage: msg,
         },
-      });
-      if (missing.size === 0) break;
-      await Promise.all(Array.from(missing, (s) => warmCount(s)));
-    }
-
-    const promptIds = await encodeAsync(exactBuilt.serialized);
-    const effectiveMaxNew = Math.max(
-      1,
-      Math.min(settings.maxNewTokens, BORIS2_THINK_MANIFEST.contextLength - promptIds.length)
-    );
-
-    let warning: string | null = null;
-    if (exactBuilt.currentMessageTruncated) {
-      warning = 'Your message exceeded the 2048-token context window and was truncated.';
-    } else if (exactBuilt.droppedHistoryMessages > 0) {
-      warning = `Dropped ${exactBuilt.droppedHistoryMessages} older message(s) to fit the 2048-token context window.`;
-    } else if (exactBuilt.templateMarkersNeutralized) {
-      warning = 'ChatML control markers in input were neutralized to protect prompt structure.';
-    }
-    if (warning) {
-      set({ liveWarning: warning });
-    }
-
-    const flushUi = (tps: number) => {
-      if (!activeParser || !activeAssistantNodeId) return;
-      const parsed = activeParser.current();
-      if (thinkingEndedMs === null && parsed.answer.length > 0 && parsed.thinking.length > 0) {
-        thinkingEndedMs = Date.now();
+        true
+      );
+      if (slot === 'primary') {
+        set({ runtimeError: msg });
       }
-      const curNode = get().nodesById[activeAssistantNodeId];
-      if (!curNode) return;
-      const updated: ChatNode = {
-        ...curNode,
-        rawContent: parsed.raw,
-        thinking: parsed.thinking,
-        answer: parsed.answer,
-      };
-      set((s) => ({
-        nodesById: { ...s.nodesById, [updated.id]: updated },
-        liveTokensPerSec: tps,
-      }));
-      const now = Date.now();
-      if (now - lastDbPersistMs > 600) {
-        lastDbPersistMs = now;
-        pendingDbPersist = pendingDbPersist
-          .then(() => (get().nodesById[updated.id] ? saveNodeOnly(updated) : undefined))
-          .catch(() => {});
-      }
-    };
-
-    // Fallback timer ensures background tabs (where rAF pauses) still checkpoint partial output
-    checkpointTimer = setInterval(() => {
-      flushUi(lastTps);
-    }, 1200);
-
-    const genResult = await inferenceClient.generate(
-      {
-        promptIds,
-        maxNewTokens: effectiveMaxNew,
-        temperature: settings.temperature,
-        topP: settings.topP,
-        repetitionPenalty: settings.repetitionPenalty,
-        stopStrings: BORIS2_THINK_MANIFEST.stopStrings,
-        eosTokenId: BORIS2_THINK_MANIFEST.architecture.eosTokenId,
-      },
-      (ev) => {
-        if (!activeParser) return;
-        lastTps = ev.tokensPerSec;
-        if (ev.textDelta) {
-          activeParser.push(ev.textDelta);
-        }
-        if (!rafPending) {
-          rafPending = true;
-          const tps = ev.tokensPerSec;
-          requestAnimationFrame(() => {
-            rafPending = false;
-            flushUi(tps);
-          });
-        }
-      }
-    );
-
-    if (checkpointTimer) {
-      clearInterval(checkpointTimer);
-      checkpointTimer = null;
-    }
-    await pendingDbPersist;
-
-    const finalParsed = activeParser.finalize();
-    const curNode = get().nodesById[asstNode.id];
-    if (!curNode) {
       return;
     }
 
-    const finalStatus: ChatNode['status'] =
-      genResult.finishReason === 'abort'
-        ? 'interrupted'
-        : genResult.finishReason === 'error'
-          ? 'error'
-          : 'complete';
-    const thinkingDurationMs =
-      thinkingEndedMs !== null
-        ? Math.max(0, thinkingEndedMs - thinkingStartMs)
-        : finalParsed.thinking.trim()
-          ? genResult.totalMs
-          : undefined;
+    // 1. Agent Swarm mode
+    if (settings.agentMode) {
+      try {
+        const outcome = await runAgentSwarm({
+          modelId: targetModelId,
+          boris2PromptMode: settings.boris2PromptMode,
+          userMessage: userNode.rawContent,
+          history: historyInputs,
+          systemPrompt: settings.systemPrompt,
+          reasoningEnabled: settings.reasoningEnabled,
+          keepReasoning: settings.keepReasoning,
+          multiTurnEnabled: settings.multiTurnEnabled,
+          multiTurnCount: settings.multiTurnCount,
+          temperature: settings.temperature,
+          topP: settings.topP,
+          repetitionPenalty: settings.repetitionPenalty,
+          maxNewTokens: settings.maxNewTokens,
+          enabledTools,
+          agentCount: settings.agentInstances,
+          onProgress: (p) => set({ swarmProgress: p }),
+          isCancelled: () => userAbortedGeneration,
+        });
 
-    const finalNode: ChatNode = {
-      ...curNode,
-      rawContent: genResult.cleanText || finalParsed.raw,
-      thinking: finalParsed.thinking,
-      answer: finalParsed.answer || (finalParsed.usedFallbackRaw ? finalParsed.raw : ''),
-      status: finalStatus,
-      metadata: {
-        modelRepo: BORIS2_THINK_MANIFEST.repo,
-        modelRevision: BORIS2_THINK_MANIFEST.commit,
-        backend: genResult.backend,
-        precision: genResult.precision,
+        set({
+          swarmProgress: null,
+          liveContextUsed: outcome.promptTokens + outcome.totalGeneratedTokens,
+          liveContextWindow: manifest.contextLength,
+        });
+
+        const finalStatus: ChatNode['status'] =
+          userAbortedGeneration || outcome.stopped ? 'interrupted' : 'complete';
+        const metadata: AssistantMetadata = {
+          modelId: targetModelId,
+          modelName: manifest.displayName,
+          modelRepo: manifest.repo,
+          modelRevision: manifest.commit,
+          backend: outcome.backend,
+          precision: 'float32',
+          temperature: settings.temperature <= 0 ? 0.7 : settings.temperature,
+          topP: settings.topP,
+          repetitionPenalty: settings.repetitionPenalty,
+          maxNewTokens: settings.maxNewTokens,
+          promptTokens: outcome.promptTokens,
+          generatedTokens: outcome.totalGeneratedTokens,
+          tokensPerSec: outcome.tokensPerSec,
+          ttftMs: outcome.agentMeta.routeMs,
+          totalMs: outcome.latencyMs,
+          finishReason: userAbortedGeneration || outcome.stopped ? 'abort' : 'stop',
+          multiTurnUsed: settings.multiTurnEnabled,
+          reasoningEnabled: manifest.isReasoningModel ? settings.reasoningEnabled : undefined,
+          promptMode: manifest.supportsChatML ? undefined : settings.boris2PromptMode,
+        };
+
+        patchSlot(
+          slot,
+          {
+            rawContent: outcome.winnerRawOutput,
+            thinking: outcome.winnerThinking,
+            answer: outcome.winnerAnswer || outcome.winnerRawOutput,
+            steps: outcome.steps.length > 0 ? outcome.steps : undefined,
+            agent: outcome.agentMeta,
+            status: finalStatus,
+            metadata,
+          },
+          true
+        );
+        return;
+      } catch (err) {
+        set({ swarmProgress: null });
+        const msg = err instanceof Error ? err.message : String(err);
+        patchSlot(slot, { status: 'error', errorMessage: msg }, true);
+        if (slot === 'primary') set({ runtimeError: msg });
+        return;
+      }
+    }
+
+    // 2. Single-trajectory generation + optional KLM Tool Call Loop
+    let checkpointTimer: ReturnType<typeof setInterval> | null = null;
+    try {
+      const tokenCache = new Map<string, number>();
+      const encodeAsync = (s: string) => inferenceClient.encodeText(s, targetModelId);
+      const warmCount = async (serialized: string): Promise<number> => {
+        const cached = tokenCache.get(serialized);
+        if (cached !== undefined) return cached;
+        const ids = await encodeAsync(serialized);
+        tokenCache.set(serialized, ids.length);
+        return ids.length;
+      };
+
+      const toolsSysPrompt =
+        enabledTools.length > 0 ? buildToolsSystemPrompt(enabledTools) : '';
+      const intermediateToolMessages: Array<{ role: 'assistant' | 'tool'; content: string }> = [];
+      const steps: ToolStep[] = [];
+      const maxRounds = enabledTools.length > 0 ? 4 : 1;
+
+      let totalGeneratedTokens = 0;
+      let totalMs = 0;
+      let firstRoundPromptTokens = 0;
+      let firstRoundTtftMs = 0;
+      let lastTps = 0;
+      let lastFinishReason: 'stop' | 'length' | 'abort' | 'error' = 'stop';
+      let lastBackend: BackendKind = get().engineStatus.backend ?? 'wasm-cpu';
+      let finalRawContent = '';
+      let finalThinking = '';
+      let finalAnswer = '';
+      let thinkingEndedMs: number | null = null;
+      let effectiveBudgetForMetadata = settings.maxNewTokens;
+      let previousMessagesIncluded = 0;
+
+      for (let round = 0; round < maxRounds; round++) {
+        if (userAbortedGeneration) break;
+        const remainingBudget = Math.max(1, settings.maxNewTokens - totalGeneratedTokens);
+        if (remainingBudget <= 0) break;
+
+        let exactBuilt = buildPrompt({
+          currentUserMessage: userNode.rawContent,
+          historyOnActiveBranch: historyInputs,
+          systemPrompt: settings.systemPrompt,
+          toolsSystemPrompt: toolsSysPrompt,
+          modelId: targetModelId,
+          boris2PromptMode: settings.boris2PromptMode,
+          reasoningEnabled: settings.reasoningEnabled,
+          keepReasoning: settings.keepReasoning,
+          intermediateToolMessages,
+          multiTurnEnabled: settings.multiTurnEnabled,
+          multiTurnCount: settings.multiTurnCount,
+          maxNewTokens: remainingBudget,
+          countTokens: (s) => tokenCache.get(s) ?? Math.ceil(s.length / 3) + 16,
+        });
+
+        for (let iter = 0; iter < 64; iter++) {
+          const missing = new Set<string>();
+          exactBuilt = buildPrompt({
+            currentUserMessage: userNode.rawContent,
+            historyOnActiveBranch: historyInputs,
+            systemPrompt: settings.systemPrompt,
+            toolsSystemPrompt: toolsSysPrompt,
+            modelId: targetModelId,
+            boris2PromptMode: settings.boris2PromptMode,
+            reasoningEnabled: settings.reasoningEnabled,
+            keepReasoning: settings.keepReasoning,
+            intermediateToolMessages,
+            multiTurnEnabled: settings.multiTurnEnabled,
+            multiTurnCount: settings.multiTurnCount,
+            maxNewTokens: remainingBudget,
+            countTokens: (s) => {
+              const c = tokenCache.get(s);
+              if (c === undefined) missing.add(s);
+              return c ?? Math.ceil(s.length / 3) + 16;
+            },
+          });
+          if (missing.size === 0) break;
+          await Promise.all(Array.from(missing, (s) => warmCount(s)));
+        }
+
+        const promptIds = await encodeAsync(exactBuilt.serialized);
+        if (round === 0) {
+          firstRoundPromptTokens = promptIds.length;
+          previousMessagesIncluded = exactBuilt.messages.filter((m) => m.role !== 'system').length - 1;
+          if (slot === 'primary') {
+            let warning: string | null = null;
+            if (exactBuilt.currentMessageTruncated) {
+              warning = `Your message exceeded the ${manifest.contextLength}-token context window and was truncated.`;
+            } else if (exactBuilt.droppedHistoryMessages > 0) {
+              warning = `Dropped ${exactBuilt.droppedHistoryMessages} older message(s) to fit the ${manifest.contextLength}-token context window.`;
+            } else if (exactBuilt.templateMarkersNeutralized) {
+              warning = 'ChatML control markers in input were neutralized to protect prompt structure.';
+            }
+            if (warning) set({ liveWarning: warning });
+          }
+        }
+
+        const effectiveMaxNew = Math.max(
+          1,
+          Math.min(remainingBudget, manifest.contextLength - promptIds.length)
+        );
+        if (round === 0) effectiveBudgetForMetadata = effectiveMaxNew;
+        if (promptIds.length >= manifest.contextLength - 2) {
+          lastFinishReason = 'length';
+          break;
+        }
+
+        const useThinkParser = manifest.supportsChatML && settings.reasoningEnabled;
+        const roundParser = useThinkParser ? new ThinkingStreamParser() : null;
+        let roundPlainBuffer = '';
+        let roundGenCount = 0;
+        let rafPendingLocal = false;
+
+        const flushStreamUi = (tps: number) => {
+          lastTps = tps;
+          if (roundParser) {
+            const parsed = roundParser.current();
+            if (thinkingEndedMs === null && parsed.answer.length > 0 && parsed.thinking.length > 0) {
+              thinkingEndedMs = Date.now();
+            }
+            patchSlot(slot, {
+              rawContent: (exactBuilt.assistantOpeningPrefix || '') + parsed.raw,
+              thinking: parsed.thinking,
+              answer: parsed.answer,
+              steps: steps.length > 0 ? [...steps] : undefined,
+            });
+          } else {
+            patchSlot(slot, {
+              rawContent: (exactBuilt.assistantOpeningPrefix || '') + roundPlainBuffer,
+              thinking: '',
+              answer: roundPlainBuffer,
+              steps: steps.length > 0 ? [...steps] : undefined,
+            });
+          }
+          set({
+            liveTokensPerSec: tps,
+            liveContextUsed: promptIds.length + roundGenCount,
+            liveContextWindow: manifest.contextLength,
+          });
+        };
+
+        checkpointTimer = setInterval(() => {
+          flushStreamUi(lastTps);
+        }, 1200);
+
+        const genResult = await inferenceClient.generate(
+          {
+            promptIds,
+            maxNewTokens: effectiveMaxNew,
+            temperature: settings.temperature,
+            topP: settings.topP,
+            repetitionPenalty: settings.repetitionPenalty,
+            stopStrings: exactBuilt.stopStrings,
+            eosTokenId: manifest.architecture.eosTokenId,
+          },
+          (ev) => {
+            lastTps = ev.tokensPerSec;
+            roundGenCount += 1;
+            if (ev.textDelta) {
+              if (roundParser) roundParser.push(ev.textDelta);
+              else roundPlainBuffer += ev.textDelta;
+            }
+            if (!rafPendingLocal) {
+              rafPendingLocal = true;
+              const tps = ev.tokensPerSec;
+              requestAnimationFrame(() => {
+                rafPendingLocal = false;
+                flushStreamUi(tps);
+              });
+            }
+          }
+        );
+
+        if (checkpointTimer) {
+          clearInterval(checkpointTimer);
+          checkpointTimer = null;
+        }
+        await pendingDbPersist;
+
+        totalGeneratedTokens += genResult.generatedTokens;
+        totalMs += genResult.totalMs;
+        if (round === 0) firstRoundTtftMs = genResult.ttftMs;
+        lastBackend = genResult.backend;
+        lastFinishReason = genResult.finishReason;
+
+        const cleanRoundBody = genResult.cleanText || roundPlainBuffer;
+        const fullRoundRaw = (exactBuilt.assistantOpeningPrefix || '') + cleanRoundBody;
+
+        if (roundParser) {
+          const finalParsed = roundParser.finalize();
+          finalRawContent = fullRoundRaw;
+          finalThinking = finalParsed.thinking;
+          finalAnswer =
+            finalParsed.answer || (finalParsed.usedFallbackRaw ? finalParsed.raw : '');
+        } else {
+          finalRawContent = fullRoundRaw;
+          finalThinking = '';
+          finalAnswer = cleanRoundBody.trim();
+        }
+
+        // Check for tool calls if tools are enabled and not aborted
+        if (
+          enabledTools.length === 0 ||
+          genResult.finishReason === 'abort' ||
+          userAbortedGeneration
+        ) {
+          break;
+        }
+
+        const calls = parseToolCalls(fullRoundRaw);
+        if (calls.length === 0) {
+          break;
+        }
+
+        const roundToolOutputs: string[] = [];
+        let limitHit = false;
+        for (const call of calls) {
+          if (userAbortedGeneration) break;
+          if (
+            call.name === 'calculator' &&
+            steps.filter((s) => s.tool === 'calculator').length >= MAX_TOOL_CALCS
+          ) {
+            limitHit = true;
+            break;
+          }
+          if (
+            call.name === 'web_search' &&
+            steps.filter((s) => s.tool === 'search').length >= MAX_TOOL_SEARCHES
+          ) {
+            limitHit = true;
+            break;
+          }
+          if (
+            call.name !== 'calculator' &&
+            call.name !== 'web_search' &&
+            steps.filter((s) => s.tool !== 'calculator' && s.tool !== 'search').length >=
+              MAX_OTHER_TOOL_CALLS
+          ) {
+            limitHit = true;
+            break;
+          }
+
+          const pendingStep: ToolStep = {
+            tool: call.name === 'web_search' ? 'search' : call.name,
+            status: 'pending',
+            think: finalThinking,
+            query: call.name === 'web_search' ? String(call.arguments.query ?? '') : undefined,
+            expression:
+              call.name === 'calculator' ? String(call.arguments.expression ?? '') : undefined,
+            arguments: call.arguments,
+          };
+          const stepIdx = steps.length;
+          steps.push(pendingStep);
+          patchSlot(slot, { steps: [...steps], thinking: finalThinking, answer: '' });
+
+          const outcome = await executeToolCall(
+            call.name,
+            call.arguments,
+            enabledTools,
+            finalThinking
+          );
+          steps[stepIdx] = outcome.step;
+          roundToolOutputs.push(outcome.modelText);
+          patchSlot(slot, { steps: [...steps] });
+        }
+
+        if (limitHit || roundToolOutputs.length === 0 || userAbortedGeneration) {
+          break;
+        }
+        intermediateToolMessages.push({ role: 'assistant', content: fullRoundRaw });
+        for (const outText of roundToolOutputs) {
+          intermediateToolMessages.push({ role: 'tool', content: outText });
+        }
+      }
+
+      const finalStatus: ChatNode['status'] =
+        lastFinishReason === 'abort' || userAbortedGeneration
+          ? 'interrupted'
+          : lastFinishReason === 'error'
+            ? 'error'
+            : 'complete';
+
+      const thinkingDurationMs =
+        thinkingEndedMs !== null
+          ? Math.max(0, thinkingEndedMs - slotStartMs)
+          : finalThinking.trim()
+            ? totalMs
+            : undefined;
+
+      const avgTps = totalGeneratedTokens / Math.max(0.001, totalMs / 1000);
+      const metadata: AssistantMetadata = {
+        modelId: targetModelId,
+        modelName: manifest.displayName,
+        modelRepo: manifest.repo,
+        modelRevision: manifest.commit,
+        backend: lastBackend,
+        precision: 'float32',
         temperature: settings.temperature,
         topP: settings.topP,
         repetitionPenalty: settings.repetitionPenalty,
-        maxNewTokens: effectiveMaxNew,
-        promptTokens: genResult.promptTokens,
-        generatedTokens: genResult.generatedTokens,
-        tokensPerSec: genResult.tokensPerSec,
-        ttftMs: genResult.ttftMs,
-        totalMs: genResult.totalMs,
+        maxNewTokens: effectiveBudgetForMetadata,
+        promptTokens: firstRoundPromptTokens,
+        generatedTokens: totalGeneratedTokens,
+        tokensPerSec: Number.isFinite(avgTps) ? avgTps : lastTps,
+        ttftMs: firstRoundTtftMs,
+        totalMs,
         ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
-        finishReason: genResult.finishReason,
+        finishReason: lastFinishReason,
         multiTurnUsed: settings.multiTurnEnabled,
-        previousMessagesIncluded: exactBuilt.messages.filter((m) => m.role !== 'system').length - 1,
-      },
-    };
-
-    await saveNodeOnly(finalNode);
-    set((s) => ({
-      nodesById: s.nodesById[finalNode.id]
-        ? { ...s.nodesById, [finalNode.id]: finalNode }
-        : s.nodesById,
-      isGenerating: false,
-      activeStreamingNodeId: null,
-      thinkingStartTimeMs: null,
-      liveTokensPerSec: genResult.tokensPerSec,
-    }));
-  } catch (err) {
-    if (checkpointTimer) {
-      clearInterval(checkpointTimer);
-      checkpointTimer = null;
-    }
-    await pendingDbPersist;
-    const msg = err instanceof Error ? err.message : String(err);
-    const curNode = get().nodesById[asstNode.id];
-    if (curNode) {
-      const errNode: ChatNode = {
-        ...curNode,
-        status: 'error',
-        errorMessage: msg,
+        previousMessagesIncluded,
+        reasoningEnabled: manifest.isReasoningModel ? settings.reasoningEnabled : undefined,
+        promptMode: manifest.supportsChatML ? undefined : settings.boris2PromptMode,
       };
-      await saveNodeOnly(errNode);
-      set((s) => ({
-        nodesById: s.nodesById[errNode.id]
-          ? { ...s.nodesById, [errNode.id]: errNode }
-          : s.nodesById,
-        isGenerating: false,
-        activeStreamingNodeId: null,
-        thinkingStartTimeMs: null,
-        runtimeError: msg,
-      }));
-    } else {
+
+      patchSlot(
+        slot,
+        {
+          rawContent: finalRawContent,
+          thinking: finalThinking,
+          answer: finalAnswer,
+          steps: steps.length > 0 ? steps : undefined,
+          status: finalStatus,
+          metadata,
+        },
+        true
+      );
       set({
-        isGenerating: false,
-        activeStreamingNodeId: null,
-        thinkingStartTimeMs: null,
+        liveTokensPerSec: metadata.tokensPerSec,
+        liveContextUsed: firstRoundPromptTokens + totalGeneratedTokens,
+        liveContextWindow: manifest.contextLength,
       });
+    } catch (err) {
+      if (checkpointTimer) {
+        clearInterval(checkpointTimer);
+        checkpointTimer = null;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      patchSlot(slot, { status: 'error', errorMessage: msg }, true);
+      if (slot === 'primary') {
+        set({ runtimeError: msg });
+      }
+    } finally {
+      if (checkpointTimer) {
+        clearInterval(checkpointTimer);
+      }
+      await pendingDbPersist;
+    }
+  };
+
+  try {
+    // Primary model trajectory
+    await executeModelSlot(primaryModelId, 'primary');
+
+    // Sequential Side-by-Side Compare model trajectory (if selected & not aborted)
+    if (compareModelId && !userAbortedGeneration) {
+      await executeModelSlot(compareModelId, 'compare');
+      // Restore primary model in worker afterward if both are cached so next turn is fast
+      if (!userAbortedGeneration && get().cachedModels[primaryModelId]?.ready) {
+        try {
+          await ensureModelReadyInWorker(primaryModelId, set, get);
+        } catch {
+          // non-fatal
+        }
+      }
+    }
+
+    await pendingDbPersist;
+    const latest = get().nodesById[asstNode.id];
+    if (latest) {
+      await saveNodeOnly(latest);
     }
   } finally {
-    if (checkpointTimer) {
-      clearInterval(checkpointTimer);
-    }
-    rafPending = false;
-    activeParser = null;
-    activeAssistantNodeId = null;
-    if (get().activeStreamingNodeId === asstNode.id) {
-      set({
-        isGenerating: false,
-        activeStreamingNodeId: null,
-        thinkingStartTimeMs: null,
-      });
-    }
+    set({
+      isGenerating: false,
+      activeStreamingNodeId: null,
+      activeCompareStreamingNodeId: null,
+      thinkingStartTimeMs: null,
+      swarmProgress: null,
+      loadProgress: null,
+    });
+    // Generation finalized
   }
 }

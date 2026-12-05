@@ -2,10 +2,10 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { Trash2, X } from 'lucide-react';
+import { CheckCircle2, Download, Trash2, X } from 'lucide-react';
 import { useAppStore } from '../lib/store/app-store';
 import type { AccentId, FontSizeId, ThemeMode } from '../lib/chat/db';
-import { formatBytes } from '../lib/model/manifest';
+import { formatBytes, MODEL_LIST, type ModelId } from '../lib/model/manifest';
 
 export function SettingsModal() {
   const {
@@ -14,10 +14,13 @@ export function SettingsModal() {
     settings,
     updateSettings,
     resetSettings,
-    modelCached,
-    partialCacheBytes,
+    cachedModels,
     quotaInfo,
     engineStatus,
+    isDownloadingOrLoading,
+    selectActiveModel,
+    downloadAndStart,
+    loadCachedModel,
     clearModelCacheOnly,
     deleteAllUserData,
     exportAllJson,
@@ -80,6 +83,9 @@ export function SettingsModal() {
   }, [settingsOpen, closeSettings]);
 
   const isGreedy = settings.temperature === 0;
+  const anyModelCached = MODEL_LIST.some(
+    (m) => cachedModels[m.id]?.ready || (cachedModels[m.id]?.partialBytes ?? 0) > 0
+  );
 
   return (
     <AnimatePresence>
@@ -121,8 +127,263 @@ export function SettingsModal() {
             </div>
 
             <div className="flex-1 space-y-6 overflow-y-auto px-5 py-5 text-sm">
-              {/* Appearance */}
+              {/* Models & Comparison */}
               <section>
+                <h3 className="text-xs font-semibold text-[var(--text-muted)]">
+                  Models &amp; Side-by-Side Comparison
+                </h3>
+                <div className="mt-3 space-y-2.5">
+                  {MODEL_LIST.map((m) => {
+                    const c = cachedModels[m.id];
+                    const isActive = settings.activeModelId === m.id;
+                    const isLoaded =
+                      engineStatus.state === 'ready' && engineStatus.modelId === m.id;
+                    return (
+                      <div
+                        key={m.id}
+                        className={`rounded-lg border p-3 text-xs ${
+                          isActive
+                            ? 'border-[var(--accent)] bg-[var(--accent-soft)]/50'
+                            : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <div className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
+                              <span>{m.displayName}</span>
+                              {isLoaded && (
+                                <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-700 dark:text-emerald-300">
+                                  Loaded
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                              {m.paramLabel} · {formatBytes(m.totalDownloadBytes)}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            {!isActive && (
+                              <button
+                                type="button"
+                                disabled={isDownloadingOrLoading}
+                                onClick={() => void selectActiveModel(m.id)}
+                                className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] disabled:opacity-40"
+                              >
+                                Use
+                              </button>
+                            )}
+                            {c?.ready ? (
+                              <>
+                                {!isLoaded && isActive && (
+                                  <button
+                                    type="button"
+                                    disabled={isDownloadingOrLoading}
+                                    onClick={() => void loadCachedModel('auto', m.id)}
+                                    className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)]"
+                                  >
+                                    Load
+                                  </button>
+                                )}
+                                <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
+                                  <CheckCircle2 className="h-3.5 w-3.5" />
+                                  <span>Cached</span>
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void clearModelCacheOnly(m.id).then(() =>
+                                      setCacheNotice(`Cleared ${m.displayName} OPFS cache.`)
+                                    )
+                                  }
+                                  aria-label={`Clear ${m.displayName} cache`}
+                                  className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-muted)] hover:text-red-600"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={isDownloadingOrLoading}
+                                onClick={() => void downloadAndStart('auto', m.id)}
+                                className="inline-flex items-center gap-1 rounded bg-[var(--accent)] px-2.5 py-1 font-medium text-[var(--accent-fg)] hover:bg-[var(--accent-hover)] disabled:opacity-40"
+                              >
+                                <Download className="h-3 w-3" />
+                                <span>Download</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  <div className="flex items-center justify-between gap-4 pt-1">
+                    <label htmlFor="compare-select" className="text-[var(--text-primary)]">
+                      Compare side-by-side with
+                    </label>
+                    <select
+                      id="compare-select"
+                      value={settings.compareModelId ?? ''}
+                      onChange={(e) =>
+                        void updateSettings({
+                          compareModelId: (e.target.value || null) as ModelId | null,
+                        })
+                      }
+                      className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                    >
+                      <option value="">Disabled</option>
+                      {MODEL_LIST.filter((m) => m.id !== settings.activeModelId).map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.displayName}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-4">
+                    <span className="text-[var(--text-primary)]">Boris-2 prompt mode</span>
+                    <div className="flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
+                      {(
+                        [
+                          ['qa', 'Q&A'],
+                          ['completion', 'Continuation'],
+                        ] as const
+                      ).map(([mode, label]) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          aria-pressed={settings.boris2PromptMode === mode}
+                          onClick={() => void updateSettings({ boris2PromptMode: mode })}
+                          className={`min-h-8 rounded-md px-2.5 text-xs font-medium whitespace-nowrap ${
+                            settings.boris2PromptMode === mode
+                              ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              {/* Reasoning & Tools */}
+              <section className="border-t border-[var(--border-subtle)] pt-5">
+                <h3 className="text-xs font-semibold text-[var(--text-muted)]">
+                  Reasoning &amp; Tools
+                </h3>
+                <div className="mt-3 space-y-2.5">
+                  <label className="flex items-center justify-between gap-4">
+                    <span className="text-[var(--text-primary)]">Enable reasoning (&lt;think&gt;)</span>
+                    <input
+                      type="checkbox"
+                      checked={settings.reasoningEnabled}
+                      onChange={(e) =>
+                        void updateSettings({ reasoningEnabled: e.target.checked })
+                      }
+                      className="h-4 w-4 accent-[var(--accent)]"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-4">
+                    <span className="text-[var(--text-primary)]">Keep reasoning in history</span>
+                    <input
+                      type="checkbox"
+                      checked={settings.keepReasoning}
+                      onChange={(e) =>
+                        void updateSettings({ keepReasoning: e.target.checked })
+                      }
+                      className="h-4 w-4 accent-[var(--accent)]"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-4">
+                    <span className="text-[var(--text-primary)]">Expand thinking by default</span>
+                    <input
+                      type="checkbox"
+                      checked={settings.expandThinkingByDefault}
+                      onChange={(e) =>
+                        void updateSettings({ expandThinkingByDefault: e.target.checked })
+                      }
+                      className="h-4 w-4 accent-[var(--accent)]"
+                    />
+                  </label>
+
+                  <div className="grid grid-cols-2 gap-2 pt-2 text-xs">
+                    {(
+                      [
+                        { key: 'toolSearch', label: 'Web search', val: settings.toolSearch },
+                        { key: 'toolCalculator', label: 'Calculator (local)', val: settings.toolCalculator },
+                        { key: 'toolWebPage', label: 'Read web pages', val: settings.toolWebPage },
+                        { key: 'toolClock', label: 'Clock / timezone (local)', val: settings.toolClock },
+                        { key: 'toolWeather', label: 'Weather forecast', val: settings.toolWeather },
+                      ] as const
+                    ).map((tool) => (
+                      <label
+                        key={tool.key}
+                        className="flex items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-2"
+                      >
+                        <span className="text-[var(--text-primary)]">{tool.label}</span>
+                        <input
+                          type="checkbox"
+                          checked={tool.val}
+                          onChange={(e) =>
+                            void updateSettings({ [tool.key]: e.target.checked })
+                          }
+                          className="h-3.5 w-3.5 accent-[var(--accent)]"
+                        />
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              </section>
+
+              {/* Agent Swarm */}
+              <section className="border-t border-[var(--border-subtle)] pt-5">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-semibold text-[var(--text-muted)]">
+                    Agent Swarm Mode
+                  </h3>
+                  <input
+                    type="checkbox"
+                    aria-label="Enable Agent Swarm"
+                    checked={settings.agentMode}
+                    onChange={(e) => void updateSettings({ agentMode: e.target.checked })}
+                    className="h-4 w-4 accent-[var(--accent)]"
+                  />
+                </div>
+                <p className="mt-1.5 text-xs leading-relaxed text-[var(--text-secondary)]">
+                  Generates multiple candidate trajectories, routes tool decisions, deduplicates
+                  answers, and runs bidirectional model judgment to pick the strongest reply.
+                </p>
+                <div className="mt-3">
+                  <label
+                    htmlFor="swarm-count"
+                    className="flex items-center justify-between text-xs text-[var(--text-primary)]"
+                  >
+                    <span>Swarm candidates</span>
+                    <span className="font-mono tabular-nums text-[var(--text-muted)]">
+                      {settings.agentInstances}
+                    </span>
+                  </label>
+                  <input
+                    id="swarm-count"
+                    type="range"
+                    min={2}
+                    max={16}
+                    step={1}
+                    disabled={!settings.agentMode}
+                    value={settings.agentInstances}
+                    onChange={(e) =>
+                      void updateSettings({ agentInstances: parseInt(e.target.value, 10) })
+                    }
+                    className="mt-1.5 w-full accent-[var(--accent)] disabled:opacity-40"
+                  />
+                </div>
+              </section>
+
+              {/* Appearance */}
+              <section className="border-t border-[var(--border-subtle)] pt-5">
                 <h3 className="text-xs font-semibold text-[var(--text-muted)]">
                   Appearance
                 </h3>
@@ -196,313 +457,299 @@ export function SettingsModal() {
                 </div>
               </section>
 
-          {/* Generation */}
-          <section className="border-t border-[var(--border-subtle)] pt-5">
-            <h3 className="text-xs font-semibold text-[var(--text-muted)]">
-              Generation (FP32)
-            </h3>
-            <div className="mt-3 space-y-4">
-              <div>
-                <label
-                  htmlFor="sys-prompt"
-                  className="block text-sm text-[var(--text-primary)]"
-                >
-                  System prompt (optional)
-                </label>
-                <textarea
-                  id="sys-prompt"
-                  rows={2}
-                  value={settings.systemPrompt}
-                  onChange={(e) => void updateSettings({ systemPrompt: e.target.value })}
-                  placeholder="Leave blank for default Boris-2-Think Q&A behavior…"
-                  className="mt-1.5 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-4">
-                <div>
-                  <label
-                    htmlFor="temp-input"
-                    className="flex items-center justify-between text-xs text-[var(--text-primary)]"
-                  >
-                    <span>Temperature</span>
-                    <span className="font-mono tabular-nums text-[var(--text-muted)]">
-                      {settings.temperature === 0 ? '0 (greedy)' : settings.temperature.toFixed(2)}
-                    </span>
-                  </label>
-                  <input
-                    id="temp-input"
-                    type="range"
-                    min={0}
-                    max={1.2}
-                    step={0.05}
-                    value={settings.temperature}
-                    onChange={(e) =>
-                      void updateSettings({ temperature: parseFloat(e.target.value) })
-                    }
-                    className="mt-1.5 w-full accent-[var(--accent)]"
-                  />
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="topp-input"
-                    className={`flex items-center justify-between text-xs ${
-                      isGreedy ? 'text-[var(--text-muted)]' : 'text-[var(--text-primary)]'
-                    }`}
-                  >
-                    <span>Top-p</span>
-                    <span className="font-mono tabular-nums">
-                      {isGreedy ? 'Disabled (greedy)' : settings.topP.toFixed(2)}
-                    </span>
-                  </label>
-                  <input
-                    id="topp-input"
-                    type="range"
-                    min={0.1}
-                    max={1.0}
-                    step={0.05}
-                    disabled={isGreedy}
-                    value={settings.topP}
-                    onChange={(e) =>
-                      void updateSettings({ topP: parseFloat(e.target.value) })
-                    }
-                    className="mt-1.5 w-full accent-[var(--accent)] disabled:opacity-40"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <div>
-                  <label
-                    htmlFor="rep-penalty-input"
-                    className="flex items-center justify-between text-xs text-[var(--text-primary)]"
-                  >
-                    <span>Repetition penalty</span>
-                    <span className="font-mono tabular-nums text-[var(--text-muted)]">
-                      {settings.repetitionPenalty <= 1.0
-                        ? '1.00 (off)'
-                        : settings.repetitionPenalty.toFixed(2)}
-                    </span>
-                  </label>
-                  <input
-                    id="rep-penalty-input"
-                    type="range"
-                    min={1.0}
-                    max={1.5}
-                    step={0.05}
-                    value={settings.repetitionPenalty}
-                    onChange={(e) =>
-                      void updateSettings({ repetitionPenalty: parseFloat(e.target.value) })
-                    }
-                    className="mt-1.5 w-full accent-[var(--accent)]"
-                  />
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="max-tokens-input"
-                    className="flex items-center justify-between text-xs text-[var(--text-primary)]"
-                  >
-                    <span>Max new tokens</span>
-                    <span className="font-mono tabular-nums text-[var(--text-muted)]">
-                      {settings.maxNewTokens}
-                    </span>
-                  </label>
-                  <input
-                    id="max-tokens-input"
-                    type="range"
-                    min={64}
-                    max={1024}
-                    step={32}
-                    value={settings.maxNewTokens}
-                    onChange={(e) =>
-                      void updateSettings({ maxNewTokens: parseInt(e.target.value, 10) })
-                    }
-                    className="mt-1.5 w-full accent-[var(--accent)]"
-                  />
-                </div>
-              </div>
-
-              <label className="flex items-center justify-between gap-4">
-                <span className="text-sm text-[var(--text-primary)]">
-                  Expand thinking by default
-                </span>
-                <input
-                  type="checkbox"
-                  checked={settings.expandThinkingByDefault}
-                  onChange={(e) =>
-                    void updateSettings({ expandThinkingByDefault: e.target.checked })
-                  }
-                  className="h-4 w-4 accent-[var(--accent)]"
-                />
-              </label>
-            </div>
-          </section>
-
-          {/* Experimental Multi-Turn */}
-          <section className="border-t border-[var(--border-subtle)] pt-5">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
+              {/* Generation */}
+              <section className="border-t border-[var(--border-subtle)] pt-5">
                 <h3 className="text-xs font-semibold text-[var(--text-muted)]">
-                  Multi-turn context
+                  Generation (FP32)
                 </h3>
-                <span className="text-[11px] font-medium text-amber-700 dark:text-amber-400">
-                  Experimental
-                </span>
-              </div>
-              <input
-                type="checkbox"
-                aria-label="Enable experimental multi-turn context"
-                checked={settings.multiTurnEnabled}
-                onChange={(e) =>
-                  void updateSettings({ multiTurnEnabled: e.target.checked })
-                }
-                className="h-4 w-4 accent-[var(--accent)]"
-              />
-            </div>
-
-            <p className="mt-1.5 text-xs leading-relaxed text-[var(--text-secondary)]">
-              Allows Null AI to include previous messages when answering. Boris-2-Think was
-              primarily trained for single-turn questions, so additional context may reduce answer
-              quality.
-            </p>
-
-            <div className="mt-3 flex items-center justify-between gap-4">
-              <label
-                htmlFor="multiturn-count"
-                className={`text-sm ${
-                  settings.multiTurnEnabled
-                    ? 'text-[var(--text-primary)]'
-                    : 'text-[var(--text-muted)]'
-                }`}
-              >
-                Previous messages to include
-              </label>
-              <input
-                id="multiturn-count"
-                type="number"
-                min={1}
-                max={20}
-                disabled={!settings.multiTurnEnabled}
-                value={multiTurnDraft ?? String(settings.multiTurnCount)}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  setMultiTurnDraft(val);
-                  const parsed = Number.parseInt(val, 10);
-                  if (!Number.isNaN(parsed) && parsed >= 1 && parsed <= 20) {
-                    void updateSettings({ multiTurnCount: parsed });
-                  }
-                }}
-                onBlur={() => {
-                  const currentText = multiTurnDraft ?? String(settings.multiTurnCount);
-                  const parsed = Number.parseInt(currentText, 10);
-                  const clamped = Number.isNaN(parsed) ? 1 : Math.max(1, Math.min(20, parsed));
-                  setMultiTurnDraft(null);
-                  if (clamped !== settings.multiTurnCount) {
-                    void updateSettings({ multiTurnCount: clamped });
-                  }
-                }}
-                className="w-20 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-right font-mono text-sm tabular-nums text-[var(--text-primary)] disabled:opacity-40"
-              />
-            </div>
-          </section>
-
-          {/* Storage & Data */}
-          <section className="border-t border-[var(--border-subtle)] pt-5">
-            <h3 className="text-xs font-semibold text-[var(--text-muted)]">
-              Local storage &amp; data
-            </h3>
-            <p className="mt-1.5 text-xs text-[var(--text-secondary)]">
-              Backend: {engineStatus.backend ?? 'Not loaded'} · Cache:{' '}
-              {modelCached ? 'Verified in OPFS' : 'Not downloaded'}
-              {quotaInfo?.supported ? ` · ${formatBytes(quotaInfo.usageBytes)} used` : ''}
-            </p>
-            {cacheNotice && (
-              <p role="status" className="mt-1.5 text-xs text-[var(--text-muted)]">
-                {cacheNotice}
-              </p>
-            )}
-
-            <div className="mt-3 flex flex-wrap gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  const json = exportAllJson();
-                  const blob = new Blob([json], { type: 'application/json' });
-                  const url = URL.createObjectURL(blob);
-                  const a = document.createElement('a');
-                  a.href = url;
-                  a.download = `null-ai-backup-${new Date().toISOString().slice(0, 10)}.json`;
-                  a.click();
-                  URL.revokeObjectURL(url);
-                }}
-                className="min-h-9 rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
-              >
-                Export JSON backup
-              </button>
-
-              <button
-                type="button"
-                disabled={!modelCached && partialCacheBytes === 0}
-                onClick={() => {
-                  void clearModelCacheOnly().then(() => setCacheNotice('Model cache cleared.'));
-                }}
-                className="min-h-9 rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
-              >
-                Clear model cache
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  void resetSettings();
-                  setCacheNotice('Settings reset to defaults.');
-                }}
-                className="min-h-9 rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
-              >
-                Reset settings
-              </button>
-
-              {!confirmDeleteAll ? (
-                <button
-                  type="button"
-                  onClick={() => setConfirmDeleteAll(true)}
-                  className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-red-300 px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-500 dark:border-red-900/60 dark:text-red-400 dark:hover:bg-red-950/40"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  <span>Delete all data</span>
-                </button>
-              ) : (
-                <div className="flex w-full items-center justify-between gap-3 rounded-lg border border-red-300 bg-red-50 p-2.5 text-xs dark:border-red-900/60 dark:bg-red-950/40">
-                  <span className="text-red-900 dark:text-red-200">
-                    Delete all chats, settings, and cached weights?
-                  </span>
-                  <div className="flex shrink-0 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setConfirmDeleteAll(false)}
-                      className="min-h-8 rounded px-2.5 py-1 text-[var(--text-secondary)] hover:bg-white/60 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)] dark:hover:bg-black/30"
+                <div className="mt-3 space-y-4">
+                  <div>
+                    <label
+                      htmlFor="sys-prompt"
+                      className="block text-sm text-[var(--text-primary)]"
                     >
-                      Cancel
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setConfirmDeleteAll(false);
-                        void deleteAllUserData();
-                        setSettingsOpen(false);
-                      }}
-                      className="min-h-8 rounded bg-red-600 px-2.5 py-1 font-medium text-white hover:bg-red-700 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-red-500"
-                    >
-                      Confirm delete
-                    </button>
+                      System prompt (optional)
+                    </label>
+                    <textarea
+                      id="sys-prompt"
+                      rows={2}
+                      value={settings.systemPrompt}
+                      onChange={(e) => void updateSettings({ systemPrompt: e.target.value })}
+                      placeholder="Leave blank for default behavior…"
+                      className="mt-1.5 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-4">
+                    <div>
+                      <label
+                        htmlFor="temp-input"
+                        className="flex items-center justify-between text-xs text-[var(--text-primary)]"
+                      >
+                        <span>Temperature</span>
+                        <span className="font-mono tabular-nums text-[var(--text-muted)]">
+                          {settings.temperature === 0
+                            ? '0 (greedy)'
+                            : settings.temperature.toFixed(2)}
+                        </span>
+                      </label>
+                      <input
+                        id="temp-input"
+                        type="range"
+                        min={0}
+                        max={1.5}
+                        step={0.05}
+                        value={settings.temperature}
+                        onChange={(e) =>
+                          void updateSettings({ temperature: parseFloat(e.target.value) })
+                        }
+                        className="mt-1.5 w-full accent-[var(--accent)]"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="topp-input"
+                        className={`flex items-center justify-between text-xs ${
+                          isGreedy ? 'text-[var(--text-muted)]' : 'text-[var(--text-primary)]'
+                        }`}
+                      >
+                        <span>Top-p</span>
+                        <span className="font-mono tabular-nums">
+                          {isGreedy ? 'Disabled (greedy)' : settings.topP.toFixed(2)}
+                        </span>
+                      </label>
+                      <input
+                        id="topp-input"
+                        type="range"
+                        min={0.1}
+                        max={1.0}
+                        step={0.05}
+                        disabled={isGreedy}
+                        value={settings.topP}
+                        onChange={(e) =>
+                          void updateSettings({ topP: parseFloat(e.target.value) })
+                        }
+                        className="mt-1.5 w-full accent-[var(--accent)] disabled:opacity-40"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <div>
+                      <label
+                        htmlFor="rep-penalty-input"
+                        className="flex items-center justify-between text-xs text-[var(--text-primary)]"
+                      >
+                        <span>Repetition penalty</span>
+                        <span className="font-mono tabular-nums text-[var(--text-muted)]">
+                          {settings.repetitionPenalty <= 1.0
+                            ? '1.00 (off)'
+                            : settings.repetitionPenalty.toFixed(2)}
+                        </span>
+                      </label>
+                      <input
+                        id="rep-penalty-input"
+                        type="range"
+                        min={1.0}
+                        max={1.5}
+                        step={0.05}
+                        value={settings.repetitionPenalty}
+                        onChange={(e) =>
+                          void updateSettings({
+                            repetitionPenalty: parseFloat(e.target.value),
+                          })
+                        }
+                        className="mt-1.5 w-full accent-[var(--accent)]"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="max-tokens-input"
+                        className="flex items-center justify-between text-xs text-[var(--text-primary)]"
+                      >
+                        <span>Max new tokens</span>
+                        <span className="font-mono tabular-nums text-[var(--text-muted)]">
+                          {settings.maxNewTokens}
+                        </span>
+                      </label>
+                      <input
+                        id="max-tokens-input"
+                        type="range"
+                        min={64}
+                        max={1536}
+                        step={32}
+                        value={settings.maxNewTokens}
+                        onChange={(e) =>
+                          void updateSettings({ maxNewTokens: parseInt(e.target.value, 10) })
+                        }
+                        className="mt-1.5 w-full accent-[var(--accent)]"
+                      />
+                    </div>
                   </div>
                 </div>
-              )}
+              </section>
+
+              {/* Multi-Turn */}
+              <section className="border-t border-[var(--border-subtle)] pt-5">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-xs font-semibold text-[var(--text-muted)]">
+                      Multi-turn context
+                    </h3>
+                  </div>
+                  <input
+                    type="checkbox"
+                    aria-label="Enable multi-turn context"
+                    checked={settings.multiTurnEnabled}
+                    onChange={(e) =>
+                      void updateSettings({ multiTurnEnabled: e.target.checked })
+                    }
+                    className="h-4 w-4 accent-[var(--accent)]"
+                  />
+                </div>
+
+                <p className="mt-1.5 text-xs leading-relaxed text-[var(--text-secondary)]">
+                  Includes prior turns on the active branch up to the 2048-token context window.
+                </p>
+
+                <div className="mt-3 flex items-center justify-between gap-4">
+                  <label
+                    htmlFor="multiturn-count"
+                    className={`text-sm ${
+                      settings.multiTurnEnabled
+                        ? 'text-[var(--text-primary)]'
+                        : 'text-[var(--text-muted)]'
+                    }`}
+                  >
+                    Previous messages to include
+                  </label>
+                  <input
+                    id="multiturn-count"
+                    type="number"
+                    min={1}
+                    max={20}
+                    disabled={!settings.multiTurnEnabled}
+                    value={multiTurnDraft ?? String(settings.multiTurnCount)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setMultiTurnDraft(val);
+                      const parsed = Number.parseInt(val, 10);
+                      if (!Number.isNaN(parsed) && parsed >= 1 && parsed <= 20) {
+                        void updateSettings({ multiTurnCount: parsed });
+                      }
+                    }}
+                    onBlur={() => {
+                      const currentText = multiTurnDraft ?? String(settings.multiTurnCount);
+                      const parsed = Number.parseInt(currentText, 10);
+                      const clamped = Number.isNaN(parsed) ? 1 : Math.max(1, Math.min(20, parsed));
+                      setMultiTurnDraft(null);
+                      if (clamped !== settings.multiTurnCount) {
+                        void updateSettings({ multiTurnCount: clamped });
+                      }
+                    }}
+                    className="w-20 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-right font-mono text-sm tabular-nums text-[var(--text-primary)] disabled:opacity-40"
+                  />
+                </div>
+              </section>
+
+              {/* Storage & Data */}
+              <section className="border-t border-[var(--border-subtle)] pt-5">
+                <h3 className="text-xs font-semibold text-[var(--text-muted)]">
+                  Local storage &amp; data
+                </h3>
+                <p className="mt-1.5 text-xs text-[var(--text-secondary)]">
+                  Backend: {engineStatus.backend ?? 'Not loaded'}
+                  {quotaInfo?.supported ? ` · ${formatBytes(quotaInfo.usageBytes)} OPFS used` : ''}
+                </p>
+                {cacheNotice && (
+                  <p role="status" className="mt-1.5 text-xs text-[var(--text-muted)]">
+                    {cacheNotice}
+                  </p>
+                )}
+
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const json = exportAllJson();
+                      const blob = new Blob([json], { type: 'application/json' });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `null-ai-backup-${new Date().toISOString().slice(0, 10)}.json`;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                    }}
+                    className="min-h-9 rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
+                  >
+                    Export JSON backup
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={!anyModelCached}
+                    onClick={() => {
+                      void clearModelCacheOnly().then(() =>
+                        setCacheNotice('All model caches cleared.')
+                      );
+                    }}
+                    className="min-h-9 rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
+                  >
+                    Clear all model caches
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void resetSettings();
+                      setCacheNotice('Settings reset to defaults.');
+                    }}
+                    className="min-h-9 rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
+                  >
+                    Reset settings
+                  </button>
+
+                  {!confirmDeleteAll ? (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteAll(true)}
+                      className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-red-300 px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-500 dark:border-red-900/60 dark:text-red-400 dark:hover:bg-red-950/40"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>Delete all data</span>
+                    </button>
+                  ) : (
+                    <div className="flex w-full items-center justify-between gap-3 rounded-lg border border-red-300 bg-red-50 p-2.5 text-xs dark:border-red-900/60 dark:bg-red-950/40">
+                      <span className="text-red-900 dark:text-red-200">
+                        Delete all chats, settings, and cached weights?
+                      </span>
+                      <div className="flex shrink-0 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteAll(false)}
+                          className="min-h-8 rounded px-2.5 py-1 text-[var(--text-secondary)] hover:bg-white/60 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent)] dark:hover:bg-black/30"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setConfirmDeleteAll(false);
+                            void deleteAllUserData();
+                            setSettingsOpen(false);
+                          }}
+                          className="min-h-8 rounded bg-red-600 px-2.5 py-1 font-medium text-white hover:bg-red-700 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-red-500"
+                        >
+                          Confirm delete
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </section>
             </div>
-          </section>
-        </div>
           </motion.div>
         </motion.div>
       )}

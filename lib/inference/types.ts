@@ -1,3 +1,5 @@
+import type { ModelId } from '../model/manifest';
+
 export type BackendKind = 'webgpu' | 'wasm-cpu';
 export type PrecisionKind = 'float32';
 
@@ -19,6 +21,12 @@ export interface GenerateRequest {
   repetitionPenalty?: number;
   stopStrings: string[];
   eosTokenId: number;
+}
+
+export interface ScoreOptionsRequest {
+  promptIds: number[];
+  optionTokenIds: number[];
+  temperature?: number;
 }
 
 export interface TokenEvent {
@@ -43,6 +51,7 @@ export interface GenerationResult {
   tokensPerSec: number;
   backend: BackendKind;
   precision: PrecisionKind;
+  modelId?: ModelId;
 }
 
 export interface AdapterDetails {
@@ -57,6 +66,7 @@ export interface AdapterDetails {
 
 export interface EngineStatus {
   state: 'uninitialized' | 'loading' | 'ready' | 'generating' | 'error';
+  modelId?: ModelId | null;
   backend: BackendKind | null;
   precision: PrecisionKind;
   kvCacheEnabled: boolean;
@@ -68,6 +78,7 @@ export interface EngineStatus {
 export interface InferenceEngine {
   load(onProgress: (p: LoadProgress) => void, signal?: AbortSignal): Promise<void>;
   generate(req: GenerateRequest, onToken: (t: TokenEvent) => void): Promise<GenerationResult>;
+  scoreOptions?(req: ScoreOptionsRequest): Promise<number[]>;
   abort(): void;
   unload(): Promise<void>;
   getStatus(): EngineStatus;

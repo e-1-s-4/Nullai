@@ -1,3 +1,5 @@
+export type ModelId = 'boris-2-think' | 'boris-2';
+
 export interface ModelFileSpec {
   id: 'weights' | 'tokenizer' | 'config' | 'tokenizerConfig' | 'generationConfig';
   path: string;
@@ -33,8 +35,13 @@ export interface Boris2ArchitectureConfig {
 }
 
 export interface ModelManifest {
-  id: string;
+  id: ModelId;
   displayName: string;
+  shortName: string;
+  paramLabel: string;
+  description: string;
+  isReasoningModel: boolean;
+  supportsChatML: boolean;
   repo: string;
   commit: string;
   license: string;
@@ -58,18 +65,43 @@ export interface ModelManifest {
   };
 }
 
-const HF_REPO = 'opencerebral/Boris-2-Think';
-const HF_COMMIT = '4342d623a1c00fa62fbe86ced96cf384c2b4c876';
+const SHARED_ARCHITECTURE: Boris2ArchitectureConfig = {
+  modelType: 'boris2',
+  vocabSize: 32768,
+  hiddenSize: 512,
+  intermediateSize: 1664,
+  numHiddenLayers: 31,
+  numAttentionHeads: 8,
+  numKeyValueHeads: 8,
+  headDim: 64,
+  rmsNormEps: 1e-5,
+  ropeTheta: 10000.0,
+  maxPositionEmbeddings: 2048,
+  canonKernel: 3,
+  ngramInsertAfter: 2,
+  ngramRank: 64,
+  ngramRows: 234376,
+  ngramOovRow: 0,
+  ngramBigramEntries: 210938,
+  ngramTrigramEntries: 23437,
+  eosResetsContext: true,
+  eosTokenId: 0,
+  padTokenId: 0,
+  tieWordEmbeddings: true,
+};
 
-function hfResolveUrl(filename: string): string {
-  return `https://huggingface.co/${HF_REPO}/resolve/${HF_COMMIT}/${filename}`;
+function hfResolveUrl(repo: string, commit: string, filename: string): string {
+  return `https://huggingface.co/${repo}/resolve/${commit}/${filename}`;
 }
 
-const FILES: ModelFileSpec[] = [
+const BORIS2_THINK_REPO = 'opencerebral/Boris-2-Think';
+const BORIS2_THINK_COMMIT = '4342d623a1c00fa62fbe86ced96cf384c2b4c876';
+
+const BORIS2_THINK_FILES: ModelFileSpec[] = [
   {
     id: 'weights',
     path: 'model.safetensors',
-    url: hfResolveUrl('model.safetensors'),
+    url: hfResolveUrl(BORIS2_THINK_REPO, BORIS2_THINK_COMMIT, 'model.safetensors'),
     sizeBytes: 578_671_072,
     sha256: 'cef4c0e17e5d5d3aca1db7498992887984cab4e366a757509d1ea8bdeb088a4f',
     requiredForInference: true,
@@ -77,7 +109,7 @@ const FILES: ModelFileSpec[] = [
   {
     id: 'tokenizer',
     path: 'tokenizer.json',
-    url: hfResolveUrl('tokenizer.json'),
+    url: hfResolveUrl(BORIS2_THINK_REPO, BORIS2_THINK_COMMIT, 'tokenizer.json'),
     sizeBytes: 2_323_682,
     sha256: '161294df90a5bc7449ca9e040bfa1928f5f6a8b4021bf6f042efeada5fc3591b',
     requiredForInference: true,
@@ -85,7 +117,7 @@ const FILES: ModelFileSpec[] = [
   {
     id: 'config',
     path: 'config.json',
-    url: hfResolveUrl('config.json'),
+    url: hfResolveUrl(BORIS2_THINK_REPO, BORIS2_THINK_COMMIT, 'config.json'),
     sizeBytes: 828,
     sha256: '2f5a564dfc962d84e0eba44e2cd39858d5723d1037406df0be7ed09f4b626211',
     requiredForInference: true,
@@ -93,7 +125,7 @@ const FILES: ModelFileSpec[] = [
   {
     id: 'tokenizerConfig',
     path: 'tokenizer_config.json',
-    url: hfResolveUrl('tokenizer_config.json'),
+    url: hfResolveUrl(BORIS2_THINK_REPO, BORIS2_THINK_COMMIT, 'tokenizer_config.json'),
     sizeBytes: 382,
     sha256: '28d766252487e4967c7516480d5b815e8d36aecf6fede2bc27e8edf4a38529a3',
     requiredForInference: false,
@@ -101,7 +133,7 @@ const FILES: ModelFileSpec[] = [
   {
     id: 'generationConfig',
     path: 'generation_config.json',
-    url: hfResolveUrl('generation_config.json'),
+    url: hfResolveUrl(BORIS2_THINK_REPO, BORIS2_THINK_COMMIT, 'generation_config.json'),
     sizeBytes: 215,
     sha256: 'de921794d98098a8dfc912c654c73ad57d7f63ec701e847c2be1e8d5f2433eba',
     requiredForInference: false,
@@ -111,8 +143,13 @@ const FILES: ModelFileSpec[] = [
 export const BORIS2_THINK_MANIFEST: ModelManifest = {
   id: 'boris-2-think',
   displayName: 'Boris-2-Think',
-  repo: HF_REPO,
-  commit: HF_COMMIT,
+  shortName: 'Boris-2-Think',
+  paramLabel: '144M · Thinking',
+  description: 'ChatML instruct & step-by-step reasoning model (<think>…</think>).',
+  isReasoningModel: true,
+  supportsChatML: true,
+  repo: BORIS2_THINK_REPO,
+  commit: BORIS2_THINK_COMMIT,
   license: 'Apache-2.0',
   author: 'OpenCerebral',
   contextLength: 2048,
@@ -120,33 +157,13 @@ export const BORIS2_THINK_MANIFEST: ModelManifest = {
   stopStrings: ['<|im_end|>'],
   eosToken: '<|endoftext|>',
   dtype: 'float32',
-  files: FILES,
-  totalDownloadBytes: FILES.reduce((sum, f) => sum + f.sizeBytes, 0),
-  inferenceDownloadBytes: FILES.filter((f) => f.requiredForInference).reduce((sum, f) => sum + f.sizeBytes, 0),
-  architecture: {
-    modelType: 'boris2',
-    vocabSize: 32768,
-    hiddenSize: 512,
-    intermediateSize: 1664,
-    numHiddenLayers: 31,
-    numAttentionHeads: 8,
-    numKeyValueHeads: 8,
-    headDim: 64,
-    rmsNormEps: 1e-5,
-    ropeTheta: 10000.0,
-    maxPositionEmbeddings: 2048,
-    canonKernel: 3,
-    ngramInsertAfter: 2,
-    ngramRank: 64,
-    ngramRows: 234376,
-    ngramOovRow: 0,
-    ngramBigramEntries: 210938,
-    ngramTrigramEntries: 23437,
-    eosResetsContext: true,
-    eosTokenId: 0,
-    padTokenId: 0,
-    tieWordEmbeddings: true,
-  },
+  files: BORIS2_THINK_FILES,
+  totalDownloadBytes: BORIS2_THINK_FILES.reduce((sum, f) => sum + f.sizeBytes, 0),
+  inferenceDownloadBytes: BORIS2_THINK_FILES.filter((f) => f.requiredForInference).reduce(
+    (sum, f) => sum + f.sizeBytes,
+    0
+  ),
+  architecture: SHARED_ARCHITECTURE,
   promptFormat: {
     imStart: '<|im_start|>',
     imEnd: '<|im_end|>',
@@ -156,6 +173,98 @@ export const BORIS2_THINK_MANIFEST: ModelManifest = {
     priorAssistantTemplate: (answer: string) => `<think>\n</think>\n\nFinal answer: ${answer}`,
   },
 };
+
+const BORIS2_REPO = 'opencerebral/Boris-2';
+const BORIS2_COMMIT = '118661fe24f6234eaaad7b71324cfb146de46764';
+
+const BORIS2_FILES: ModelFileSpec[] = [
+  {
+    id: 'weights',
+    path: 'model.safetensors',
+    url: hfResolveUrl(BORIS2_REPO, BORIS2_COMMIT, 'model.safetensors'),
+    sizeBytes: 578_671_072,
+    sha256: '69204cf88e2fb1eb004b72f9c6d2dbbc9371d0cf674b0f0890361f8e47d4e4d6',
+    requiredForInference: true,
+  },
+  {
+    id: 'tokenizer',
+    path: 'tokenizer.json',
+    url: hfResolveUrl(BORIS2_REPO, BORIS2_COMMIT, 'tokenizer.json'),
+    sizeBytes: 2_323_682,
+    sha256: '161294df90a5bc7449ca9e040bfa1928f5f6a8b4021bf6f042efeada5fc3591b',
+    requiredForInference: true,
+  },
+  {
+    id: 'config',
+    path: 'config.json',
+    url: hfResolveUrl(BORIS2_REPO, BORIS2_COMMIT, 'config.json'),
+    sizeBytes: 828,
+    sha256: '2f5a564dfc962d84e0eba44e2cd39858d5723d1037406df0be7ed09f4b626211',
+    requiredForInference: true,
+  },
+  {
+    id: 'tokenizerConfig',
+    path: 'tokenizer_config.json',
+    url: hfResolveUrl(BORIS2_REPO, BORIS2_COMMIT, 'tokenizer_config.json'),
+    sizeBytes: 194,
+    sha256: 'b02ba3e9c9b655866177c6d4afc15ade0c5d72e02dff585d05988bae8e45995d',
+    requiredForInference: false,
+  },
+  {
+    id: 'generationConfig',
+    path: 'generation_config.json',
+    url: hfResolveUrl(BORIS2_REPO, BORIS2_COMMIT, 'generation_config.json'),
+    sizeBytes: 188,
+    sha256: '0145b8e6bc5cb4af40c0fbafffcb232b1e4929775bc2aa43e660e15fd6c99701',
+    requiredForInference: false,
+  },
+];
+
+export const BORIS2_MANIFEST: ModelManifest = {
+  id: 'boris-2',
+  displayName: 'Boris-2',
+  shortName: 'Boris-2',
+  paramLabel: '144M · Base',
+  description: 'Foundation pretrained language model for Q&A, completion, and comparison.',
+  isReasoningModel: false,
+  supportsChatML: false,
+  repo: BORIS2_REPO,
+  commit: BORIS2_COMMIT,
+  license: 'Apache-2.0',
+  author: 'OpenCerebral',
+  contextLength: 2048,
+  defaultMaxNewTokens: 512,
+  stopStrings: ['<|endoftext|>', '<|im_end|>'],
+  eosToken: '<|endoftext|>',
+  dtype: 'float32',
+  files: BORIS2_FILES,
+  totalDownloadBytes: BORIS2_FILES.reduce((sum, f) => sum + f.sizeBytes, 0),
+  inferenceDownloadBytes: BORIS2_FILES.filter((f) => f.requiredForInference).reduce(
+    (sum, f) => sum + f.sizeBytes,
+    0
+  ),
+  architecture: SHARED_ARCHITECTURE,
+  promptFormat: {
+    imStart: '',
+    imEnd: '',
+    roleSeparator: '\n',
+    turnSeparator: '\n\n',
+    supportsSystemRole: false,
+    priorAssistantTemplate: (answer: string) => answer,
+  },
+};
+
+export const MODEL_MANIFESTS: Record<ModelId, ModelManifest> = {
+  'boris-2-think': BORIS2_THINK_MANIFEST,
+  'boris-2': BORIS2_MANIFEST,
+};
+
+export const MODEL_LIST: ModelManifest[] = [BORIS2_THINK_MANIFEST, BORIS2_MANIFEST];
+
+export function getModelManifest(id?: string | null): ModelManifest {
+  if (id === 'boris-2') return BORIS2_MANIFEST;
+  return BORIS2_THINK_MANIFEST;
+}
 
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;

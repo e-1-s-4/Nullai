@@ -1,6 +1,6 @@
 /// <reference lib="webworker" />
 
-import { BORIS2_THINK_MANIFEST } from '../lib/model/manifest';
+import { getModelManifest, type ModelId } from '../lib/model/manifest';
 import { ensureModelDownloadedAndVerified } from '../lib/inference/downloader';
 import {
   clearOpfsModelCache,
@@ -30,7 +30,9 @@ import type {
 declare const self: DedicatedWorkerGlobalScope;
 
 let activeEngine: InferenceEngine | null = null;
+let loadedModelId: ModelId = 'boris-2-think';
 let tokenizer: Boris2Tokenizer | null = null;
+let tokenizerModelId: ModelId | null = null;
 let openSyncHandle: FileSystemSyncAccessHandle | null = null;
 let downloadAbortController: AbortController | null = null;
 let modelLockResolver: (() => void) | null = null;
@@ -60,21 +62,26 @@ function closeOpenSyncHandle(): void {
   }
 }
 
-async function openCachedSafetensorsAndTokenizer(): Promise<{
+async function ensureTokenizer(modelId: ModelId): Promise<Boris2Tokenizer> {
+  if (tokenizer && tokenizerModelId === modelId) {
+    return tokenizer;
+  }
+  const dir = await getModelOpfsDir(false, modelId);
+  const tokFh = await dir.getFileHandle('tokenizer.json', { create: false });
+  const tokFile = await tokFh.getFile();
+  const tokJson = JSON.parse(await tokFile.text()) as TokenizerJson;
+  tokenizer = new Boris2Tokenizer(tokJson);
+  tokenizerModelId = modelId;
+  return tokenizer;
+}
+
+async function openCachedSafetensorsAndTokenizer(modelId: ModelId): Promise<{
   sf: SafetensorsFile;
   tokenizer: Boris2Tokenizer;
 }> {
-  const dir = await getModelOpfsDir(false);
+  const dir = await getModelOpfsDir(false, modelId);
+  const tok = await ensureTokenizer(modelId);
 
-  // Load tokenizer.json (2.3 MB)
-  if (!tokenizer) {
-    const tokFh = await dir.getFileHandle('tokenizer.json', { create: false });
-    const tokFile = await tokFh.getFile();
-    const tokJson = JSON.parse(await tokFile.text()) as TokenizerJson;
-    tokenizer = new Boris2Tokenizer(tokJson);
-  }
-
-  // Close previous handle if reopening
   closeOpenSyncHandle();
 
   const weightsFh = await dir.getFileHandle('model.safetensors', { create: false });
@@ -90,7 +97,7 @@ async function openCachedSafetensorsAndTokenizer(): Promise<{
   const source = new OpfsSyncRandomAccessSource(openSyncHandle!);
   try {
     const sf = await SafetensorsFile.open(source);
-    return { sf, tokenizer };
+    return { sf, tokenizer: tok };
   } catch (err) {
     closeOpenSyncHandle();
     throw err;
@@ -98,7 +105,7 @@ async function openCachedSafetensorsAndTokenizer(): Promise<{
 }
 
 async function acquireTabLock(): Promise<boolean> {
-  if (modelLockResolver) return true; // already held by this worker
+  if (modelLockResolver) return true;
   if (typeof navigator === 'undefined' || !('locks' in navigator) || !navigator.locks) {
     return true;
   }
@@ -151,9 +158,12 @@ async function canUseWebGpu(): Promise<boolean> {
 
 async function initializeEngine(
   id: string,
+  modelId: ModelId,
   preferred: 'auto' | BackendKind,
   signal?: AbortSignal
 ): Promise<EngineStatus> {
+  const manifest = getModelManifest(modelId);
+  loadedModelId = manifest.id;
   preferredBackendSetting = preferred;
   wasWebGpuLost = false;
   if (signal?.aborted) {
@@ -170,18 +180,22 @@ async function initializeEngine(
 
   if (wantGpu) {
     try {
-      const gpuEngine = new Boris2WebGpuEngine(openCachedSafetensorsAndTokenizer, (reason) => {
-        wasWebGpuLost = true;
-        activeEngine = null;
-        currentBackend = null;
-        closeOpenSyncHandle();
-        post({
-          id: 'device-lost',
-          type: 'error',
-          code: 'DEVICE_LOST',
-          message: reason,
-        });
-      });
+      const gpuEngine = new Boris2WebGpuEngine(
+        () => openCachedSafetensorsAndTokenizer(manifest.id),
+        (reason) => {
+          wasWebGpuLost = true;
+          activeEngine = null;
+          currentBackend = null;
+          closeOpenSyncHandle();
+          post({
+            id: 'device-lost',
+            type: 'error',
+            code: 'DEVICE_LOST',
+            message: reason,
+          });
+        },
+        manifest
+      );
       await gpuEngine.load((progress) => post({ id, type: 'progress', progress }), signal);
       activeEngine = gpuEngine;
       currentBackend = 'webgpu';
@@ -191,12 +205,14 @@ async function initializeEngine(
       if (signal?.aborted || preferred === 'webgpu') {
         throw gpuErr;
       }
-      // Fall back to WASM/CPU if WebGPU fails during auto init
     }
   }
 
   try {
-    const cpuEngine = new Boris2CpuEngine(openCachedSafetensorsAndTokenizer);
+    const cpuEngine = new Boris2CpuEngine(
+      () => openCachedSafetensorsAndTokenizer(manifest.id),
+      manifest
+    );
     await cpuEngine.load((progress) => post({ id, type: 'progress', progress }), signal);
     activeEngine = cpuEngine;
     currentBackend = 'wasm-cpu';
@@ -242,8 +258,8 @@ async function runBrowserDiagnostics(
   if (!activeEngine || activeEngine.getStatus().state !== 'ready' || !tokenizer) {
     throw new Error('Model must be loaded before running diagnostics.');
   }
+  const manifest = getModelManifest(loadedModelId);
 
-  // 1. Tokenizer parity across all 220 cases
   let tokPassed = 0;
   for (const c of bundle.tokenizer_cases) {
     const actualIds = tokenizer.encode(c.text);
@@ -279,11 +295,8 @@ async function runBrowserDiagnostics(
     let kvCacheExact: boolean | null = null;
     let fullLogitsMaxAbsDiff: number | null = null;
 
-    const status = activeEngine.getStatus();
-
     if (activeEngine instanceof Boris2CpuEngine) {
       const ctx = activeEngine.getContext();
-      // For near_context_limit (>1000 tokens), verify last step teacher-forced + uncached vs cached on first 32 tokens to keep browser check responsive
       if (p.teacher_forced_ids.length <= 512) {
         const allLogits = forwardTeacherForcedAll(ctx, p.teacher_forced_ids);
         for (let pos = 0; pos < allLogits.length; pos++) {
@@ -294,7 +307,6 @@ async function runBrowserDiagnostics(
         }
         tfMeanAbsDiffSum /= Math.max(1, allLogits.length);
 
-        // Compare cached vs uncached on prompt prefix
         const uncachedLast = forwardUncachedLastLogits(ctx, p.prompt_ids);
         const cachedLogits = allLogits[p.prompt_ids.length - 1];
         let kvMax = 0;
@@ -304,7 +316,6 @@ async function runBrowserDiagnostics(
         }
         kvCacheExact = kvMax < 1e-4;
       } else {
-        // Long prompt: run batched cached prefill and verify final prompt position
         const cache = createCpuKvCache(ctx.cfg, p.prompt_ids.length);
         const lastPromptLogits = forwardPrefillBatch(
           ctx,
@@ -340,13 +351,12 @@ async function runBrowserDiagnostics(
         fullLogitsMaxAbsDiff = maxFull;
       }
     } else if (activeEngine instanceof Boris2WebGpuEngine) {
-      // WebGPU teacher-forced logits on first prompt_ids + generated_ids
       const seq = p.teacher_forced_ids;
       let docStart = 0;
       const checkAll = seq.length <= 512;
       const count = checkAll ? seq.length : 1;
       for (let t = 0; t < seq.length; t++) {
-        if (t === 0 || (BORIS2_THINK_MANIFEST.architecture.eosResetsContext && seq[t - 1] === 0)) {
+        if (t === 0 || (manifest.architecture.eosResetsContext && seq[t - 1] === 0)) {
           docStart = t;
         }
         const needLogits = checkAll || t === p.prompt_ids.length - 1;
@@ -358,7 +368,11 @@ async function runBrowserDiagnostics(
           tfMeanAbsDiffSum += d.meanAbsDiff;
           if (d.top1Match) tfTop1Matches++;
 
-          if (p.full_logits && t >= p.prompt_ids.length - 1 && t < p.prompt_ids.length - 1 + p.full_logits.steps) {
+          if (
+            p.full_logits &&
+            t >= p.prompt_ids.length - 1 &&
+            t < p.prompt_ids.length - 1 + p.full_logits.steps
+          ) {
             const stepIdx = t - (p.prompt_ids.length - 1);
             const refBase = p.full_logits.byte_offset / 4 + stepIdx * p.full_logits.vocab_size;
             let maxFull: number = fullLogitsMaxAbsDiff ?? 0;
@@ -374,15 +388,14 @@ async function runBrowserDiagnostics(
       kvCacheExact = null;
     }
 
-    // Free-running greedy generation (for long near_context_limit check up to ref length)
     const genRes = await activeEngine.generate(
       {
         promptIds: p.prompt_ids,
         maxNewTokens: p.generated_ids.length + 8,
         temperature: 0,
         topP: 1,
-        stopStrings: BORIS2_THINK_MANIFEST.stopStrings,
-        eosTokenId: BORIS2_THINK_MANIFEST.architecture.eosTokenId,
+        stopStrings: manifest.stopStrings,
+        eosTokenId: manifest.architecture.eosTokenId,
       },
       () => {}
     );
@@ -427,7 +440,6 @@ async function runBrowserDiagnostics(
     });
   }
 
-  // Stop, abort, and context-limit behavior checks on acceptance prompt
   const acc = bundle.prompts[0];
   completed++;
   post({
@@ -438,17 +450,15 @@ async function runBrowserDiagnostics(
     total: totalSteps,
   });
 
-  // Stop behavior
   const stopCheck = promptResults.find((r) => r.id === 'stop_behavior')?.greedyExactMatch ?? false;
 
-  // Context-limit behavior (maxNewTokens = 5)
   const ctxRes = await activeEngine.generate(
     {
       promptIds: acc.prompt_ids,
       maxNewTokens: 5,
       temperature: 0,
       topP: 1,
-      stopStrings: BORIS2_THINK_MANIFEST.stopStrings,
+      stopStrings: manifest.stopStrings,
       eosTokenId: 0,
     },
     () => {}
@@ -456,7 +466,6 @@ async function runBrowserDiagnostics(
   const contextLimitBehaviorPassed =
     ctxRes.finishReason === 'length' && ctxRes.generatedTokens === 5;
 
-  // Abort behavior: abort after 2 tokens
   let abortTriggered = false;
   const abortRes = await activeEngine.generate(
     {
@@ -464,7 +473,7 @@ async function runBrowserDiagnostics(
       maxNewTokens: 100,
       temperature: 0,
       topP: 1,
-      stopStrings: BORIS2_THINK_MANIFEST.stopStrings,
+      stopStrings: manifest.stopStrings,
       eosTokenId: 0,
     },
     (ev) => {
@@ -480,13 +489,16 @@ async function runBrowserDiagnostics(
   const status = activeEngine.getStatus();
   const overallPassed =
     tokPassed === bundle.tokenizer_cases.length &&
-    promptResults.every((r) => r.tokenizerExact && r.teacherForcedTop1Agreement >= 0.99 && r.greedyExactMatch) &&
+    promptResults.every(
+      (r) => r.tokenizerExact && r.teacherForcedTop1Agreement >= 0.99 && r.greedyExactMatch
+    ) &&
     stopCheck &&
     abortBehaviorPassed &&
     contextLimitBehaviorPassed;
 
   return {
     timestamp: new Date().toISOString(),
+    modelId: loadedModelId,
     backend: status.backend ?? 'wasm-cpu',
     precision: 'float32',
     adapterInfo: status.adapterInfo ?? null,
@@ -525,6 +537,7 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
           type: 'status',
           status: activeEngine?.getStatus() ?? {
             state: 'uninitialized',
+            modelId: null,
             backend: currentBackend,
             precision: 'float32',
             kvCacheEnabled: true,
@@ -536,13 +549,9 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
 
       case 'countTokens': {
         await enqueueExclusive(async () => {
-          if (!tokenizer) {
-            const dir = await getModelOpfsDir(false);
-            const tokFh = await dir.getFileHandle('tokenizer.json', { create: false });
-            const tokFile = await tokFh.getFile();
-            tokenizer = new Boris2Tokenizer(JSON.parse(await tokFile.text()) as TokenizerJson);
-          }
-          const ids = tokenizer.encode(msg.text);
+          const targetId = getModelManifest(msg.modelId ?? loadedModelId).id;
+          const tok = await ensureTokenizer(targetId);
+          const ids = tok.encode(msg.text);
           post({ id: msg.id, type: 'result', payload: ids });
         });
         return;
@@ -550,6 +559,7 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
 
       case 'downloadAndLoad': {
         await enqueueExclusive(async () => {
+          const targetId = getModelManifest(msg.modelId).id;
           const locked = await acquireTabLock();
           if (!locked) {
             post({
@@ -569,10 +579,12 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
             }
             await ensureModelDownloadedAndVerified(
               (progress) => post({ id: msg.id, type: 'progress', progress }),
-              downloadAbortController.signal
+              downloadAbortController.signal,
+              targetId
             );
             const status = await initializeEngine(
               msg.id,
+              targetId,
               msg.preferredBackend ?? 'auto',
               downloadAbortController.signal
             );
@@ -590,6 +602,7 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
 
       case 'loadCached': {
         await enqueueExclusive(async () => {
+          const targetId = getModelManifest(msg.modelId).id;
           const locked = await acquireTabLock();
           if (!locked) {
             post({
@@ -606,6 +619,7 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
           try {
             const status = await initializeEngine(
               msg.id,
+              targetId,
               msg.preferredBackend ?? 'auto',
               downloadAbortController.signal
             );
@@ -625,7 +639,7 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
         await enqueueExclusive(async () => {
           if (!activeEngine || activeEngine.getStatus().state !== 'ready') {
             if (wasWebGpuLost || currentBackend !== null) {
-              await initializeEngine(msg.id, preferredBackendSetting);
+              await initializeEngine(msg.id, loadedModelId, preferredBackendSetting);
             } else {
               throw new Error('Model is not loaded.');
             }
@@ -634,6 +648,26 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
             post({ id: msg.id, type: 'token', event: ev });
           });
           post({ id: msg.id, type: 'result', payload: res });
+        });
+        return;
+      }
+
+      case 'scoreOptions': {
+        await enqueueExclusive(async () => {
+          if (!activeEngine || activeEngine.getStatus().state !== 'ready') {
+            throw new Error('Model is not loaded.');
+          }
+          if (!activeEngine.scoreOptions) {
+            const n = Math.max(1, msg.request.optionTokenIds.length);
+            post({
+              id: msg.id,
+              type: 'result',
+              payload: Array.from({ length: n }, () => 1 / n),
+            });
+            return;
+          }
+          const probs = await activeEngine.scoreOptions(msg.request);
+          post({ id: msg.id, type: 'result', payload: probs });
         });
         return;
       }
@@ -659,16 +693,20 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
         downloadAbortController?.abort();
         activeEngine?.abort();
         await enqueueExclusive(async () => {
-          if (activeEngine) {
-            await activeEngine.unload();
-            activeEngine = null;
+          const targetId = msg.modelId;
+          if (!targetId || targetId === loadedModelId) {
+            if (activeEngine) {
+              await activeEngine.unload();
+              activeEngine = null;
+            }
+            currentBackend = null;
+            wasWebGpuLost = false;
+            closeOpenSyncHandle();
+            tokenizer = null;
+            tokenizerModelId = null;
+            releaseTabLock();
           }
-          currentBackend = null;
-          wasWebGpuLost = false;
-          closeOpenSyncHandle();
-          tokenizer = null;
-          await clearOpfsModelCache();
-          releaseTabLock();
+          await clearOpfsModelCache(targetId);
           post({ id: msg.id, type: 'result', payload: true });
         });
         return;

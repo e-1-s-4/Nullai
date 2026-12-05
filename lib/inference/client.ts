@@ -1,9 +1,11 @@
+import type { ModelId } from '../model/manifest';
 import type {
   BackendKind,
   EngineStatus,
   GenerateRequest,
   GenerationResult,
   LoadProgress,
+  ScoreOptionsRequest,
   TokenEvent,
 } from './types';
 import type {
@@ -125,16 +127,24 @@ class InferenceWorkerClient {
 
   public downloadAndLoad(
     preferredBackend: 'auto' | BackendKind,
-    onProgress: (p: LoadProgress) => void
+    onProgress: (p: LoadProgress) => void,
+    modelId: ModelId = 'boris-2-think'
   ): Promise<EngineStatus> {
-    return this.call<EngineStatus>({ type: 'downloadAndLoad', preferredBackend }, { onProgress });
+    return this.call<EngineStatus>(
+      { type: 'downloadAndLoad', modelId, preferredBackend },
+      { onProgress }
+    );
   }
 
   public loadCached(
     preferredBackend: 'auto' | BackendKind,
-    onProgress: (p: LoadProgress) => void
+    onProgress: (p: LoadProgress) => void,
+    modelId: ModelId = 'boris-2-think'
   ): Promise<EngineStatus> {
-    return this.call<EngineStatus>({ type: 'loadCached', preferredBackend }, { onProgress });
+    return this.call<EngineStatus>(
+      { type: 'loadCached', modelId, preferredBackend },
+      { onProgress }
+    );
   }
 
   public generate(
@@ -144,17 +154,21 @@ class InferenceWorkerClient {
     return this.call<GenerationResult>({ type: 'generate', request }, { onToken });
   }
 
+  public scoreOptions(request: ScoreOptionsRequest): Promise<number[]> {
+    return this.call<number[]>({ type: 'scoreOptions', request });
+  }
+
   public abort(): Promise<boolean> {
     if (!this.worker) return Promise.resolve(true);
     return this.call<boolean>({ type: 'abort' });
   }
 
-  public encodeText(text: string): Promise<number[]> {
-    return this.call<number[]>({ type: 'countTokens', text });
+  public encodeText(text: string, modelId?: ModelId): Promise<number[]> {
+    return this.call<number[]>({ type: 'countTokens', text, modelId });
   }
 
-  public clearCache(): Promise<boolean> {
-    return this.call<boolean>({ type: 'clearCache' });
+  public clearCache(modelId?: ModelId): Promise<boolean> {
+    return this.call<boolean>({ type: 'clearCache', modelId });
   }
 
   public unload(): Promise<boolean> {
@@ -166,6 +180,7 @@ class InferenceWorkerClient {
     if (!this.worker) {
       return Promise.resolve({
         state: 'uninitialized',
+        modelId: null,
         backend: null,
         precision: 'float32',
         kvCacheEnabled: true,

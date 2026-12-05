@@ -1,5 +1,10 @@
 import { createSHA256 } from 'hash-wasm';
-import { BORIS2_THINK_MANIFEST, type ModelFileSpec } from '../model/manifest';
+import {
+  formatBytes,
+  getModelManifest,
+  type ModelFileSpec,
+  type ModelId,
+} from '../model/manifest';
 import {
   getModelOpfsDir,
   requestPersistentStorage,
@@ -60,13 +65,13 @@ async function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
 
 async function downloadSingleFileWithResume(
   dir: FileSystemDirectoryHandle,
+  modelDisplayName: string,
   spec: ModelFileSpec,
   baseCompletedBytes: number,
   totalManifestBytes: number,
   onProgress: (p: LoadProgress) => void,
   signal: AbortSignal
 ): Promise<void> {
-  // Check if final verified file already exists with exact hash
   try {
     const existingFh = await dir.getFileHandle(spec.path, { create: false });
     const access = await existingFh.createSyncAccessHandle();
@@ -77,7 +82,7 @@ async function downloadSingleFileWithResume(
           file: spec.path,
           loadedBytes: baseCompletedBytes + spec.sizeBytes,
           totalBytes: totalManifestBytes,
-          message: `Verifying cached ${spec.path}…`,
+          message: `Verifying cached ${modelDisplayName} (${spec.path})…`,
         });
         const digest = await hashOpfsFile(access, signal);
         if (digest === spec.sha256) {
@@ -87,7 +92,6 @@ async function downloadSingleFileWithResume(
     } finally {
       access.close();
     }
-    // Corrupt existing file -> remove
     await dir.removeEntry(spec.path);
   } catch {
     // Does not exist yet
@@ -110,7 +114,10 @@ async function downloadSingleFileWithResume(
       file: spec.path,
       loadedBytes: baseCompletedBytes + downloaded,
       totalBytes: totalManifestBytes,
-      message: downloaded > 0 ? `Resuming ${spec.path}…` : `Downloading ${spec.path}`,
+      message:
+        downloaded > 0
+          ? `Resuming ${modelDisplayName} (${spec.path})…`
+          : `Downloading ${modelDisplayName} (${spec.path})`,
     });
 
     let attempt = 0;
@@ -131,7 +138,6 @@ async function downloadSingleFileWithResume(
 
         const resp = await fetch(spec.url, { headers, signal });
         if (resp.status === 416 && downloaded > 0) {
-          // Stale or mismatched partial byte offset; reset cleanly from 0 and retry immediately
           access.truncate(0);
           access.flush();
           downloaded = 0;
@@ -143,7 +149,6 @@ async function downloadSingleFileWithResume(
         }
 
         if (resp.status === 200 && downloaded > 0) {
-          // Server ignored Range header; restart cleanly from 0
           access.truncate(0);
           access.flush();
           downloaded = 0;
@@ -184,7 +189,8 @@ async function downloadSingleFileWithResume(
               const dt = (now - lastSampleTime) / 1000;
               if (dt >= 0.25) {
                 const instSpeed = (downloaded - lastSampleBytes) / dt;
-                smoothedSpeed = smoothedSpeed === 0 ? instSpeed : smoothedSpeed * 0.7 + instSpeed * 0.3;
+                smoothedSpeed =
+                  smoothedSpeed === 0 ? instSpeed : smoothedSpeed * 0.7 + instSpeed * 0.3;
                 lastSampleTime = now;
                 lastSampleBytes = downloaded;
 
@@ -199,7 +205,7 @@ async function downloadSingleFileWithResume(
                   totalBytes: totalManifestBytes,
                   speedBytesPerSec: smoothedSpeed,
                   etaSeconds,
-                  message: `Downloading ${spec.path}`,
+                  message: `Downloading ${modelDisplayName} (${spec.path})`,
                 });
               }
             }
@@ -220,7 +226,7 @@ async function downloadSingleFileWithResume(
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.includes('QuotaExceededError') || msg.toLowerCase().includes('quota')) {
           throw new Error(
-            'Insufficient browser storage quota for Boris-2-Think (581 MB required). Free disk space or clear other site data.'
+            `Insufficient browser storage quota for ${modelDisplayName} (${formatBytes(totalManifestBytes)} required). Free disk space or clear other site data.`
           );
         }
         attempt++;
@@ -231,13 +237,12 @@ async function downloadSingleFileWithResume(
       }
     }
 
-    // Verify exact byte size & SHA-256
     onProgress({
       stage: 'verifying',
       file: spec.path,
       loadedBytes: baseCompletedBytes + spec.sizeBytes,
       totalBytes: totalManifestBytes,
-      message: `Verifying SHA-256 for ${spec.path}…`,
+      message: `Verifying SHA-256 for ${modelDisplayName} (${spec.path})…`,
     });
 
     if (access.getSize() !== spec.sizeBytes) {
@@ -264,9 +269,6 @@ async function downloadSingleFileWithResume(
     access.close();
   }
 
-  // Promote .partial -> final path by copying into final file handle via SyncAccessHandle
-  // (OPFS FileSystemFileHandle.move() may not be supported on all Chromium builds, so copy+remove is safest;
-  // check move() first for zero-copy O(1) rename!)
   const partialHandle = await dir.getFileHandle(partialName, { create: false });
   const movable = partialHandle as unknown as { move?: (name: string) => Promise<void> };
   let moved = false;
@@ -306,25 +308,27 @@ async function downloadSingleFileWithResume(
 
 export async function ensureModelDownloadedAndVerified(
   onProgress: (p: LoadProgress) => void,
-  signal: AbortSignal
+  signal: AbortSignal,
+  modelId: ModelId = 'boris-2-think'
 ): Promise<void> {
+  const manifest = getModelManifest(modelId);
   await requestPersistentStorage();
-  const dir = await getModelOpfsDir(true);
+  const dir = await getModelOpfsDir(true, modelId);
 
-  const totalBytes = BORIS2_THINK_MANIFEST.totalDownloadBytes;
+  const totalBytes = manifest.totalDownloadBytes;
   let completedBytes = 0;
   const verifiedFiles: VerifiedStateRecord['files'] = {};
 
-  // Remove old verification marker until all files pass
   try {
     await dir.removeEntry('manifest-verified.json');
   } catch {
     // ignore
   }
 
-  for (const spec of BORIS2_THINK_MANIFEST.files) {
+  for (const spec of manifest.files) {
     await downloadSingleFileWithResume(
       dir,
+      manifest.displayName,
       spec,
       completedBytes,
       totalBytes,
@@ -338,10 +342,9 @@ export async function ensureModelDownloadedAndVerified(
     };
   }
 
-  // Write atomic verification manifest
   const record: VerifiedStateRecord = {
-    repo: BORIS2_THINK_MANIFEST.repo,
-    commit: BORIS2_THINK_MANIFEST.commit,
+    repo: manifest.repo,
+    commit: manifest.commit,
     verifiedAt: Date.now(),
     files: verifiedFiles,
   };

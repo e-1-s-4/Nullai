@@ -1,9 +1,11 @@
+import type { ModelId } from '../model/manifest';
 import type {
   BackendKind,
   EngineStatus,
   GenerateRequest,
   GenerationResult,
   LoadProgress,
+  ScoreOptionsRequest,
   TokenEvent,
 } from './types';
 
@@ -54,6 +56,7 @@ export interface DiagnosticsPromptResult {
 
 export interface DiagnosticsReport {
   timestamp: string;
+  modelId: ModelId;
   backend: BackendKind;
   precision: 'float32';
   adapterInfo: EngineStatus['adapterInfo'];
@@ -68,17 +71,29 @@ export interface DiagnosticsReport {
 }
 
 export type WorkerInboundMessage =
-  | { id: string; type: 'downloadAndLoad'; preferredBackend?: 'auto' | BackendKind }
-  | { id: string; type: 'loadCached'; preferredBackend?: 'auto' | BackendKind }
+  | {
+      id: string;
+      type: 'downloadAndLoad';
+      modelId?: ModelId;
+      preferredBackend?: 'auto' | BackendKind;
+    }
+  | {
+      id: string;
+      type: 'loadCached';
+      modelId?: ModelId;
+      preferredBackend?: 'auto' | BackendKind;
+    }
   | { id: string; type: 'generate'; request: GenerateRequest }
+  | { id: string; type: 'scoreOptions'; request: ScoreOptionsRequest }
   | { id: string; type: 'abort' }
   | { id: string; type: 'unload' }
-  | { id: string; type: 'clearCache' }
+  | { id: string; type: 'clearCache'; modelId?: ModelId }
   | { id: string; type: 'getStatus' }
   | {
       id: string;
       type: 'countTokens';
       text: string;
+      modelId?: ModelId;
     }
   | {
       id: string;
@@ -91,7 +106,12 @@ export type WorkerOutboundMessage =
   | { id: string; type: 'progress'; progress: LoadProgress }
   | { id: string; type: 'token'; event: TokenEvent }
   | { id: string; type: 'result'; payload: unknown }
-  | { id: string; type: 'error'; message: string; code?: 'MULTI_TAB_LOCK' | 'DEVICE_LOST' | 'QUOTA' | 'GENERAL' }
+  | {
+      id: string;
+      type: 'error';
+      message: string;
+      code?: 'MULTI_TAB_LOCK' | 'DEVICE_LOST' | 'QUOTA' | 'GENERAL';
+    }
   | { id: string; type: 'status'; status: EngineStatus }
   | { id: string; type: 'diagProgress'; message: string; completed: number; total: number };
 

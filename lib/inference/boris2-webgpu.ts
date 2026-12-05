@@ -10,7 +10,11 @@
  * - Handles device.lost, allocation failure, and shader compilation errors cleanly.
  */
 
-import { BORIS2_THINK_MANIFEST, type Boris2ArchitectureConfig } from '../model/manifest';
+import {
+  BORIS2_THINK_MANIFEST,
+  type Boris2ArchitectureConfig,
+  type ModelManifest,
+} from '../model/manifest';
 import type { SafetensorsFile } from './safetensors';
 import { Boris2Tokenizer } from './tokenizer';
 import { StopStringMatcher } from './stop-matcher';
@@ -22,6 +26,7 @@ import type {
   GenerationResult,
   InferenceEngine,
   LoadProgress,
+  ScoreOptionsRequest,
   TokenEvent,
 } from './types';
 
@@ -464,9 +469,12 @@ export class Boris2WebGpuEngine implements InferenceEngine {
       sf: SafetensorsFile;
       tokenizer: Boris2Tokenizer;
     }>,
-    onDeviceLost?: (reason: string) => void
+    onDeviceLost?: (reason: string) => void,
+    private readonly manifest: ModelManifest = BORIS2_THINK_MANIFEST
   ) {
     this.deviceLostCallback = onDeviceLost;
+    this.cfg = manifest.architecture;
+    this.status.modelId = manifest.id;
   }
 
   private createBufferFromF32(data: Float32Array, usage: GPUBufferUsageFlags): GPUBuffer {
@@ -550,7 +558,7 @@ export class Boris2WebGpuEngine implements InferenceEngine {
     }
 
     this.unloading = false;
-    this.status = { ...this.status, state: 'loading', error: undefined };
+    this.status = { ...this.status, modelId: this.manifest.id, state: 'loading', error: undefined };
 
     try {
       if (signal?.aborted) throw new Error('Model loading aborted');
@@ -914,6 +922,7 @@ export class Boris2WebGpuEngine implements InferenceEngine {
 
       this.status = {
         state: 'ready',
+        modelId: this.manifest.id,
         backend: 'webgpu',
         precision: 'float32',
         kvCacheEnabled: true,
@@ -924,7 +933,7 @@ export class Boris2WebGpuEngine implements InferenceEngine {
         stage: 'ready',
         loadedBytes: 1,
         totalBytes: 1,
-        message: 'WebGPU runtime ready',
+        message: `${this.manifest.displayName} WebGPU runtime ready`,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1127,6 +1136,7 @@ export class Boris2WebGpuEngine implements InferenceEngine {
 
     let finishReason: GenerationResult['finishReason'] = 'length';
     let rawText = '';
+    let emittedRaw = '';
     let emittedClean = '';
     let docStart = 0;
 
@@ -1170,9 +1180,12 @@ export class Boris2WebGpuEngine implements InferenceEngine {
         generatedIds.push(nextId);
         ids.push(nextId);
 
-        const prevDecoded = rawText;
         rawText = this.tokenizer.decode(generatedIds, { skipSpecialTokens: false });
-        const delta = rawText.slice(prevDecoded.length);
+        // Hold back incomplete multi-byte UTF-8 replacement characters until completed
+        const safeText = rawText.endsWith('\uFFFD') ? rawText.replace(/\uFFFD+$/, '') : rawText;
+        const delta = safeText.length > emittedRaw.length ? safeText.slice(emittedRaw.length) : '';
+        if (delta) emittedRaw = safeText;
+
         const matchRes = matcher.push(delta);
         if (matchRes.emit) emittedClean += matchRes.emit;
 
@@ -1209,6 +1222,21 @@ export class Boris2WebGpuEngine implements InferenceEngine {
       }
 
       if (this.aborted) finishReason = 'abort';
+
+      if (rawText.length > emittedRaw.length && finishReason !== 'stop') {
+        const tailMatch = matcher.push(rawText.slice(emittedRaw.length));
+        if (tailMatch.emit) {
+          emittedClean += tailMatch.emit;
+          onToken({
+            tokenId: -1,
+            textDelta: tailMatch.emit,
+            generatedCount: generatedIds.length,
+            tokensPerSec:
+              generatedIds.length / Math.max(0.001, (performance.now() - decodeStart) / 1000),
+          });
+        }
+      }
+
       const flushed = matcher.flush();
       if (flushed) {
         emittedClean += flushed;
@@ -1239,6 +1267,7 @@ export class Boris2WebGpuEngine implements InferenceEngine {
         tokensPerSec: tps,
         backend: 'webgpu',
         precision: 'float32',
+        modelId: this.manifest.id,
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1253,6 +1282,39 @@ export class Boris2WebGpuEngine implements InferenceEngine {
       }
       throw err;
     }
+  }
+
+  public async scoreOptions(req: ScoreOptionsRequest): Promise<number[]> {
+    if (!this.device || !this.tokenizer) {
+      throw new Error('WebGPU engine not loaded');
+    }
+    if (req.promptIds.length === 0 || req.optionTokenIds.length === 0) {
+      return req.optionTokenIds.map(() => 1 / Math.max(1, req.optionTokenIds.length));
+    }
+    this.aborted = false;
+    const cfg = this.cfg;
+    const clampedIds =
+      req.promptIds.length > cfg.maxPositionEmbeddings
+        ? req.promptIds.slice(req.promptIds.length - cfg.maxPositionEmbeddings)
+        : req.promptIds;
+    let docStart = 0;
+    for (let t = 0; t < clampedIds.length; t++) {
+      if (this.aborted) {
+        return req.optionTokenIds.map(() => 1 / req.optionTokenIds.length);
+      }
+      if (t === 0 || (cfg.eosResetsContext && clampedIds[t - 1] === cfg.eosTokenId)) {
+        docStart = t;
+      }
+      await this.stepForward(clampedIds, t, docStart, t === clampedIds.length - 1);
+    }
+    const logits = await this.readLastLogits();
+    const temp = Math.max(0.05, req.temperature ?? 1.0);
+    const rawVals = req.optionTokenIds.map((id) => (logits[id] ?? -1e9) / temp);
+    let maxVal = -Infinity;
+    for (const v of rawVals) if (v > maxVal) maxVal = v;
+    const exps = rawVals.map((v) => Math.exp(v - maxVal));
+    const sumExp = exps.reduce((a, b) => a + b, 0) || 1;
+    return exps.map((e) => e / sumExp);
   }
 
   public abort(): void {
@@ -1334,6 +1396,7 @@ export class Boris2WebGpuEngine implements InferenceEngine {
     this.ngramData = null;
     this.status = {
       state: 'uninitialized',
+      modelId: this.manifest.id,
       backend: 'webgpu',
       precision: 'float32',
       kvCacheEnabled: true,

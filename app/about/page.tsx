@@ -5,11 +5,12 @@ import Link from 'next/link';
 import { ArrowLeft } from 'lucide-react';
 import { ThemeProvider } from '../../components/ThemeProvider';
 import { NullMark } from '../../components/NullMark';
-import { BORIS2_THINK_MANIFEST, formatBytes } from '../../lib/model/manifest';
+import { formatBytes, MODEL_LIST } from '../../lib/model/manifest';
 
 const THIRD_PARTY_LICENSES = [
-  { name: 'opencerebral/Boris-2-Think', license: 'Apache-2.0', note: 'Model weights & architecture (144M parameters)' },
-  { name: 'Next.js & React', license: 'MIT', note: 'Static UI framework' },
+  { name: 'opencerebral/Boris-2-Think', license: 'Apache-2.0', note: 'ChatML thinking & reasoning weights (144M parameters)' },
+  { name: 'opencerebral/Boris-2', license: 'Apache-2.0', note: 'Foundation language model weights (144M parameters)' },
+  { name: 'Next.js & React', license: 'MIT', note: 'UI & local tool API framework' },
   { name: 'Zustand', license: 'MIT', note: 'Client state store' },
   { name: 'idb', license: 'ISC', note: 'IndexedDB persistence wrapper' },
   { name: 'hash-wasm', license: 'MIT', note: 'Streaming SHA-256 verification' },
@@ -61,46 +62,48 @@ export default function AboutPage() {
               Your AI. Your device. Your data.
             </p>
             <p className="mt-3 text-sm leading-relaxed text-[var(--text-secondary)]">
-              Null AI is a static, local-first AI workspace powered by{' '}
-              <strong>OpenCerebral / Boris-2-Think</strong> (based on Boris-2 and OpenThink, Apache
-              2.0 license). Inference executes strictly inside your browser via WebGPU or
-              WebAssembly.
+              Null AI is a local-first AI workspace powered by OpenCerebral&apos;s{' '}
+              <strong>Boris-2-Think</strong> and <strong>Boris-2</strong> (Apache 2.0 license). All
+              neural inference executes strictly inside your browser via WebGPU or WebAssembly, with
+              optional Agent Swarm consensus, side-by-side comparison, and tool calling.
             </p>
-            <dl className="mt-4 grid grid-cols-2 gap-4 border-t border-[var(--border-subtle)] pt-4 text-xs sm:grid-cols-3">
-              <div>
-                <dt className="text-[var(--text-muted)]">Model repository</dt>
-                <dd className="mt-0.5 font-mono">{BORIS2_THINK_MANIFEST.repo}</dd>
-              </div>
-              <div>
-                <dt className="text-[var(--text-muted)]">Pinned commit</dt>
-                <dd className="mt-0.5 font-mono">{BORIS2_THINK_MANIFEST.commit.slice(0, 12)}</dd>
-              </div>
-              <div>
-                <dt className="text-[var(--text-muted)]">Verified download size</dt>
-                <dd className="mt-0.5 font-mono tabular-nums">
-                  {formatBytes(BORIS2_THINK_MANIFEST.totalDownloadBytes)}
-                </dd>
-              </div>
-            </dl>
+
+            <div className="mt-4 grid gap-4 border-t border-[var(--border-subtle)] pt-4 sm:grid-cols-2">
+              {MODEL_LIST.map((m) => (
+                <div
+                  key={m.id}
+                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5 text-xs"
+                >
+                  <div className="font-semibold text-[var(--text-primary)]">{m.displayName}</div>
+                  <div className="mt-1 font-mono text-[var(--text-secondary)]">{m.repo}</div>
+                  <div className="mt-2 flex items-center justify-between text-[var(--text-muted)]">
+                    <span className="font-mono">commit {m.commit.slice(0, 10)}</span>
+                    <span className="font-mono tabular-nums">{formatBytes(m.totalDownloadBytes)}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
           </section>
 
           <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6">
-            <h2 className="text-base font-semibold">Privacy Architecture</h2>
+            <h2 className="text-base font-semibold">Privacy &amp; Tool Architecture</h2>
             <ul className="mt-3 list-disc space-y-2 pl-5 text-sm text-[var(--text-secondary)]">
               <li>
-                <strong>Zero cloud inference:</strong> Prompts, reasoning traces, answers,
-                conversation trees, and settings are stored locally in IndexedDB and OPFS and never
-                leave your device.
+                <strong>Zero cloud inference:</strong> Model weights, prompts, reasoning traces,
+                answers, conversation trees, and settings are stored locally in IndexedDB and OPFS
+                and never sent to external LLM APIs.
               </li>
               <li>
-                <strong>Honest network boundaries:</strong> When loading the site from a static host
-                or downloading model weights from Hugging Face during initial setup, those servers
-                see ordinary HTTP request metadata (such as your IP address and requested file URL).
+                <strong>Local vs. network tools:</strong> The <strong>Calculator</strong> and{' '}
+                <strong>Clock / Timezone</strong> tools run 100% locally in your browser. Optional
+                internet tools (<strong>Web Search</strong>, <strong>Read Web Page</strong>, and{' '}
+                <strong>Weather</strong>) are disabled by default and only make requests through the
+                app&apos;s local tool API routes when explicitly enabled.
               </li>
               <li>
-                <strong>Zero requests after setup:</strong> Once the model files are cached in OPFS,
-                Null AI makes zero network requests of its own and runs completely offline. Remote
-                Markdown images are rendered as plain links instead of auto-fetching external URLs.
+                <strong>Honest network boundaries:</strong> When initially downloading model weights
+                from Hugging Face, Hugging Face receives standard HTTP download requests. Once cached
+                in OPFS, inference works completely offline.
               </li>
               <li>
                 <strong>No analytics or CDNs:</strong> Fonts, KaTeX styles, syntax highlighting, and

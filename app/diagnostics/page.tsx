@@ -17,7 +17,7 @@ import type {
 export default function DiagnosticsPage() {
   const {
     hydrated,
-    modelCached,
+    cachedModels,
     engineStatus,
     capabilities,
     loadProgress,
@@ -34,6 +34,9 @@ export default function DiagnosticsPage() {
   const [copied, setCopied] = useState(false);
   const [selectedBackend, setSelectedBackend] = useState<'auto' | BackendKind>('auto');
 
+  const thinkCached = Boolean(cachedModels['boris-2-think']?.ready);
+  const baseCached = Boolean(cachedModels['boris-2']?.ready);
+
   const handleRunDiagnostics = async () => {
     setError(null);
     setReport(null);
@@ -44,16 +47,16 @@ export default function DiagnosticsPage() {
         throw new Error('No WebGPU adapter found.');
       }
 
-      // Load engine if not loaded or if user requested a specific backend
-      if (
-        engineStatus.state !== 'ready' ||
-        (selectedBackend !== 'auto' && engineStatus.backend !== selectedBackend)
-      ) {
+      // Parity fixtures belong to Boris-2-Think; ensure it is loaded on the requested backend
+      const needSwitchModel = engineStatus.modelId !== 'boris-2-think';
+      const needSwitchBackend =
+        selectedBackend !== 'auto' && engineStatus.backend !== selectedBackend;
+      if (engineStatus.state !== 'ready' || needSwitchModel || needSwitchBackend) {
         setProgressMsg('Preparing local Boris-2-Think engine…');
-        if (modelCached) {
-          await loadCachedModel(selectedBackend);
+        if (thinkCached) {
+          await loadCachedModel(selectedBackend, 'boris-2-think');
         } else {
-          await downloadAndStart(selectedBackend);
+          await downloadAndStart(selectedBackend, 'boris-2-think');
         }
         const postLoadState = useAppStore.getState();
         if (postLoadState.runtimeError || postLoadState.engineStatus.state !== 'ready') {
@@ -143,7 +146,7 @@ export default function DiagnosticsPage() {
             <p className="mt-1.5 text-sm text-[var(--text-secondary)]">
               Runs the pinned PyTorch FP32 reference fixtures (220 tokenizer strings, teacher-forced
               logits, full-vocab logits, KV-cache equivalence, greedy generation, stop, abort, and
-              context-limit checks) directly inside your browser&apos;s active inference backend.
+              context-limit checks) on Boris-2-Think directly inside your active browser backend.
             </p>
 
             <div className="mt-4 grid gap-4 border-t border-[var(--border-subtle)] pt-4 text-xs sm:grid-cols-3">
@@ -160,17 +163,18 @@ export default function DiagnosticsPage() {
                 </div>
               </div>
               <div>
-                <div className="text-[var(--text-muted)]">Active Backend</div>
+                <div className="text-[var(--text-muted)]">Active Engine</div>
                 <div className="mt-0.5 font-medium">
                   {engineStatus.backend
-                    ? `${engineStatus.backend} (${engineStatus.precision})`
+                    ? `${engineStatus.modelId ?? 'boris-2-think'} · ${engineStatus.backend} (${engineStatus.precision})`
                     : 'Not loaded'}
                 </div>
               </div>
               <div>
                 <div className="text-[var(--text-muted)]">OPFS Model Cache</div>
                 <div className="mt-0.5 font-medium">
-                  {modelCached ? 'Verified locally' : 'Not downloaded yet'}
+                  Think: {thinkCached ? 'Cached' : 'Not cached'} · Base:{' '}
+                  {baseCached ? 'Cached' : 'Not cached'}
                 </div>
               </div>
             </div>
@@ -200,9 +204,9 @@ export default function DiagnosticsPage() {
                 <span>
                   {running
                     ? 'Running diagnostics…'
-                    : modelCached
+                    : thinkCached
                       ? 'Run full parity suite'
-                      : 'Download model & run suite'}
+                      : 'Download Boris-2-Think & run suite'}
                 </span>
               </button>
 

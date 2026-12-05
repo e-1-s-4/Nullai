@@ -1,4 +1,8 @@
-import { BORIS2_THINK_MANIFEST } from '../model/manifest';
+import {
+  getModelManifest,
+  MODEL_LIST,
+  type ModelId,
+} from '../model/manifest';
 import type { RandomAccessSource } from './safetensors';
 
 export interface VerifiedStateRecord {
@@ -16,6 +20,14 @@ export interface StorageQuotaInfo {
   availableBytes: number;
   persisted: boolean;
   lowSpaceWarning: boolean;
+}
+
+export interface CachedModelStatus {
+  modelId: ModelId;
+  ready: boolean;
+  corruptOrIncomplete: boolean;
+  partialBytes: number;
+  verifiedRecord: VerifiedStateRecord | null;
 }
 
 const ROOT_DIR = 'null-ai';
@@ -62,40 +74,44 @@ export async function requestPersistentStorage(): Promise<boolean> {
   }
 }
 
-export async function getModelOpfsDir(create = false): Promise<FileSystemDirectoryHandle> {
+export async function getModelOpfsDir(
+  create = false,
+  modelId: ModelId = 'boris-2-think'
+): Promise<FileSystemDirectoryHandle> {
+  const manifest = getModelManifest(modelId);
   const root = await navigator.storage.getDirectory();
   const appDir = await root.getDirectoryHandle(ROOT_DIR, { create });
-  const modelDir = await appDir.getDirectoryHandle(BORIS2_THINK_MANIFEST.id, { create });
-  return modelDir.getDirectoryHandle(BORIS2_THINK_MANIFEST.commit, { create });
+  const modelDir = await appDir.getDirectoryHandle(manifest.id, { create });
+  return modelDir.getDirectoryHandle(manifest.commit, { create });
 }
 
-export async function readVerifiedRecord(): Promise<VerifiedStateRecord | null> {
+export async function readVerifiedRecord(
+  modelId: ModelId = 'boris-2-think'
+): Promise<VerifiedStateRecord | null> {
   try {
-    const dir = await getModelOpfsDir(false);
+    const manifest = getModelManifest(modelId);
+    const dir = await getModelOpfsDir(false, modelId);
     const fh = await dir.getFileHandle('manifest-verified.json', { create: false });
     const file = await fh.getFile();
     const text = await file.text();
     const rec = JSON.parse(text) as VerifiedStateRecord;
-    if (rec.commit !== BORIS2_THINK_MANIFEST.commit) return null;
+    if (rec.commit !== manifest.commit) return null;
     return rec;
   } catch {
     return null;
   }
 }
 
-export async function checkCachedModelStatus(): Promise<{
-  ready: boolean;
-  corruptOrIncomplete: boolean;
-  partialBytes: number;
-  verifiedRecord: VerifiedStateRecord | null;
-}> {
+export async function checkCachedModelStatus(
+  modelId: ModelId = 'boris-2-think'
+): Promise<CachedModelStatus> {
+  const manifest = getModelManifest(modelId);
   try {
-    const dir = await getModelOpfsDir(false);
-    const rec = await readVerifiedRecord();
+    const dir = await getModelOpfsDir(false, modelId);
+    const rec = await readVerifiedRecord(modelId);
     if (rec) {
-      // Confirm every required file actually exists with expected byte size (detect browser eviction)
       let allPresent = true;
-      for (const spec of BORIS2_THINK_MANIFEST.files) {
+      for (const spec of manifest.files) {
         if (!spec.requiredForInference) continue;
         try {
           const fh = await dir.getFileHandle(spec.path, { create: false });
@@ -110,14 +126,25 @@ export async function checkCachedModelStatus(): Promise<{
         }
       }
       if (allPresent) {
-        return { ready: true, corruptOrIncomplete: false, partialBytes: 0, verifiedRecord: rec };
+        return {
+          modelId,
+          ready: true,
+          corruptOrIncomplete: false,
+          partialBytes: 0,
+          verifiedRecord: rec,
+        };
       }
-      return { ready: false, corruptOrIncomplete: true, partialBytes: 0, verifiedRecord: null };
+      return {
+        modelId,
+        ready: false,
+        corruptOrIncomplete: true,
+        partialBytes: 0,
+        verifiedRecord: null,
+      };
     }
 
-    // Check if partial downloads exist
     let partialBytes = 0;
-    for (const spec of BORIS2_THINK_MANIFEST.files) {
+    for (const spec of manifest.files) {
       try {
         const fh = await dir.getFileHandle(`${spec.path}.partial`, { create: false });
         const f = await fh.getFile();
@@ -133,20 +160,43 @@ export async function checkCachedModelStatus(): Promise<{
       }
     }
     return {
+      modelId,
       ready: false,
       corruptOrIncomplete: partialBytes > 0,
       partialBytes,
       verifiedRecord: null,
     };
   } catch {
-    return { ready: false, corruptOrIncomplete: false, partialBytes: 0, verifiedRecord: null };
+    return {
+      modelId,
+      ready: false,
+      corruptOrIncomplete: false,
+      partialBytes: 0,
+      verifiedRecord: null,
+    };
   }
 }
 
-export async function clearOpfsModelCache(): Promise<void> {
+export async function checkAllCachedModelStatuses(): Promise<Record<ModelId, CachedModelStatus>> {
+  const results = await Promise.all(
+    MODEL_LIST.map((m) => checkCachedModelStatus(m.id))
+  );
+  const out = {} as Record<ModelId, CachedModelStatus>;
+  for (const r of results) {
+    out[r.modelId] = r;
+  }
+  return out;
+}
+
+export async function clearOpfsModelCache(modelId?: ModelId): Promise<void> {
   try {
     const root = await navigator.storage.getDirectory();
-    await root.removeEntry(ROOT_DIR, { recursive: true });
+    if (!modelId) {
+      await root.removeEntry(ROOT_DIR, { recursive: true });
+      return;
+    }
+    const appDir = await root.getDirectoryHandle(ROOT_DIR, { create: false });
+    await appDir.removeEntry(modelId, { recursive: true });
   } catch {
     // Directory might not exist
   }

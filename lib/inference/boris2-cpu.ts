@@ -5,7 +5,11 @@
  * forward passes (for exact numerical verification).
  */
 
-import { BORIS2_THINK_MANIFEST, type Boris2ArchitectureConfig } from '../model/manifest';
+import {
+  BORIS2_THINK_MANIFEST,
+  type Boris2ArchitectureConfig,
+  type ModelManifest,
+} from '../model/manifest';
 import type { SafetensorsFile } from './safetensors';
 import { Boris2Tokenizer } from './tokenizer';
 import { StopStringMatcher } from './stop-matcher';
@@ -17,6 +21,7 @@ import type {
   GenerationResult,
   InferenceEngine,
   LoadProgress,
+  ScoreOptionsRequest,
   TokenEvent,
 } from './types';
 
@@ -1108,30 +1113,34 @@ export class Boris2CpuEngine implements InferenceEngine {
     private readonly openSafetensors: () => Promise<{
       sf: SafetensorsFile;
       tokenizer: Boris2Tokenizer;
-    }>
-  ) {}
+    }>,
+    private readonly manifest: ModelManifest = BORIS2_THINK_MANIFEST
+  ) {
+    this.status.modelId = manifest.id;
+  }
 
   public async load(onProgress: (p: LoadProgress) => void, signal?: AbortSignal): Promise<void> {
-    this.status = { ...this.status, state: 'loading', error: undefined };
+    this.status = { ...this.status, modelId: this.manifest.id, state: 'loading', error: undefined };
     try {
       if (signal?.aborted) throw new Error('Model loading aborted');
       const { sf, tokenizer } = await this.openSafetensors();
       this.tokenizer = tokenizer;
       this.ctx = await loadBoris2CpuContext(
         sf,
-        BORIS2_THINK_MANIFEST.architecture,
+        this.manifest.architecture,
         (loaded, total, label) => {
           onProgress({
             stage: 'loading',
             loadedBytes: loaded,
             totalBytes: total,
-            message: `Loading weights into WASM memory (${label})`,
+            message: `Loading ${this.manifest.displayName} into WASM memory (${label})`,
           });
         },
         signal
       );
       this.status = {
         state: 'ready',
+        modelId: this.manifest.id,
         backend: 'wasm-cpu',
         precision: 'float32',
         kvCacheEnabled: true,
@@ -1142,7 +1151,7 @@ export class Boris2CpuEngine implements InferenceEngine {
         stage: 'ready',
         loadedBytes: 1,
         totalBytes: 1,
-        message: 'WASM/CPU runtime ready',
+        message: `${this.manifest.displayName} WASM/CPU runtime ready`,
       });
     } catch (err) {
       this.ctx = null;
@@ -1186,6 +1195,7 @@ export class Boris2CpuEngine implements InferenceEngine {
 
     let finishReason: GenerationResult['finishReason'] = 'length';
     let rawText = '';
+    let emittedRaw = '';
     let emittedClean = '';
 
     try {
@@ -1215,7 +1225,6 @@ export class Boris2CpuEngine implements InferenceEngine {
         let nextId: number;
         const hasRepPenalty = (req.repetitionPenalty ?? 1.0) > 1.0;
         if (req.temperature <= 0 && !hasRepPenalty) {
-          // Use WASM argmax directly
           const yBase = this.ctx.yPtr >>> 2;
           const f32 = this.ctx.wasm.f32View();
           f32.set(lastLogits, yBase);
@@ -1236,9 +1245,11 @@ export class Boris2CpuEngine implements InferenceEngine {
         generatedIds.push(nextId);
         ids.push(nextId);
 
-        const prevDecoded = rawText;
         rawText = this.tokenizer.decode(generatedIds, { skipSpecialTokens: false });
-        const delta = rawText.slice(prevDecoded.length);
+        // Hold back incomplete multi-byte UTF-8 replacement characters until completed
+        const safeText = rawText.endsWith('\uFFFD') ? rawText.replace(/\uFFFD+$/, '') : rawText;
+        const delta = safeText.length > emittedRaw.length ? safeText.slice(emittedRaw.length) : '';
+        if (delta) emittedRaw = safeText;
 
         const matchRes = matcher.push(delta);
         if (matchRes.emit) {
@@ -1270,7 +1281,6 @@ export class Boris2CpuEngine implements InferenceEngine {
           break;
         }
 
-        // Yield cooperatively so abort messages can be processed by the worker
         await new Promise((r) => setTimeout(r, 0));
         if (this.aborted) {
           finishReason = 'abort';
@@ -1282,6 +1292,21 @@ export class Boris2CpuEngine implements InferenceEngine {
 
       if (this.aborted) {
         finishReason = 'abort';
+      }
+
+      // Emit any held trailing characters if generation ended mid-UTF8 sequence
+      if (rawText.length > emittedRaw.length && finishReason !== 'stop') {
+        const tailMatch = matcher.push(rawText.slice(emittedRaw.length));
+        if (tailMatch.emit) {
+          emittedClean += tailMatch.emit;
+          onToken({
+            tokenId: -1,
+            textDelta: tailMatch.emit,
+            generatedCount: generatedIds.length,
+            tokensPerSec:
+              generatedIds.length / Math.max(0.001, (performance.now() - decodeStart) / 1000),
+          });
+        }
       }
 
       const flushed = matcher.flush();
@@ -1314,17 +1339,50 @@ export class Boris2CpuEngine implements InferenceEngine {
         tokensPerSec: tps,
         backend: 'wasm-cpu',
         precision: 'float32',
+        modelId: this.manifest.id,
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (this.ctx && this.tokenizer) {
-        // Keep loaded WASM runtime usable after a transient generation error
         this.status = { ...this.status, state: 'ready', error: undefined };
       } else {
         this.status = { ...this.status, state: 'error', error: msg };
       }
       throw err;
     }
+  }
+
+  public async scoreOptions(req: ScoreOptionsRequest): Promise<number[]> {
+    if (!this.ctx) {
+      throw new Error('CPU engine not loaded');
+    }
+    if (req.promptIds.length === 0 || req.optionTokenIds.length === 0) {
+      return req.optionTokenIds.map(() => 1 / Math.max(1, req.optionTokenIds.length));
+    }
+    this.aborted = false;
+    const cfg = this.ctx.cfg;
+    const clampedIds =
+      req.promptIds.length > cfg.maxPositionEmbeddings
+        ? req.promptIds.slice(req.promptIds.length - cfg.maxPositionEmbeddings)
+        : req.promptIds;
+    const cache = createCpuKvCache(cfg, clampedIds.length);
+    const prefillRes = await forwardPrefillBatchAsync(
+      this.ctx,
+      cache,
+      clampedIds,
+      clampedIds.length,
+      () => this.aborted
+    );
+    if (prefillRes.aborted || prefillRes.lastLogits.length === 0) {
+      return req.optionTokenIds.map(() => 1 / req.optionTokenIds.length);
+    }
+    const temp = Math.max(0.05, req.temperature ?? 1.0);
+    const rawVals = req.optionTokenIds.map((id) => (prefillRes.lastLogits[id] ?? -1e9) / temp);
+    let maxVal = -Infinity;
+    for (const v of rawVals) if (v > maxVal) maxVal = v;
+    const exps = rawVals.map((v) => Math.exp(v - maxVal));
+    const sumExp = exps.reduce((a, b) => a + b, 0) || 1;
+    return exps.map((e) => e / sumExp);
   }
 
   public abort(): void {
@@ -1337,6 +1395,7 @@ export class Boris2CpuEngine implements InferenceEngine {
     this.tokenizer = null;
     this.status = {
       state: 'uninitialized',
+      modelId: this.manifest.id,
       backend: 'wasm-cpu',
       precision: 'float32',
       kvCacheEnabled: true,

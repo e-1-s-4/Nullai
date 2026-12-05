@@ -1,4 +1,6 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
+import type { ModelId } from '../model/manifest';
+import type { Boris2PromptMode } from './prompt';
 import type { ChatNode, Conversation } from './tree';
 
 export type ThemeMode = 'light' | 'dark' | 'system';
@@ -9,12 +11,24 @@ export interface AppSettings {
   theme: ThemeMode;
   accent: AccentId;
   fontSize: FontSizeId;
+  activeModelId: ModelId;
+  compareModelId: ModelId | null;
+  boris2PromptMode: Boris2PromptMode;
   systemPrompt: string;
   temperature: number;
   topP: number;
   repetitionPenalty: number;
   maxNewTokens: number;
   expandThinkingByDefault: boolean;
+  reasoningEnabled: boolean;
+  keepReasoning: boolean;
+  toolSearch: boolean;
+  toolCalculator: boolean;
+  toolWebPage: boolean;
+  toolClock: boolean;
+  toolWeather: boolean;
+  agentMode: boolean;
+  agentInstances: number;
   multiTurnEnabled: boolean;
   multiTurnCount: number;
   limitationsDismissed: boolean;
@@ -24,12 +38,24 @@ export const DEFAULT_SETTINGS: AppSettings = {
   theme: 'system',
   accent: 'slate',
   fontSize: 'md',
+  activeModelId: 'boris-2-think',
+  compareModelId: null,
+  boris2PromptMode: 'qa',
   systemPrompt: '',
   temperature: 0,
   topP: 0.9,
   repetitionPenalty: 1.0,
   maxNewTokens: 512,
   expandThinkingByDefault: false,
+  reasoningEnabled: true,
+  keepReasoning: true,
+  toolSearch: false,
+  toolCalculator: false,
+  toolWebPage: false,
+  toolClock: false,
+  toolWeather: false,
+  agentMode: false,
+  agentInstances: 4,
   multiTurnEnabled: false,
   multiTurnCount: 4,
   limitationsDismissed: false,
@@ -55,9 +81,6 @@ export interface NullAiDbSchema extends DBSchema {
   };
 }
 
-/**
- * Pure migration helper (exported for unit testing schema upgrades).
- */
 export function migrateNullAiDb(
   db: IDBPDatabase<NullAiDbSchema>,
   oldVersion: number
@@ -73,7 +96,6 @@ export function migrateNullAiDb(
   }
   if (oldVersion < 2) {
     // v2 ensures conversations index exists cleanly and allows pinned sorting in memory
-    // No destructive changes needed for v1->v2 upgrade.
   }
 }
 

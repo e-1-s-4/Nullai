@@ -50,7 +50,11 @@ export function buildSearchIndex(
   for (const n of Object.values(nodesById)) {
     const conv = convMap.get(n.conversationId);
     if (!conv) continue;
-    const text = n.role === 'user' ? n.rawContent : n.answer || n.rawContent;
+    const primaryText = n.role === 'user' ? n.rawContent : n.answer || n.rawContent;
+    const text =
+      n.compareResult?.answer
+        ? [primaryText, n.compareResult.answer].filter(Boolean).join('\n\n')
+        : primaryText;
     if (!text.trim()) continue;
     docs.push({
       id: `node:${n.id}`,

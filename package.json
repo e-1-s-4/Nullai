@@ -3,11 +3,11 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
+    "dev": "next dev -p 3000 -H 0.0.0.0",
     "build": "NODE_ENV=production next build",
-    "start": "node server.mjs",
+    "start": "next start -p 3000 -H 0.0.0.0",
     "lint": "eslint .",
-    "test": "tsx --test tests/db-migration.test.ts tests/tokenizer.test.ts tests/wasm-gemv.test.ts tests/prompt-and-stream.test.ts tests/tree.test.ts tests/export-import-search.test.ts tests/sampling.test.ts",
+    "test": "tsx --test tests/db-migration.test.ts tests/tokenizer.test.ts tests/wasm-gemv.test.ts tests/prompt-and-stream.test.ts tests/tree.test.ts tests/export-import-search.test.ts tests/sampling.test.ts tests/tools-and-swarm.test.ts",
     "test:parity": "tsx --test tests/inference-parity.test.ts",
     "clean": "next clean"
   },
