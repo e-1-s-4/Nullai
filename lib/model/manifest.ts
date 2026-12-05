@@ -329,7 +329,7 @@ const KLM_1_6_FILES: ModelFileSpec[] = [
     path: 'model.safetensors',
     url: hfResolveUrl(KLM_1_6_REPO, KLM_1_6_COMMIT, 'model.safetensors'),
     sizeBytes: 396_104_400,
-    sha256: 'ef7c55e1aa26cc1e9082fe91e7f4835eccb281b5009038ca08e9009afb376c8d',
+    sha256: 'a30da057d1eae14194260474215630686f50e63b714b68833854bd6a46edf4be',
     requiredForInference: true,
   },
   {

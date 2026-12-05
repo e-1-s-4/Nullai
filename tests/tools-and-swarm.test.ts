@@ -117,6 +117,10 @@ test('Model manifests configure Boris-2-Think, Boris-2, and KLM 1.6 accurately',
   assert.equal(KLM_1_6_MANIFEST.architecture.modelType, 'klm');
   assert.equal(KLM_1_6_MANIFEST.repo, 'MinimaLabs/KLM-1.6');
   assert.equal(KLM_1_6_MANIFEST.eosToken, '<eos>');
+  assert.equal(
+    KLM_1_6_MANIFEST.files.find((f) => f.id === 'weights')?.sha256,
+    'a30da057d1eae14194260474215630686f50e63b714b68833854bd6a46edf4be'
+  );
   assert.ok(KLM_1_6_MANIFEST.suppressedTokenIds?.includes(0));
   assert.ok(KLM_1_6_MANIFEST.suppressedTokenIds?.includes(1));
   assert.ok(KLM_1_6_MANIFEST.suppressedTokenIds?.includes(4100));
