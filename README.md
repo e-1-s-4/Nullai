@@ -1,6 +1,8 @@
 # Null AI
 
 > **Your AI. Your device. Your data.**
+> https://e-1-s-4.github.io/Nullai/
+> 
 
 **Null AI** is a static, local-first, offline-capable AI chat web application powered exclusively by **[Boris-2-Think](https://huggingface.co/opencerebral/Boris-2-Think)** (`opencerebral/Boris-2-Think`). All tokenization, neural network inference, conversation storage, and search run strictly inside your browser using **WebGPU** (primary) or **WebAssembly F32 SIMD** (CPU fallback) — with no backend, no user accounts, no telemetry, and no cloud inference.
 
