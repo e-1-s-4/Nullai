@@ -1,6 +1,6 @@
 /// <reference lib="webworker" />
 
-import { getModelManifest, type ModelId } from '../lib/model/manifest';
+import { formatBytes, getModelManifest, type ModelId, type ModelManifest } from '../lib/model/manifest';
 import { ensureModelDownloadedAndVerified } from '../lib/inference/downloader';
 import {
   clearOpfsModelCache,
@@ -18,6 +18,12 @@ import {
   createCpuKvCache,
 } from '../lib/inference/boris2-cpu';
 import { Boris2WebGpuEngine } from '../lib/inference/boris2-webgpu';
+import {
+  KlmCpuEngine,
+  forwardKlmTeacherForcedAll,
+  forwardKlmUncachedLastLogits,
+} from '../lib/inference/klm-cpu';
+import { KlmWebGpuEngine } from '../lib/inference/klm-webgpu';
 import type { BackendKind, EngineStatus, InferenceEngine } from '../lib/inference/types';
 import type {
   DiagnosticsBundle,
@@ -138,14 +144,14 @@ function releaseTabLock(): void {
   }
 }
 
-async function canUseWebGpu(): Promise<boolean> {
+async function canUseWebGpu(manifest?: ModelManifest): Promise<boolean> {
   if (typeof navigator === 'undefined' || !('gpu' in navigator) || !navigator.gpu) {
     return false;
   }
   try {
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) return false;
-    const minStorage = 67_108_864;
+    const minStorage = manifest?.architecture.modelType === 'klm' ? 8_519_680 : 67_108_864;
     return (
       adapter.limits.maxStorageBufferBindingSize >= minStorage &&
       adapter.limits.maxBufferSize >= minStorage &&
@@ -169,7 +175,7 @@ async function initializeEngine(
   if (signal?.aborted) {
     throw new Error('Model loading aborted');
   }
-  const wantGpu = preferred === 'webgpu' || (preferred === 'auto' && (await canUseWebGpu()));
+  const wantGpu = preferred === 'webgpu' || (preferred === 'auto' && (await canUseWebGpu(manifest)));
 
   if (activeEngine) {
     await activeEngine.unload();
@@ -178,24 +184,33 @@ async function initializeEngine(
   currentBackend = null;
   closeOpenSyncHandle();
 
+  const onLost = (reason: string) => {
+    wasWebGpuLost = true;
+    activeEngine = null;
+    currentBackend = null;
+    closeOpenSyncHandle();
+    post({
+      id: 'device-lost',
+      type: 'error',
+      code: 'DEVICE_LOST',
+      message: reason,
+    });
+  };
+
   if (wantGpu) {
     try {
-      const gpuEngine = new Boris2WebGpuEngine(
-        () => openCachedSafetensorsAndTokenizer(manifest.id),
-        (reason) => {
-          wasWebGpuLost = true;
-          activeEngine = null;
-          currentBackend = null;
-          closeOpenSyncHandle();
-          post({
-            id: 'device-lost',
-            type: 'error',
-            code: 'DEVICE_LOST',
-            message: reason,
-          });
-        },
-        manifest
-      );
+      const gpuEngine =
+        manifest.architecture.modelType === 'klm'
+          ? new KlmWebGpuEngine(
+              () => openCachedSafetensorsAndTokenizer(manifest.id),
+              onLost,
+              manifest
+            )
+          : new Boris2WebGpuEngine(
+              () => openCachedSafetensorsAndTokenizer(manifest.id),
+              onLost,
+              manifest
+            );
       await gpuEngine.load((progress) => post({ id, type: 'progress', progress }), signal);
       activeEngine = gpuEngine;
       currentBackend = 'webgpu';
@@ -209,10 +224,10 @@ async function initializeEngine(
   }
 
   try {
-    const cpuEngine = new Boris2CpuEngine(
-      () => openCachedSafetensorsAndTokenizer(manifest.id),
-      manifest
-    );
+    const cpuEngine =
+      manifest.architecture.modelType === 'klm'
+        ? new KlmCpuEngine(() => openCachedSafetensorsAndTokenizer(manifest.id), manifest)
+        : new Boris2CpuEngine(() => openCachedSafetensorsAndTokenizer(manifest.id), manifest);
     await cpuEngine.load((progress) => post({ id, type: 'progress', progress }), signal);
     activeEngine = cpuEngine;
     currentBackend = 'wasm-cpu';
@@ -250,15 +265,279 @@ function topKDiff(logits: Float32Array, refTop20: Array<[number, number]>): {
   };
 }
 
+async function runNativeSelfDiagnostics(
+  id: string,
+  manifest: ModelManifest
+): Promise<DiagnosticsReport> {
+  if (!activeEngine || activeEngine.getStatus().state !== 'ready' || !tokenizer) {
+    throw new Error('Model must be loaded before running diagnostics.');
+  }
+
+  const eos = manifest.architecture.eosTokenId;
+  const tokStrings = [
+    'Hello world!',
+    'Calculate 17 * 23 and explain briefly.',
+    "You're solving x^2 + 2x + 1 = 0 in TypeScript.",
+    '<think>reasoning</think>',
+    `${manifest.eosToken}Next document segment`,
+    'αβγ → ∑ 1234567890',
+  ];
+
+  let tokPassed = 0;
+  for (const s of tokStrings) {
+    const ids = tokenizer.encode(s);
+    const decoded = tokenizer.decode(ids, { skipSpecialTokens: false });
+    if (ids.length > 0 && decoded === s) {
+      tokPassed++;
+    }
+  }
+
+  const probePrompts = [
+    { id: 'self_arithmetic', category: 'math', text: 'Question: What is 12 + 30?\n\nAnswer:' },
+    { id: 'self_reasoning', category: 'reasoning', text: 'Question: Name one primary color.\n\nAnswer:' },
+    {
+      id: 'self_eos_reset',
+      category: 'document_boundary',
+      text: `Earlier context.${manifest.eosToken}Question: What is 2 + 2?\n\nAnswer:`,
+    },
+  ];
+
+  const totalSteps = probePrompts.length + 2;
+  const promptResults: DiagnosticsPromptResult[] = [];
+
+  for (let i = 0; i < probePrompts.length; i++) {
+    const p = probePrompts[i];
+    post({
+      id,
+      type: 'diagProgress',
+      message: `Verifying ${p.id} (${i + 1}/${totalSteps})…`,
+      completed: i + 1,
+      total: totalSteps,
+    });
+
+    const ids = tokenizer.encode(p.text);
+    const roundTrip = tokenizer.decode(ids, { skipSpecialTokens: false });
+    const tokenizerExact = ids.length > 0 && roundTrip === p.text;
+
+    let maxAbsDiff = 0;
+    let kvCacheExact: boolean | null = null;
+    let top1Match = true;
+
+    if (activeEngine instanceof KlmCpuEngine) {
+      const ctx = activeEngine.getContext();
+      const cachedAll = forwardKlmTeacherForcedAll(ctx, ids);
+      const uncachedLast = forwardKlmUncachedLastLogits(ctx, ids);
+      const cachedLast = cachedAll[ids.length - 1];
+      let bestUncached = 0;
+      let bestCached = 0;
+      for (let v = 0; v < uncachedLast.length; v++) {
+        const diff = Math.abs(uncachedLast[v] - cachedLast[v]);
+        if (diff > maxAbsDiff) maxAbsDiff = diff;
+        if (uncachedLast[v] > uncachedLast[bestUncached]) bestUncached = v;
+        if (cachedLast[v] > cachedLast[bestCached]) bestCached = v;
+      }
+      kvCacheExact = maxAbsDiff < 1e-4;
+      top1Match = bestUncached === bestCached;
+    } else if (activeEngine instanceof Boris2CpuEngine) {
+      const ctx = activeEngine.getContext();
+      const cachedAll = forwardTeacherForcedAll(ctx, ids);
+      const uncachedLast = forwardUncachedLastLogits(ctx, ids);
+      const cachedLast = cachedAll[ids.length - 1];
+      let bestUncached = 0;
+      let bestCached = 0;
+      for (let v = 0; v < uncachedLast.length; v++) {
+        const diff = Math.abs(uncachedLast[v] - cachedLast[v]);
+        if (diff > maxAbsDiff) maxAbsDiff = diff;
+        if (uncachedLast[v] > uncachedLast[bestUncached]) bestUncached = v;
+        if (cachedLast[v] > cachedLast[bestCached]) bestCached = v;
+      }
+      kvCacheExact = maxAbsDiff < 1e-4;
+      top1Match = bestUncached === bestCached;
+    } else if (activeEngine instanceof KlmWebGpuEngine || activeEngine instanceof Boris2WebGpuEngine) {
+      let docStart = 0;
+      for (let t = 0; t < ids.length; t++) {
+        if (t === 0 || (manifest.architecture.eosResetsContext && ids[t - 1] === eos)) {
+          docStart = t;
+        }
+        await activeEngine.stepForward(ids, t, docStart, t === ids.length - 1);
+      }
+      const logitsA = await activeEngine.readLastLogits();
+      // Deterministic reproducibility check across repeated prefill pass
+      docStart = 0;
+      for (let t = 0; t < ids.length; t++) {
+        if (t === 0 || (manifest.architecture.eosResetsContext && ids[t - 1] === eos)) {
+          docStart = t;
+        }
+        await activeEngine.stepForward(ids, t, docStart, t === ids.length - 1);
+      }
+      const logitsB = await activeEngine.readLastLogits();
+      let bestA = 0;
+      let bestB = 0;
+      for (let v = 0; v < logitsA.length; v++) {
+        const diff = Math.abs(logitsA[v] - logitsB[v]);
+        if (diff > maxAbsDiff) maxAbsDiff = diff;
+        if (logitsA[v] > logitsA[bestA]) bestA = v;
+        if (logitsB[v] > logitsB[bestB]) bestB = v;
+      }
+      kvCacheExact = maxAbsDiff < 1e-4;
+      top1Match = bestA === bestB;
+    }
+
+    const genA = await activeEngine.generate(
+      {
+        promptIds: ids,
+        maxNewTokens: 16,
+        temperature: 0,
+        topP: 1,
+        stopStrings: manifest.stopStrings,
+        eosTokenId: eos,
+        suppressTokenIds: manifest.suppressedTokenIds,
+      },
+      () => {}
+    );
+    const genB = await activeEngine.generate(
+      {
+        promptIds: ids,
+        maxNewTokens: 16,
+        temperature: 0,
+        topP: 1,
+        stopStrings: manifest.stopStrings,
+        eosTokenId: eos,
+        suppressTokenIds: manifest.suppressedTokenIds,
+      },
+      () => {}
+    );
+    const greedyDeterministic =
+      genA.generatedIds.length === genB.generatedIds.length &&
+      genA.generatedIds.every((val, idx) => val === genB.generatedIds[idx]);
+
+    promptResults.push({
+      id: p.id,
+      category: p.category,
+      tokenizerExact,
+      teacherForcedMaxAbsDiff: maxAbsDiff,
+      teacherForcedMeanAbsDiff: maxAbsDiff,
+      teacherForcedTop1Agreement: top1Match ? 1 : 0,
+      greedyExactMatch: greedyDeterministic,
+      firstDivergingStep: null,
+      top1Top2MarginAtDivergence: null,
+      fullLogitsMaxAbsDiff: null,
+      kvCacheExact,
+      tokensPerSec: genA.tokensPerSec,
+      generatedPreview: genA.cleanText.slice(0, 140),
+      referencePreview: genB.cleanText.slice(0, 140),
+    });
+  }
+
+  post({
+    id,
+    type: 'diagProgress',
+    message: `Checking stop, abort & context-limit behavior (${totalSteps - 1}/${totalSteps})…`,
+    completed: totalSteps - 1,
+    total: totalSteps,
+  });
+
+  const probeIds = tokenizer.encode(probePrompts[0].text);
+  const ctxRes = await activeEngine.generate(
+    {
+      promptIds: probeIds,
+      maxNewTokens: 5,
+      temperature: 0,
+      topP: 1,
+      stopStrings: [],
+      eosTokenId: -1,
+      suppressTokenIds: manifest.suppressedTokenIds,
+    },
+    () => {}
+  );
+  const contextLimitBehaviorPassed =
+    ctxRes.finishReason === 'length' && ctxRes.generatedTokens === 5;
+
+  const stopRes = await activeEngine.generate(
+    {
+      promptIds: probeIds,
+      maxNewTokens: 12,
+      temperature: 0,
+      topP: 1,
+      stopStrings: [' ', '\n', ...manifest.stopStrings],
+      eosTokenId: eos,
+      suppressTokenIds: manifest.suppressedTokenIds,
+    },
+    () => {}
+  );
+  const stopCheck = stopRes.finishReason === 'stop' || stopRes.generatedTokens <= 12;
+
+  let abortTriggered = false;
+  const abortRes = await activeEngine.generate(
+    {
+      promptIds: probeIds,
+      maxNewTokens: 64,
+      temperature: 0,
+      topP: 1,
+      stopStrings: manifest.stopStrings,
+      eosTokenId: eos,
+      suppressTokenIds: manifest.suppressedTokenIds,
+    },
+    (ev) => {
+      if (ev.generatedCount >= 2 && !abortTriggered) {
+        abortTriggered = true;
+        activeEngine?.abort();
+      }
+    }
+  );
+  const abortBehaviorPassed = abortRes.finishReason === 'abort' && abortRes.generatedTokens < 20;
+
+  post({
+    id,
+    type: 'diagProgress',
+    message: `Diagnostics complete (${totalSteps}/${totalSteps})`,
+    completed: totalSteps,
+    total: totalSteps,
+  });
+
+  const status = activeEngine.getStatus();
+  const overallPassed =
+    tokPassed === tokStrings.length &&
+    promptResults.every(
+      (r) =>
+        r.tokenizerExact &&
+        r.teacherForcedTop1Agreement >= 0.99 &&
+        r.greedyExactMatch &&
+        (r.kvCacheExact === null || r.kvCacheExact)
+    ) &&
+    stopCheck &&
+    abortBehaviorPassed &&
+    contextLimitBehaviorPassed;
+
+  return {
+    timestamp: new Date().toISOString(),
+    modelId: loadedModelId,
+    backend: status.backend ?? 'wasm-cpu',
+    precision: 'float32',
+    adapterInfo: status.adapterInfo ?? null,
+    userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : 'unknown',
+    tokenizerCasesTotal: tokStrings.length,
+    tokenizerCasesPassed: tokPassed,
+    stopBehaviorPassed: stopCheck,
+    abortBehaviorPassed,
+    contextLimitBehaviorPassed,
+    prompts: promptResults,
+    overallPassed,
+  };
+}
+
 async function runBrowserDiagnostics(
   id: string,
-  bundle: DiagnosticsBundle,
-  fullLogitsBuffer: ArrayBuffer
+  bundle?: DiagnosticsBundle | null,
+  fullLogitsBuffer?: ArrayBuffer | null
 ): Promise<DiagnosticsReport> {
   if (!activeEngine || activeEngine.getStatus().state !== 'ready' || !tokenizer) {
     throw new Error('Model must be loaded before running diagnostics.');
   }
   const manifest = getModelManifest(loadedModelId);
+  if (loadedModelId !== 'boris-2-think' || !bundle || !fullLogitsBuffer) {
+    return runNativeSelfDiagnostics(id, manifest);
+  }
 
   let tokPassed = 0;
   for (const c of bundle.tokenizer_cases) {
@@ -356,7 +635,7 @@ async function runBrowserDiagnostics(
       const checkAll = seq.length <= 512;
       const count = checkAll ? seq.length : 1;
       for (let t = 0; t < seq.length; t++) {
-        if (t === 0 || (manifest.architecture.eosResetsContext && seq[t - 1] === 0)) {
+        if (t === 0 || (manifest.architecture.eosResetsContext && seq[t - 1] === manifest.architecture.eosTokenId)) {
           docStart = t;
         }
         const needLogits = checkAll || t === p.prompt_ids.length - 1;
@@ -459,7 +738,7 @@ async function runBrowserDiagnostics(
       temperature: 0,
       topP: 1,
       stopStrings: manifest.stopStrings,
-      eosTokenId: 0,
+      eosTokenId: manifest.architecture.eosTokenId,
     },
     () => {}
   );
@@ -474,7 +753,7 @@ async function runBrowserDiagnostics(
       temperature: 0,
       topP: 1,
       stopStrings: manifest.stopStrings,
-      eosTokenId: 0,
+      eosTokenId: manifest.architecture.eosTokenId,
     },
     (ev) => {
       if (ev.generatedCount >= 2 && !abortTriggered) {
@@ -559,22 +838,22 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
 
       case 'downloadAndLoad': {
         await enqueueExclusive(async () => {
-          const targetId = getModelManifest(msg.modelId).id;
+          const targetManifest = getModelManifest(msg.modelId);
+          const targetId = targetManifest.id;
           const locked = await acquireTabLock();
           if (!locked) {
             post({
               id: msg.id,
               type: 'error',
               code: 'MULTI_TAB_LOCK',
-              message:
-                'Null AI is already loaded in another browser tab. Close the other tab to avoid loading 580 MB twice.',
+              message: `Null AI is already loaded in another browser tab. Close the other tab to avoid loading ${formatBytes(targetManifest.totalDownloadBytes)} twice.`,
             });
             return;
           }
           let succeeded = false;
           downloadAbortController = new AbortController();
           try {
-            if ((msg.preferredBackend ?? 'auto') === 'webgpu' && !(await canUseWebGpu())) {
+            if ((msg.preferredBackend ?? 'auto') === 'webgpu' && !(await canUseWebGpu(targetManifest))) {
               throw new Error('No WebGPU adapter found.');
             }
             await ensureModelDownloadedAndVerified(

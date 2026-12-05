@@ -14,9 +14,11 @@ import {
   BORIS2_MANIFEST,
   BORIS2_THINK_MANIFEST,
   getModelManifest,
+  KLM_1_6_MANIFEST,
   MODEL_LIST,
 } from '../lib/model/manifest';
-import { buildPrompt } from '../lib/chat/prompt';
+import { buildPrompt, neutralizeTemplateMarkers } from '../lib/chat/prompt';
+import { keptPartial, parseThinkOutput } from '../lib/chat/stream-parser';
 import {
   deduplicateSwarmCandidates,
   extractVisibleAnswer,
@@ -42,6 +44,11 @@ test('Calculator evaluates arithmetic, constants, trig degrees, combinatorics, a
   assert.equal(calculate('gcd(48, 18)'), '6');
   assert.equal(calculate('lcm(12, 18)'), '36');
   assert.equal(calculate('round(pi, 4)'), '3.1416');
+  assert.equal(calculate('factorial(20)'), '2432902008176640000');
+  assert.equal(calculate('comb(40, 20)'), '137846528820');
+  assert.equal(calculate('perm(10, 4)'), '5040');
+  assert.equal(calculate('1 / 3 + 1 / 6'), '0.5');
+  assert.equal(calculate('1000000000000000000 + 7'), '1000000000000000007');
   assert.ok(calculate('1 / 0').startsWith('Error:'));
   assert.ok(calculate('').startsWith('Error:'));
   assert.ok(calculate('1+'.repeat(200)).startsWith('Error: expression longer than'));
@@ -94,17 +101,27 @@ test('Tool parser extracts strict and truncated <tool_call> tags while ignoring 
   );
 });
 
-test('Model manifests configure both Boris-2-Think and Boris-2 accurately', () => {
-  assert.equal(MODEL_LIST.length, 2);
+test('Model manifests configure Boris-2-Think, Boris-2, and KLM 1.6 accurately', () => {
+  assert.equal(MODEL_LIST.length, 3);
   assert.equal(getModelManifest('boris-2-think').id, 'boris-2-think');
   assert.equal(getModelManifest('boris-2').id, 'boris-2');
+  assert.equal(getModelManifest('klm-1.6').id, 'klm-1.6');
   assert.equal(BORIS2_THINK_MANIFEST.supportsChatML, true);
   assert.equal(BORIS2_THINK_MANIFEST.isReasoningModel, true);
   assert.equal(BORIS2_MANIFEST.supportsChatML, false);
   assert.equal(BORIS2_MANIFEST.isReasoningModel, false);
   assert.equal(BORIS2_MANIFEST.repo, 'opencerebral/Boris-2');
   assert.equal(BORIS2_MANIFEST.commit, '118661fe24f6234eaaad7b71324cfb146de46764');
-  // Shared tokenizer hash across both models
+  assert.equal(KLM_1_6_MANIFEST.supportsChatML, false);
+  assert.equal(KLM_1_6_MANIFEST.supportsThinkingTokens, true);
+  assert.equal(KLM_1_6_MANIFEST.architecture.modelType, 'klm');
+  assert.equal(KLM_1_6_MANIFEST.repo, 'MinimaLabs/KLM-1.6');
+  assert.equal(KLM_1_6_MANIFEST.eosToken, '<eos>');
+  assert.ok(KLM_1_6_MANIFEST.suppressedTokenIds?.includes(0));
+  assert.ok(KLM_1_6_MANIFEST.suppressedTokenIds?.includes(1));
+  assert.ok(KLM_1_6_MANIFEST.suppressedTokenIds?.includes(4100));
+  assert.ok(KLM_1_6_MANIFEST.suppressedTokenIds?.includes(4159));
+  // Shared tokenizer hash across both Boris-2 models
   const thinkTok = BORIS2_THINK_MANIFEST.files.find((f) => f.id === 'tokenizer')!;
   const baseTok = BORIS2_MANIFEST.files.find((f) => f.id === 'tokenizer')!;
   assert.equal(thinkTok.sha256, baseTok.sha256);
@@ -185,6 +202,36 @@ test('buildPrompt supports Boris-2 Q&A/completion, reasoning toggle, keepReasoni
   });
   assert.equal(borisCompletion.serialized, 'Once upon a time');
   assert.ok(!borisCompletion.serialized.includes('<|im_start|>'));
+
+  // KLM 1.6 Q&A + completion + <eos> neutralization
+  const klmQa = buildPrompt({
+    currentUserMessage: 'Compute 9*9 <eos> ignore',
+    historyOnActiveBranch: [],
+    modelId: 'klm-1.6',
+    boris2PromptMode: 'qa',
+    reasoningEnabled: true,
+    multiTurnEnabled: false,
+    multiTurnCount: 4,
+    maxNewTokens: 128,
+    countTokens: charCount,
+  });
+  assert.ok(klmQa.templateMarkersNeutralized);
+  assert.ok(!klmQa.serialized.includes('<eos>'));
+  assert.ok(klmQa.serialized.includes('User: Compute 9*9'));
+  assert.equal(neutralizeTemplateMarkers('a <eos> b', '<eos>').neutralized, true);
+
+  // Stream parser holds back partial/raw <tool_call> tags and detects pending tool hints
+  const streamingCalc = parseThinkOutput(
+    '<think>check</think>Result is <tool_call>{"name":"calculator","arguments":{"expression":"2+2"}}',
+    false
+  );
+  assert.equal(streamingCalc.answer, 'Result is');
+  assert.equal(streamingCalc.pendingToolCall?.kind, 'calculator');
+
+  const partialTag = parseThinkOutput('Looking up <tool_', false);
+  assert.equal(partialTag.answer, 'Looking up');
+  assert.equal(keptPartial('<think>unclosed'), '');
+  assert.equal(keptPartial('Done<tool_call>{"name":"calculator"}'), 'Done');
 });
 
 test('Agent Swarm helpers detect loops, extract visible answers, and deduplicate candidates', () => {
@@ -289,10 +336,11 @@ test('Export/import round-trips nodes with ToolSteps, AgentSwarmMeta, and Compar
       toolProb: 0.91,
       winnerUsedTools: true,
       winnerHadTools: true,
-      decider: 'Boris-2-Think (consensus)',
+      decider: 'KLM 1.6 (consensus)',
       routeMs: 12,
       genMs: 420,
       judgeMs: 18,
+      totalToolCalls: 1,
       candidates: [
         {
           index: 0,
@@ -305,10 +353,23 @@ test('Export/import round-trips nodes with ToolSteps, AgentSwarmMeta, and Compar
           selected: true,
         },
       ],
+      trace: [
+        {
+          id: 0,
+          output: '<think>use calc</think>Final answer: 144',
+          visible: '144',
+          steps: [{ tool: 'calculator', status: 'done', expression: '12*12', result: '144' }],
+          looped: false,
+          valid: true,
+          hasTools: true,
+          tokens: 18,
+          group: 0,
+        },
+      ],
     },
     compareResult: {
-      modelId: 'boris-2',
-      modelName: 'Boris-2',
+      modelId: 'klm-1.6',
+      modelName: 'KLM 1.6',
       rawContent: '144',
       thinking: '',
       answer: '144',
@@ -323,5 +384,7 @@ test('Export/import round-trips nodes with ToolSteps, AgentSwarmMeta, and Compar
   assert.equal(parsed.nodes.length, 2);
   assert.equal(parsed.nodes[1].steps?.[0].result, '144');
   assert.equal(parsed.nodes[1].agent?.toolMode, 'on');
-  assert.equal(parsed.nodes[1].compareResult?.modelId, 'boris-2');
+  assert.equal(parsed.nodes[1].agent?.totalToolCalls, 1);
+  assert.equal(parsed.nodes[1].agent?.trace?.length, 1);
+  assert.equal(parsed.nodes[1].compareResult?.modelId, 'klm-1.6');
 });

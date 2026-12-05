@@ -7,6 +7,20 @@ export interface SampleOptions {
   topP: number;
   repetitionPenalty?: number;
   recentTokenIds?: ArrayLike<number>;
+  suppressTokenIds?: ArrayLike<number>;
+}
+
+export function applySuppressedTokensInPlace(
+  logits: Float32Array,
+  suppressTokenIds?: ArrayLike<number>
+): void {
+  if (!suppressTokenIds || suppressTokenIds.length === 0) return;
+  for (let i = 0; i < suppressTokenIds.length; i++) {
+    const tid = suppressTokenIds[i];
+    if (tid >= 0 && tid < logits.length) {
+      logits[tid] = -Infinity;
+    }
+  }
 }
 
 export function argmaxLogits(logits: Float32Array): number {
@@ -30,17 +44,27 @@ export function sampleFromLogits(
   if (logits.length === 0) return 0;
 
   let working = logits;
+  const hasSuppress = Boolean(opts.suppressTokenIds && opts.suppressTokenIds.length > 0);
   const repPenalty = opts.repetitionPenalty ?? 1.0;
-  if (repPenalty > 1.0 && opts.recentTokenIds && opts.recentTokenIds.length > 0) {
+  const hasRep = repPenalty > 1.0 && Boolean(opts.recentTokenIds && opts.recentTokenIds.length > 0);
+
+  if (hasSuppress || hasRep) {
     working = new Float32Array(logits);
-    const seen = new Set<number>();
-    const start = Math.max(0, opts.recentTokenIds.length - 128);
-    for (let i = start; i < opts.recentTokenIds.length; i++) {
-      const tid = opts.recentTokenIds[i];
-      if (tid >= 0 && tid < working.length && !seen.has(tid)) {
-        seen.add(tid);
-        const val = working[tid];
-        working[tid] = val >= 0 ? val / repPenalty : val * repPenalty;
+    if (hasSuppress) {
+      applySuppressedTokensInPlace(working, opts.suppressTokenIds);
+    }
+    if (hasRep && opts.recentTokenIds) {
+      const seen = new Set<number>();
+      const start = Math.max(0, opts.recentTokenIds.length - 128);
+      for (let i = start; i < opts.recentTokenIds.length; i++) {
+        const tid = opts.recentTokenIds[i];
+        if (tid >= 0 && tid < working.length && !seen.has(tid)) {
+          seen.add(tid);
+          const val = working[tid];
+          if (Number.isFinite(val)) {
+            working[tid] = val >= 0 ? val / repPenalty : val * repPenalty;
+          }
+        }
       }
     }
   }

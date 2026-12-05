@@ -27,6 +27,7 @@ import {
   type ChatNode,
   type NodeStatus,
 } from '../lib/chat/tree';
+import { getModelManifest } from '../lib/model/manifest';
 import { useAppStore } from '../lib/store/app-store';
 import { copyToClipboard } from '../lib/utils';
 import { MarkdownContent } from './MarkdownContent';
@@ -236,6 +237,7 @@ function ToolStepCard({ step }: { step: ToolStep }) {
 
 function AgentSwarmCard({ agent }: { agent: AgentSwarmMeta }) {
   const [open, setOpen] = useState(false);
+  const [traceOpen, setTraceOpen] = useState(false);
   const confPct = Math.round(agent.confidence * 100);
 
   return (
@@ -258,6 +260,7 @@ function AgentSwarmCard({ agent }: { agent: AgentSwarmMeta }) {
         <div className="flex items-center gap-2 text-[11px] font-mono text-[var(--text-muted)]">
           <span>
             {agent.votes} votes · {agent.unique} unique · tools:{agent.toolMode}
+            {agent.totalToolCalls ? ` (${agent.totalToolCalls})` : ''}
           </span>
           <ChevronDown
             className={`h-3.5 w-3.5 transition-transform ${open ? 'rotate-0' : '-rotate-90'}`}
@@ -320,6 +323,51 @@ function AgentSwarmCard({ agent }: { agent: AgentSwarmMeta }) {
               );
             })}
           </div>
+
+          {agent.trace && agent.trace.length > 0 && (
+            <div className="border-t border-[var(--border-subtle)] pt-2">
+              <button
+                type="button"
+                aria-expanded={traceOpen}
+                onClick={() => setTraceOpen((v) => !v)}
+                className="flex w-full items-center justify-between rounded px-1 py-1 text-left font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)]/60 hover:text-[var(--text-primary)]"
+              >
+                <span>Swarm Trace ({agent.trace.length} trajectories)</span>
+                <ChevronDown
+                  className={`h-3.5 w-3.5 transition-transform ${
+                    traceOpen ? 'rotate-0' : '-rotate-90'
+                  }`}
+                />
+              </button>
+              {traceOpen && (
+                <div className="mt-1.5 max-h-64 space-y-1.5 overflow-y-auto pr-0.5">
+                  {agent.trace.map((entry) => (
+                    <div
+                      key={entry.id}
+                      className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-[11px]"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[var(--text-muted)]">
+                        <span className="font-semibold text-[var(--text-primary)]">
+                          Trajectory #{entry.id + 1}
+                          {entry.group !== undefined && entry.group !== null
+                            ? ` · group ${entry.group + 1}`
+                            : ''}
+                        </span>
+                        <span>
+                          {entry.valid ? 'valid' : entry.looped ? 'looped' : 'invalid'}
+                          {entry.steps.length > 0 ? ` · ${entry.steps.length} tools` : ''} ·{' '}
+                          {entry.tokens} tok
+                        </span>
+                      </div>
+                      <p className="mt-1 line-clamp-3 font-sans text-[11px] text-[var(--text-secondary)]">
+                        {entry.visible || entry.output || '(empty)'}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -373,6 +421,7 @@ function AssistantColumn({
       ? thinkingOverride.open
       : defaultThinkingOpen;
   const [elapsedSec, setElapsedSec] = useState<number>(0);
+  const [thinkingCopied, setThinkingCopied] = useState(false);
 
   useEffect(() => {
     if (!isThisStreaming || !thinkingStartTimeMs) return;
@@ -409,21 +458,43 @@ function AssistantColumn({
       {/* Thinking block */}
       {isThisStreaming || hasThinking ? (
         <div className="mb-3 w-full">
-          <button
-            type="button"
-            aria-expanded={thinkingOpen}
-            onClick={() =>
-              setThinkingOverride({ forStreaming: isThisStreaming, open: !thinkingOpen })
-            }
-            className="inline-flex min-h-8 items-center gap-1.5 rounded-md px-1 text-xs font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
-          >
-            <ChevronDown
-              className={`h-3.5 w-3.5 transition-transform duration-150 ${
-                thinkingOpen ? 'rotate-0' : '-rotate-90'
-              }`}
-            />
-            <span className="tabular-nums">{durationLabel}</span>
-          </button>
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              aria-expanded={thinkingOpen}
+              onClick={() =>
+                setThinkingOverride({ forStreaming: isThisStreaming, open: !thinkingOpen })
+              }
+              className="inline-flex min-h-8 items-center gap-1.5 rounded-md px-1 text-xs font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+            >
+              <ChevronDown
+                className={`h-3.5 w-3.5 transition-transform duration-150 ${
+                  thinkingOpen ? 'rotate-0' : '-rotate-90'
+                }`}
+              />
+              <span className="tabular-nums">{durationLabel}</span>
+            </button>
+            {hasThinking && (
+              <button
+                type="button"
+                onClick={async () => {
+                  if (await copyToClipboard(thinking)) {
+                    setThinkingCopied(true);
+                    setTimeout(() => setThinkingCopied(false), 1600);
+                  }
+                }}
+                aria-label="Copy thinking trace"
+                className="inline-flex min-h-7 items-center gap-1 rounded px-1.5 text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]"
+              >
+                {thinkingCopied ? (
+                  <Check className="h-3 w-3" />
+                ) : (
+                  <Copy className="h-3 w-3" />
+                )}
+                <span>{thinkingCopied ? 'Copied' : 'Copy'}</span>
+              </button>
+            )}
+          </div>
 
           <AnimatePresence initial={false}>
             {thinkingOpen && (
@@ -547,6 +618,7 @@ export function MessageItem({
     thinkingStartTimeMs,
     editUserNode,
     regenerateAssistantNode,
+    retryCompareSlot,
     switchBranch,
   } = useAppStore();
 
@@ -711,7 +783,7 @@ export function MessageItem({
         <div className="grid w-full grid-cols-1 gap-4 lg:grid-cols-2">
           <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
             <AssistantColumn
-              modelLabel={`${node.metadata?.modelName || 'Primary'} · 144M FP32`}
+              modelLabel={`${node.metadata?.modelName || 'Primary'} · ${getModelManifest(node.metadata?.modelId).paramLabel} FP32`}
               rawContent={node.rawContent}
               thinking={node.thinking}
               answer={node.answer}
@@ -729,7 +801,7 @@ export function MessageItem({
           </div>
           <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
             <AssistantColumn
-              modelLabel={`${node.compareResult.modelName} · 144M FP32`}
+              modelLabel={`${node.compareResult.modelName} · ${getModelManifest(node.compareResult.modelId).paramLabel} FP32`}
               rawContent={node.compareResult.rawContent}
               thinking={node.compareResult.thinking}
               answer={node.compareResult.answer}
@@ -742,6 +814,7 @@ export function MessageItem({
               thinkingStartTimeMs={thinkingStartTimeMs}
               expandThinkingByDefault={settings.expandThinkingByDefault}
               isGenerating={isGenerating}
+              onRetry={() => void retryCompareSlot(node.id)}
             />
           </div>
         </div>

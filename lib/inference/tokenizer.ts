@@ -1,6 +1,6 @@
 /**
  * Exact ByteLevel BPE Tokenizer matching Hugging Face tokenizers (tokenizer.json)
- * for opencerebral/Boris-2-Think.
+ * for Boris-2-Think, Boris-2, and KLM-1.6.
  */
 
 export interface AddedTokenSpec {
@@ -13,9 +13,16 @@ export interface AddedTokenSpec {
   special: boolean;
 }
 
+export interface PreTokenizerSpec {
+  type: string;
+  pattern?: { Regex?: string; String?: string };
+  pretokenizers?: PreTokenizerSpec[];
+}
+
 export interface TokenizerJson {
   version?: string;
   added_tokens?: AddedTokenSpec[];
+  pre_tokenizer?: PreTokenizerSpec | null;
   model: {
     type: string;
     vocab: Record<string, number>;
@@ -51,27 +58,105 @@ function buildByteToUnicode(): { byteToChar: string[]; charToByte: Map<string, n
 
 const { byteToChar: BYTE_TO_CHAR, charToByte: CHAR_TO_BYTE } = buildByteToUnicode();
 
-// GPT-2 ByteLevel pre-tokenization regex.
+// Default GPT-2 / Boris-2 ByteLevel pre-tokenization regex.
 const GPT2_SPLIT_RE =
   /'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+/gu;
+
+/**
+ * Convert Rust/Python `(?i:...)` inline case-insensitive groups into ES-compatible
+ * non-capturing groups so the compiled RegExp runs across all browsers & Node 20+.
+ */
+export function compilePreTokenizerRegex(pattern: string): RegExp {
+  let out = '';
+  let i = 0;
+  while (i < pattern.length) {
+    if (pattern.startsWith('(?i:', i)) {
+      i += 4;
+      let depth = 1;
+      let inClass = false;
+      let inner = '';
+      while (i < pattern.length && depth > 0) {
+        const ch = pattern[i];
+        if (ch === '\\' && i + 1 < pattern.length) {
+          inner += ch + pattern[i + 1];
+          i += 2;
+          continue;
+        }
+        if (ch === '[' && !inClass) {
+          inClass = true;
+          inner += ch;
+          i++;
+          continue;
+        }
+        if (ch === ']' && inClass) {
+          inClass = false;
+          inner += ch;
+          i++;
+          continue;
+        }
+        if (!inClass) {
+          if (ch === '(') depth++;
+          else if (ch === ')') {
+            depth--;
+            if (depth === 0) {
+              i++;
+              break;
+            }
+          }
+        }
+        if (!inClass && ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'))) {
+          inner += `[${ch.toLowerCase()}${ch.toUpperCase()}]`;
+        } else {
+          inner += ch;
+        }
+        i++;
+      }
+      out += `(?:${inner})`;
+    } else {
+      out += pattern[i];
+      i++;
+    }
+  }
+  return new RegExp(out, 'gu');
+}
+
+function extractSplitRegex(preTokenizer?: PreTokenizerSpec | null): RegExp {
+  if (!preTokenizer) return new RegExp(GPT2_SPLIT_RE.source, 'gu');
+  if (preTokenizer.type === 'Split' && preTokenizer.pattern?.Regex) {
+    return compilePreTokenizerRegex(preTokenizer.pattern.Regex);
+  }
+  if (preTokenizer.type === 'Sequence' && Array.isArray(preTokenizer.pretokenizers)) {
+    for (const sub of preTokenizer.pretokenizers) {
+      if (sub.type === 'Split' && sub.pattern?.Regex) {
+        return compilePreTokenizerRegex(sub.pattern.Regex);
+      }
+    }
+  }
+  return new RegExp(GPT2_SPLIT_RE.source, 'gu');
+}
 
 export class Boris2Tokenizer {
   private readonly vocab: Map<string, number>;
   private readonly idToToken: string[];
   private readonly mergeRanks: Map<string, Map<string, number>>;
   private readonly addedTokens: AddedTokenSpec[];
+  private readonly addedTokenMap: Map<string, AddedTokenSpec>;
   private readonly specialTokenIds: Set<number>;
   private readonly addedTokenRegex: RegExp | null;
+  private readonly splitRegex: RegExp;
   private readonly bpeCache = new Map<string, string[]>();
   private readonly encoder = new TextEncoder();
   private readonly decoder = new TextDecoder('utf-8', { fatal: false });
-  public readonly eosTokenId = 0;
-  public readonly padTokenId = 0;
+  public readonly bosTokenId: number | null;
+  public readonly eosTokenId: number;
+  public readonly padTokenId: number;
 
   constructor(json: TokenizerJson) {
     if (json.model.type !== 'BPE') {
       throw new Error(`Unsupported tokenizer model type: ${json.model.type}`);
     }
+
+    this.splitRegex = extractSplitRegex(json.pre_tokenizer);
 
     this.vocab = new Map<string, number>();
     let maxId = -1;
@@ -83,11 +168,13 @@ export class Boris2Tokenizer {
     this.addedTokens = [...(json.added_tokens ?? [])].sort(
       (a, b) => b.content.length - a.content.length
     );
+    this.addedTokenMap = new Map<string, AddedTokenSpec>();
     this.specialTokenIds = new Set<number>();
     for (const at of this.addedTokens) {
       if (!this.vocab.has(at.content)) {
         this.vocab.set(at.content, at.id);
       }
+      this.addedTokenMap.set(at.content, at);
       if (at.id > maxId) maxId = at.id;
       if (at.special) {
         this.specialTokenIds.add(at.id);
@@ -98,6 +185,14 @@ export class Boris2Tokenizer {
     for (const [tok, id] of this.vocab.entries()) {
       this.idToToken[id] = tok;
     }
+
+    this.eosTokenId =
+      this.vocab.get('<eos>') ??
+      this.vocab.get('<|endoftext|>') ??
+      this.vocab.get('</s>') ??
+      0;
+    this.bosTokenId = this.vocab.get('<bos>') ?? this.vocab.get('<s>') ?? null;
+    this.padTokenId = this.vocab.get('<pad>') ?? this.eosTokenId;
 
     this.mergeRanks = new Map();
     const merges = json.model.merges;
@@ -169,10 +264,14 @@ export class Boris2Tokenizer {
 
   private encodeNormalSegment(text: string, out: number[]): void {
     if (!text) return;
-    GPT2_SPLIT_RE.lastIndex = 0;
+    this.splitRegex.lastIndex = 0;
     let match: RegExpExecArray | null;
-    while ((match = GPT2_SPLIT_RE.exec(text)) !== null) {
+    while ((match = this.splitRegex.exec(text)) !== null) {
       const piece = match[0];
+      if (!piece) {
+        this.splitRegex.lastIndex++;
+        continue;
+      }
       const bytes = this.encoder.encode(piece);
       let byteEncoded = '';
       for (let i = 0; i < bytes.length; i++) {
@@ -202,9 +301,6 @@ export class Boris2Tokenizer {
       return out;
     }
 
-    const addedMap = new Map<string, AddedTokenSpec>();
-    for (const at of this.addedTokens) addedMap.set(at.content, at);
-
     let lastIdx = 0;
     this.addedTokenRegex.lastIndex = 0;
     let m: RegExpExecArray | null;
@@ -212,7 +308,7 @@ export class Boris2Tokenizer {
       if (m.index > lastIdx) {
         this.encodeNormalSegment(text.slice(lastIdx, m.index), out);
       }
-      const spec = addedMap.get(m[0]);
+      const spec = this.addedTokenMap.get(m[0]);
       if (spec) {
         out.push(spec.id);
       }
@@ -269,3 +365,5 @@ export class Boris2Tokenizer {
     return this.idToToken.length;
   }
 }
+
+export const BpeTokenizer = Boris2Tokenizer;

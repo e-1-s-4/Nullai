@@ -158,10 +158,15 @@ export function ChatWorkspace() {
   const compareManifest = settings.compareModelId
     ? getModelManifest(settings.compareModelId)
     : null;
-  const usesBoris2Base =
-    settings.activeModelId === 'boris-2' || settings.compareModelId === 'boris-2';
-  const usesThinkingModel =
-    settings.activeModelId === 'boris-2-think' || settings.compareModelId === 'boris-2-think';
+  const usesBasePromptMode =
+    !activeManifest.supportsChatML ||
+    Boolean(compareManifest && !compareManifest.supportsChatML);
+  const usesThinkingModel = Boolean(
+    activeManifest.supportsChatML ||
+      activeManifest.supportsThinkingTokens ||
+      compareManifest?.supportsChatML ||
+      compareManifest?.supportsThinkingTokens
+  );
 
   const activeToolCount = [
     settings.toolSearch,
@@ -171,12 +176,11 @@ export function ChatWorkspace() {
     settings.toolWeather,
   ].filter(Boolean).length;
 
-  const examplePrompts =
-    settings.activeModelId === 'boris-2'
-      ? settings.boris2PromptMode === 'completion'
-        ? BASE_COMPLETION_PROMPTS
-        : BASE_QA_PROMPTS
-      : THINK_EXAMPLE_PROMPTS;
+  const examplePrompts = !activeManifest.supportsChatML
+    ? settings.boris2PromptMode === 'completion'
+      ? BASE_COMPLETION_PROMPTS
+      : BASE_QA_PROMPTS
+    : THINK_EXAMPLE_PROMPTS;
 
   // Register Service Worker in production only
   useEffect(() => {
@@ -466,12 +470,12 @@ export function ChatWorkspace() {
             </select>
           </label>
 
-          {/* Boris-2 prompt mode toggle when Boris-2 is active or compared */}
-          {usesBoris2Base && (
+          {/* Base-model prompt mode toggle when Boris-2 or KLM 1.6 is active or compared */}
+          {usesBasePromptMode && (
             <div
               className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-[11px]"
               role="group"
-              aria-label="Boris-2 prompt mode"
+              aria-label="Base model prompt mode"
             >
               <button
                 type="button"
@@ -618,9 +622,9 @@ export function ChatWorkspace() {
             <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2 text-xs text-[var(--text-secondary)]">
               <div className={`mx-auto flex ${maxWidthClass} items-start justify-between gap-3`}>
                 <p>
-                  {activeManifest.displayName} is a 144M-parameter local model running completely in
-                  your browser. It excels at short questions, arithmetic, tool-assisted lookups, and
-                  swarm verification, and can still make mistakes.
+                  {activeManifest.displayName} ({activeManifest.paramLabel}) is a local model running
+                  completely in your browser. It excels at short questions, arithmetic, tool-assisted
+                  lookups, and swarm verification, and can still make mistakes.
                 </p>
                 <button
                   type="button"
@@ -1074,24 +1078,54 @@ export function ChatWorkspace() {
                               />
                             </div>
                             {settings.agentMode && (
-                              <div>
-                                <div className="flex justify-between text-[var(--text-secondary)]">
-                                  <span>Swarm agents</span>
-                                  <span className="font-mono">{settings.agentInstances}</span>
+                              <>
+                                <div>
+                                  <div className="flex justify-between text-[var(--text-secondary)]">
+                                    <span>Swarm agents</span>
+                                    <span className="font-mono">{settings.agentInstances}</span>
+                                  </div>
+                                  <input
+                                    type="range"
+                                    min={2}
+                                    max={20}
+                                    step={1}
+                                    value={settings.agentInstances}
+                                    onChange={(e) =>
+                                      void updateSettings({
+                                        agentInstances: parseInt(e.target.value, 10),
+                                      })
+                                    }
+                                    className="mt-1 w-full accent-[var(--accent)]"
+                                  />
                                 </div>
-                                <input
-                                  type="range"
-                                  min={2}
-                                  max={16}
-                                  step={1}
-                                  value={settings.agentInstances}
-                                  onChange={(e) =>
-                                    void updateSettings({
-                                      agentInstances: parseInt(e.target.value, 10),
-                                    })
-                                  }
-                                  className="mt-1 w-full accent-[var(--accent)]"
-                                />
+                                <label className="flex items-center justify-between">
+                                  <span className="text-[var(--text-primary)]">Save swarm trace</span>
+                                  <input
+                                    type="checkbox"
+                                    checked={settings.agentTrace}
+                                    onChange={(e) =>
+                                      void updateSettings({ agentTrace: e.target.checked })
+                                    }
+                                    className="h-3.5 w-3.5 accent-[var(--accent)]"
+                                  />
+                                </label>
+                              </>
+                            )}
+                            {settings.systemPrompt.trim().length > 0 && (
+                              <div className="flex items-center justify-between rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px]">
+                                <span className="truncate text-[var(--text-secondary)]">
+                                  Custom system prompt active
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setQuickToolsOpen(false);
+                                    setSettingsOpen(true);
+                                  }}
+                                  className="shrink-0 font-medium text-[var(--accent)] hover:underline"
+                                >
+                                  Edit
+                                </button>
                               </div>
                             )}
                           </div>
@@ -1139,9 +1173,9 @@ export function ChatWorkspace() {
                   }}
                   placeholder={
                     canSubmitPrompt
-                      ? settings.activeModelId === 'boris-2' &&
+                      ? !activeManifest.supportsChatML &&
                         settings.boris2PromptMode === 'completion'
-                        ? 'Enter text for Boris-2 to continue…'
+                        ? `Enter text for ${activeManifest.displayName} to continue…`
                         : `Message ${activeManifest.displayName}${compareManifest ? ` vs ${compareManifest.displayName}` : ''}…`
                       : `Download ${activeManifest.displayName} to start chatting…`
                   }

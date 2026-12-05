@@ -24,7 +24,7 @@ import {
   type Conversation,
 } from '../chat/tree';
 import { buildPrompt } from '../chat/prompt';
-import { ThinkingStreamParser } from '../chat/stream-parser';
+import { keptPartial, ThinkingStreamParser } from '../chat/stream-parser';
 import {
   exportActiveBranchMarkdown,
   exportConversationsJson,
@@ -41,6 +41,7 @@ import { inferenceClient } from '../inference/client';
 import { runAgentSwarm, type SwarmLiveProgress } from '../inference/agent-swarm';
 import type { BackendKind, EngineStatus, LoadProgress } from '../inference/types';
 import {
+  getModelLoadTotalSteps,
   getModelManifest,
   type ModelId,
 } from '../model/manifest';
@@ -84,6 +85,13 @@ const INITIAL_CACHED_MODELS: Record<ModelId, CachedModelStatus> = {
   },
   'boris-2': {
     modelId: 'boris-2',
+    ready: false,
+    corruptOrIncomplete: false,
+    partialBytes: 0,
+    verifiedRecord: null,
+  },
+  'klm-1.6': {
+    modelId: 'klm-1.6',
     ready: false,
     corruptOrIncomplete: false,
     partialBytes: 0,
@@ -154,6 +162,7 @@ export interface AppState {
   sendPrompt: (text: string) => Promise<void>;
   editUserNode: (nodeId: string, newText: string) => Promise<void>;
   regenerateAssistantNode: (assistantNodeId: string) => Promise<void>;
+  retryCompareSlot: (assistantNodeId: string) => Promise<void>;
   switchBranch: (nodeId: string, delta: -1 | 1) => Promise<void>;
 
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
@@ -190,7 +199,7 @@ async function detectCapabilities(): Promise<BrowserCapabilities> {
   if (hasWebGpuApi && navigator.gpu) {
     try {
       const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-      const minStorage = 67_108_864;
+      const minStorage = 8_519_680;
       hasWebGpu = Boolean(
         adapter &&
           adapter.limits.maxStorageBufferBindingSize >= minStorage &&
@@ -486,7 +495,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       loadProgress: {
         stage: 'loading',
         loadedBytes: 0,
-        totalBytes: 34,
+        totalBytes: getModelLoadTotalSteps(manifest),
         message: `Loading cached ${manifest.displayName} weights…`,
       },
     });
@@ -884,6 +893,26 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
+  async retryCompareSlot(assistantNodeId: string) {
+    if (get().isGenerating || generationLock) return;
+    const asst = get().nodesById[assistantNodeId];
+    if (!asst || asst.role !== 'assistant' || !asst.parentId || !asst.compareResult) return;
+    const conv = get().conversations.find((c) => c.id === asst.conversationId);
+    if (!conv) return;
+    generationLock = true;
+    set({
+      isGenerating: true,
+      activeStreamingNodeId: asst.id,
+      activeCompareStreamingNodeId: asst.id,
+      runtimeError: null,
+    });
+    try {
+      await retryCompareSlotOnExistingNode(conv, asst, set, get);
+    } finally {
+      generationLock = false;
+    }
+  },
+
   async switchBranch(nodeId: string, delta: -1 | 1) {
     if (get().isGenerating) return;
     const node = get().nodesById[nodeId];
@@ -1009,7 +1038,7 @@ async function ensureModelReadyInWorker(
     loadProgress: {
       stage: 'loading',
       loadedBytes: 0,
-      totalBytes: 34,
+      totalBytes: getModelLoadTotalSteps(manifest),
       message: `Switching to ${manifest.displayName}…`,
     },
   });
@@ -1193,6 +1222,7 @@ async function runGenerationBeneathUserNode(
           maxNewTokens: settings.maxNewTokens,
           enabledTools,
           agentCount: settings.agentInstances,
+          returnTrace: settings.agentTrace,
           onProgress: (p) => set({ swarmProgress: p }),
           isCancelled: () => userAbortedGeneration,
         });
@@ -1356,11 +1386,31 @@ async function runGenerationBeneathUserNode(
           break;
         }
 
-        const useThinkParser = manifest.supportsChatML && settings.reasoningEnabled;
+        const useThinkParser =
+          (manifest.supportsChatML || Boolean(manifest.supportsThinkingTokens)) &&
+          settings.reasoningEnabled;
         const roundParser = useThinkParser ? new ThinkingStreamParser() : null;
         let roundPlainBuffer = '';
         let roundGenCount = 0;
         let rafPendingLocal = false;
+
+        const stripPlainToolTag = (text: string): { visible: string; pendingTool: string | null } => {
+          const callIdx = text.indexOf('<tool_call>');
+          if (callIdx !== -1) {
+            const tail = text.slice(callIdx);
+            const kind = tail.includes('"calculator"')
+              ? 'calculator'
+              : tail.includes('"web_search"')
+                ? 'search'
+                : 'tool';
+            return { visible: text.slice(0, callIdx).trimEnd(), pendingTool: kind };
+          }
+          const lt = text.lastIndexOf('<');
+          if (lt !== -1 && '<tool_call>'.startsWith(text.slice(lt))) {
+            return { visible: text.slice(0, lt).trimEnd(), pendingTool: null };
+          }
+          return { visible: text, pendingTool: null };
+        };
 
         const flushStreamUi = (tps: number) => {
           lastTps = tps;
@@ -1369,18 +1419,38 @@ async function runGenerationBeneathUserNode(
             if (thinkingEndedMs === null && parsed.answer.length > 0 && parsed.thinking.length > 0) {
               thinkingEndedMs = Date.now();
             }
+            const transientSteps = parsed.pendingToolCall
+              ? [
+                  ...steps,
+                  {
+                    tool: parsed.pendingToolCall.tool,
+                    status: 'pending' as const,
+                    think: parsed.thinking,
+                  },
+                ]
+              : steps;
             patchSlot(slot, {
               rawContent: (exactBuilt.assistantOpeningPrefix || '') + parsed.raw,
               thinking: parsed.thinking,
               answer: parsed.answer,
-              steps: steps.length > 0 ? [...steps] : undefined,
+              steps: transientSteps.length > 0 ? transientSteps : undefined,
             });
           } else {
+            const stripped = stripPlainToolTag(roundPlainBuffer);
+            const transientSteps = stripped.pendingTool
+              ? [
+                  ...steps,
+                  {
+                    tool: stripped.pendingTool,
+                    status: 'pending' as const,
+                  },
+                ]
+              : steps;
             patchSlot(slot, {
               rawContent: (exactBuilt.assistantOpeningPrefix || '') + roundPlainBuffer,
               thinking: '',
-              answer: roundPlainBuffer,
-              steps: steps.length > 0 ? [...steps] : undefined,
+              answer: stripped.visible,
+              steps: transientSteps.length > 0 ? transientSteps : undefined,
             });
           }
           set({
@@ -1403,6 +1473,7 @@ async function runGenerationBeneathUserNode(
             repetitionPenalty: settings.repetitionPenalty,
             stopStrings: exactBuilt.stopStrings,
             eosTokenId: manifest.architecture.eosTokenId,
+            suppressTokenIds: manifest.suppressedTokenIds,
           },
           (ev) => {
             lastTps = ev.tokensPerSec;
@@ -1435,7 +1506,11 @@ async function runGenerationBeneathUserNode(
         lastFinishReason = genResult.finishReason;
 
         const cleanRoundBody = genResult.cleanText || roundPlainBuffer;
-        const fullRoundRaw = (exactBuilt.assistantOpeningPrefix || '') + cleanRoundBody;
+        const rawCandidate = (exactBuilt.assistantOpeningPrefix || '') + cleanRoundBody;
+        const fullRoundRaw =
+          genResult.finishReason === 'abort' || userAbortedGeneration
+            ? keptPartial(rawCandidate) || rawCandidate
+            : rawCandidate;
 
         if (roundParser) {
           const finalParsed = roundParser.finalize();
@@ -1446,7 +1521,8 @@ async function runGenerationBeneathUserNode(
         } else {
           finalRawContent = fullRoundRaw;
           finalThinking = '';
-          finalAnswer = cleanRoundBody.trim();
+          const callAt = fullRoundRaw.indexOf('<tool_call>');
+          finalAnswer = (callAt === -1 ? fullRoundRaw : fullRoundRaw.slice(0, callAt)).trim();
         }
 
         // Check for tool calls if tools are enabled and not aborted
@@ -1630,5 +1706,284 @@ async function runGenerationBeneathUserNode(
       loadProgress: null,
     });
     // Generation finalized
+  }
+}
+
+async function retryCompareSlotOnExistingNode(
+  conv: Conversation,
+  asstNode: ChatNode,
+  set: (partial: Partial<AppState> | ((s: AppState) => Partial<AppState>)) => void,
+  get: () => AppState
+): Promise<void> {
+  if (!asstNode.parentId || !asstNode.compareResult) {
+    set({ isGenerating: false, activeStreamingNodeId: null, activeCompareStreamingNodeId: null });
+    return;
+  }
+  const userNode = get().nodesById[asstNode.parentId];
+  if (!userNode) {
+    set({ isGenerating: false, activeStreamingNodeId: null, activeCompareStreamingNodeId: null });
+    return;
+  }
+
+  userAbortedGeneration = false;
+  const settings = get().settings;
+  const compareModelId = asstNode.compareResult.modelId;
+  const primaryModelId = settings.activeModelId;
+  const manifest = getModelManifest(compareModelId);
+
+  const branch = getActiveBranchNodes({ ...conv, activeLeafId: userNode.id }, get().nodesById);
+  const priorNodes = branch.slice(0, -1);
+
+  const updateCompare = (
+    patch: Partial<CompareBranchResult>,
+    flushImmediate = false
+  ) => {
+    const curNode = get().nodesById[asstNode.id];
+    if (!curNode || !curNode.compareResult) return;
+    const updated: ChatNode = {
+      ...curNode,
+      compareResult: {
+        ...curNode.compareResult,
+        ...patch,
+      },
+    };
+    set((s) => ({
+      nodesById: s.nodesById[updated.id]
+        ? { ...s.nodesById, [updated.id]: updated }
+        : s.nodesById,
+    }));
+    if (flushImmediate) {
+      void saveNodeOnly(updated);
+    }
+  };
+
+  updateCompare(
+    {
+      rawContent: '',
+      thinking: '',
+      answer: '',
+      status: 'streaming',
+      errorMessage: undefined,
+      steps: undefined,
+      agent: undefined,
+    },
+    true
+  );
+
+  try {
+    await ensureModelReadyInWorker(compareModelId, set, get);
+    const enabledTools = enabledToolsFromSettings(settings);
+    const historyInputs = priorNodes.map((n) => ({
+      role: n.role,
+      text: n.role === 'user' ? n.rawContent : n.answer || n.rawContent,
+      thinking: n.thinking,
+    }));
+    const slotStartMs = Date.now();
+    set({ thinkingStartTimeMs: slotStartMs, liveTokensPerSec: 0 });
+
+    if (settings.agentMode) {
+      const outcome = await runAgentSwarm({
+        modelId: compareModelId,
+        boris2PromptMode: settings.boris2PromptMode,
+        userMessage: userNode.rawContent,
+        history: historyInputs,
+        systemPrompt: settings.systemPrompt,
+        reasoningEnabled: settings.reasoningEnabled,
+        keepReasoning: settings.keepReasoning,
+        multiTurnEnabled: settings.multiTurnEnabled,
+        multiTurnCount: settings.multiTurnCount,
+        temperature: settings.temperature,
+        topP: settings.topP,
+        repetitionPenalty: settings.repetitionPenalty,
+        maxNewTokens: settings.maxNewTokens,
+        enabledTools,
+        agentCount: settings.agentInstances,
+        returnTrace: settings.agentTrace,
+        onProgress: (p) => set({ swarmProgress: p }),
+        isCancelled: () => userAbortedGeneration,
+      });
+      const finalStatus: ChatNode['status'] =
+        userAbortedGeneration || outcome.stopped ? 'interrupted' : 'complete';
+      updateCompare(
+        {
+          rawContent: outcome.winnerRawOutput,
+          thinking: outcome.winnerThinking,
+          answer: outcome.winnerAnswer || outcome.winnerRawOutput,
+          steps: outcome.steps.length > 0 ? outcome.steps : undefined,
+          agent: outcome.agentMeta,
+          status: finalStatus,
+          metadata: {
+            modelId: compareModelId,
+            modelName: manifest.displayName,
+            modelRepo: manifest.repo,
+            modelRevision: manifest.commit,
+            backend: outcome.backend,
+            precision: 'float32',
+            temperature: settings.temperature <= 0 ? 0.7 : settings.temperature,
+            topP: settings.topP,
+            repetitionPenalty: settings.repetitionPenalty,
+            maxNewTokens: settings.maxNewTokens,
+            promptTokens: outcome.promptTokens,
+            generatedTokens: outcome.totalGeneratedTokens,
+            tokensPerSec: outcome.tokensPerSec,
+            ttftMs: outcome.agentMeta.routeMs,
+            totalMs: outcome.latencyMs,
+            finishReason: userAbortedGeneration || outcome.stopped ? 'abort' : 'stop',
+            multiTurnUsed: settings.multiTurnEnabled,
+            reasoningEnabled: manifest.isReasoningModel ? settings.reasoningEnabled : undefined,
+            promptMode: manifest.supportsChatML ? undefined : settings.boris2PromptMode,
+          },
+        },
+        true
+      );
+    } else {
+      const tokenCache = new Map<string, number>();
+      const encodeAsync = (s: string) => inferenceClient.encodeText(s, compareModelId);
+      const warmCount = async (serialized: string): Promise<number> => {
+        const cached = tokenCache.get(serialized);
+        if (cached !== undefined) return cached;
+        const ids = await encodeAsync(serialized);
+        tokenCache.set(serialized, ids.length);
+        return ids.length;
+      };
+      const toolsSysPrompt =
+        enabledTools.length > 0 ? buildToolsSystemPrompt(enabledTools) : '';
+      let exactBuilt = buildPrompt({
+        currentUserMessage: userNode.rawContent,
+        historyOnActiveBranch: historyInputs,
+        systemPrompt: settings.systemPrompt,
+        toolsSystemPrompt: toolsSysPrompt,
+        modelId: compareModelId,
+        boris2PromptMode: settings.boris2PromptMode,
+        reasoningEnabled: settings.reasoningEnabled,
+        keepReasoning: settings.keepReasoning,
+        multiTurnEnabled: settings.multiTurnEnabled,
+        multiTurnCount: settings.multiTurnCount,
+        maxNewTokens: settings.maxNewTokens,
+        countTokens: (s) => tokenCache.get(s) ?? Math.ceil(s.length / 3) + 16,
+      });
+      for (let iter = 0; iter < 32; iter++) {
+        const missing = new Set<string>();
+        exactBuilt = buildPrompt({
+          currentUserMessage: userNode.rawContent,
+          historyOnActiveBranch: historyInputs,
+          systemPrompt: settings.systemPrompt,
+          toolsSystemPrompt: toolsSysPrompt,
+          modelId: compareModelId,
+          boris2PromptMode: settings.boris2PromptMode,
+          reasoningEnabled: settings.reasoningEnabled,
+          keepReasoning: settings.keepReasoning,
+          multiTurnEnabled: settings.multiTurnEnabled,
+          multiTurnCount: settings.multiTurnCount,
+          maxNewTokens: settings.maxNewTokens,
+          countTokens: (s) => {
+            const c = tokenCache.get(s);
+            if (c === undefined) missing.add(s);
+            return c ?? Math.ceil(s.length / 3) + 16;
+          },
+        });
+        if (missing.size === 0) break;
+        await Promise.all(Array.from(missing, (s) => warmCount(s)));
+      }
+      const promptIds = await encodeAsync(exactBuilt.serialized);
+      const effectiveMaxNew = Math.max(
+        1,
+        Math.min(settings.maxNewTokens, manifest.contextLength - promptIds.length)
+      );
+      const useThinkParser =
+        (manifest.supportsChatML || Boolean(manifest.supportsThinkingTokens)) &&
+        settings.reasoningEnabled;
+      const parser = useThinkParser ? new ThinkingStreamParser() : null;
+      let plainBuf = '';
+      let rafLocal = false;
+      const genResult = await inferenceClient.generate(
+        {
+          promptIds,
+          maxNewTokens: effectiveMaxNew,
+          temperature: settings.temperature,
+          topP: settings.topP,
+          repetitionPenalty: settings.repetitionPenalty,
+          stopStrings: exactBuilt.stopStrings,
+          eosTokenId: manifest.architecture.eosTokenId,
+          suppressTokenIds: manifest.suppressedTokenIds,
+        },
+        (ev) => {
+          if (ev.textDelta) {
+            if (parser) parser.push(ev.textDelta);
+            else plainBuf += ev.textDelta;
+          }
+          if (!rafLocal) {
+            rafLocal = true;
+            requestAnimationFrame(() => {
+              rafLocal = false;
+              if (parser) {
+                const p = parser.current();
+                updateCompare({
+                  rawContent: (exactBuilt.assistantOpeningPrefix || '') + p.raw,
+                  thinking: p.thinking,
+                  answer: p.answer,
+                });
+              } else {
+                updateCompare({
+                  rawContent: (exactBuilt.assistantOpeningPrefix || '') + plainBuf,
+                  thinking: '',
+                  answer: plainBuf,
+                });
+              }
+            });
+          }
+        }
+      );
+      const fullRaw = (exactBuilt.assistantOpeningPrefix || '') + (genResult.cleanText || plainBuf);
+      const fin = parser ? parser.finalize() : null;
+      updateCompare(
+        {
+          rawContent: fullRaw,
+          thinking: fin ? fin.thinking : '',
+          answer: fin ? fin.answer || (fin.usedFallbackRaw ? fin.raw : '') : fullRaw.trim(),
+          status:
+            genResult.finishReason === 'abort' || userAbortedGeneration
+              ? 'interrupted'
+              : 'complete',
+          metadata: {
+            modelId: compareModelId,
+            modelName: manifest.displayName,
+            modelRepo: manifest.repo,
+            modelRevision: manifest.commit,
+            backend: genResult.backend,
+            precision: 'float32',
+            temperature: settings.temperature,
+            topP: settings.topP,
+            repetitionPenalty: settings.repetitionPenalty,
+            maxNewTokens: effectiveMaxNew,
+            promptTokens: promptIds.length,
+            generatedTokens: genResult.generatedTokens,
+            tokensPerSec: genResult.tokensPerSec,
+            ttftMs: genResult.ttftMs,
+            totalMs: genResult.totalMs,
+            finishReason: genResult.finishReason,
+            multiTurnUsed: settings.multiTurnEnabled,
+            reasoningEnabled: manifest.isReasoningModel ? settings.reasoningEnabled : undefined,
+            promptMode: manifest.supportsChatML ? undefined : settings.boris2PromptMode,
+          },
+        },
+        true
+      );
+    }
+    if (!userAbortedGeneration && primaryModelId !== compareModelId && get().cachedModels[primaryModelId]?.ready) {
+      await ensureModelReadyInWorker(primaryModelId, set, get).catch(() => {});
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    updateCompare({ status: 'error', errorMessage: msg }, true);
+  } finally {
+    set({
+      isGenerating: false,
+      activeStreamingNodeId: null,
+      activeCompareStreamingNodeId: null,
+      thinkingStartTimeMs: null,
+      swarmProgress: null,
+      loadProgress: null,
+    });
   }
 }

@@ -18,7 +18,7 @@ import {
 import type { SafetensorsFile } from './safetensors';
 import { Boris2Tokenizer } from './tokenizer';
 import { StopStringMatcher } from './stop-matcher';
-import { sampleFromLogits } from './sampling';
+import { applySuppressedTokensInPlace, sampleFromLogits } from './sampling';
 import type {
   AdapterDetails,
   EngineStatus,
@@ -400,7 +400,7 @@ export class Boris2WebGpuEngine implements InferenceEngine {
   private device: GPUDevice | null = null;
   private adapterDetails: AdapterDetails | null = null;
   private tokenizer: Boris2Tokenizer | null = null;
-  private cfg: Boris2ArchitectureConfig = BORIS2_THINK_MANIFEST.architecture;
+  private cfg: Boris2ArchitectureConfig = BORIS2_THINK_MANIFEST.architecture as Boris2ArchitectureConfig;
 
   private embedTokensCpu: Float32Array | null = null;
   private lmHeadGpu: GPUBuffer | null = null;
@@ -473,6 +473,9 @@ export class Boris2WebGpuEngine implements InferenceEngine {
     private readonly manifest: ModelManifest = BORIS2_THINK_MANIFEST
   ) {
     this.deviceLostCallback = onDeviceLost;
+    if (manifest.architecture.modelType !== 'boris2') {
+      throw new Error(`Invalid architecture for Boris2WebGpuEngine: ${manifest.architecture.modelType}`);
+    }
     this.cfg = manifest.architecture;
     this.status.modelId = manifest.id;
   }
@@ -1160,11 +1163,24 @@ export class Boris2WebGpuEngine implements InferenceEngine {
 
       const decodeStart = performance.now();
 
+      const suppressIds =
+        req.suppressTokenIds && req.suppressTokenIds.length > 0
+          ? req.suppressTokenIds
+          : this.manifest.suppressedTokenIds;
+
       for (let step = 0; step < maxNew && !this.aborted && finishReason !== 'abort'; step++) {
         let nextId: number;
         const hasRepPenalty = (req.repetitionPenalty ?? 1.0) > 1.0;
-        if (req.temperature <= 0 && !hasRepPenalty) {
+        if (req.temperature <= 0 && !hasRepPenalty && (!suppressIds || suppressIds.length === 0)) {
           nextId = await this.readArgmaxTokenId();
+        } else if (req.temperature <= 0 && !hasRepPenalty) {
+          const logits = await this.readLastLogits();
+          applySuppressedTokensInPlace(logits, suppressIds);
+          let best = 0;
+          for (let i = 1; i < logits.length; i++) {
+            if (logits[i] > logits[best]) best = i;
+          }
+          nextId = best;
         } else {
           const logits = await this.readLastLogits();
           nextId = sampleFromLogits(logits, {
@@ -1172,6 +1188,7 @@ export class Boris2WebGpuEngine implements InferenceEngine {
             topP: req.topP,
             repetitionPenalty: req.repetitionPenalty,
             recentTokenIds: ids,
+            suppressTokenIds: suppressIds,
           });
         }
 

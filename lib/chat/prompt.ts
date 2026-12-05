@@ -48,6 +48,7 @@ export interface BuiltPromptResult {
 }
 
 const MARKER_RE = /<\|(im_start|im_end|endoftext)\|>/g;
+const EOS_TAG_RE = /<eos>/g;
 
 export function containsTemplateMarkers(text: string): boolean {
   MARKER_RE.lastIndex = 0;
@@ -55,18 +56,27 @@ export function containsTemplateMarkers(text: string): boolean {
 }
 
 /**
- * Neutralize plain-text ChatML markers so user text or replayed turns cannot
- * break role boundaries or inject fake <|im_end|> stop triggers.
+ * Neutralize plain-text control markers so user text or replayed turns cannot
+ * break role boundaries or inject fake stop triggers (<|im_end|> or <eos>).
  */
-export function neutralizeTemplateMarkers(text: string): {
+export function neutralizeTemplateMarkers(
+  text: string,
+  eosToken?: string
+): {
   text: string;
   neutralized: boolean;
 } {
   let neutralized = false;
-  const out = text.replace(MARKER_RE, (_m, inner: string) => {
+  let out = text.replace(MARKER_RE, (_m, inner: string) => {
     neutralized = true;
     return `<|\u200B${inner}|>`;
   });
+  if (eosToken === '<eos>') {
+    out = out.replace(EOS_TAG_RE, () => {
+      neutralized = true;
+      return `<\u200Beos>`;
+    });
+  }
   return { text: out, neutralized };
 }
 
@@ -89,7 +99,7 @@ export function serializeChatML(
 }
 
 /**
- * Serialize prompts for the base Boris-2 model (non-ChatML pretrained LM)
+ * Serialize prompts for pretrained base/foundation models (Boris-2, KLM 1.6)
  * in either structured Q&A mode or pure Text Continuation mode.
  */
 export function serializeBoris2Base(
@@ -111,7 +121,7 @@ export function serializeBoris2Base(
     return parts.join('\n\n');
   }
 
-  // Q&A structured mode for Boris-2 base model
+  // Q&A structured mode for base foundation models
   const lines: string[] = [];
   for (const m of messages) {
     if (m.role === 'system') {
@@ -131,6 +141,8 @@ export function serializeBoris2Base(
   }
   return lines.join('\n\n');
 }
+
+export const serializeBaseModel = serializeBoris2Base;
 
 export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
   const manifest = getModelManifest(opts.modelId);
@@ -165,7 +177,7 @@ export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
 
   let sysMsg: ChatTurnMessage | null = combinedSystem
     ? (() => {
-        const res = neutralizeTemplateMarkers(combinedSystem);
+        const res = neutralizeTemplateMarkers(combinedSystem, manifest.eosToken);
         if (res.neutralized) templateMarkersNeutralized = true;
         return { role: 'system', content: res.text };
       })()
@@ -174,7 +186,8 @@ export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
   const userNeutral = neutralizeTemplateMarkers(
     boris2Mode === 'completion' && !isChatML
       ? opts.currentUserMessage
-      : opts.currentUserMessage.trim()
+      : opts.currentUserMessage.trim(),
+    manifest.eosToken
   );
   if (userNeutral.neutralized) templateMarkersNeutralized = true;
   let currentMsg: ChatTurnMessage = { role: 'user', content: userNeutral.text };
@@ -246,11 +259,11 @@ export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
 
   const historyMsgs: ChatTurnMessage[] = selectedRaw.map((h) => {
     if (h.role === 'assistant') {
-      const n = neutralizeTemplateMarkers(h.text.trim());
+      const n = neutralizeTemplateMarkers(h.text.trim(), manifest.eosToken);
       if (n.neutralized) templateMarkersNeutralized = true;
       const thinkTrim = h.thinking?.trim() ?? '';
       if (isChatML && keepReasoning && thinkTrim) {
-        const tn = neutralizeTemplateMarkers(thinkTrim);
+        const tn = neutralizeTemplateMarkers(thinkTrim, manifest.eosToken);
         if (tn.neutralized) templateMarkersNeutralized = true;
         return {
           role: 'assistant',
@@ -262,13 +275,13 @@ export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
         content: manifest.promptFormat.priorAssistantTemplate(n.text),
       };
     }
-    const n = neutralizeTemplateMarkers(h.text.trim());
+    const n = neutralizeTemplateMarkers(h.text.trim(), manifest.eosToken);
     if (n.neutralized) templateMarkersNeutralized = true;
     return { role: 'user', content: n.text };
   });
 
   const intermediateMsgs: ChatTurnMessage[] = (opts.intermediateToolMessages ?? []).map((m) => {
-    const n = neutralizeTemplateMarkers(m.content);
+    const n = neutralizeTemplateMarkers(m.content, manifest.eosToken);
     if (n.neutralized) templateMarkersNeutralized = true;
     return { role: m.role, content: n.text };
   });

@@ -7,6 +7,7 @@ import {
   MAX_OTHER_TOOL_CALLS,
   MAX_TOOL_CALCS,
   MAX_TOOL_SEARCHES,
+  type ToolExecutionOutcome,
 } from '../tools/execute-tool';
 import {
   buildToolsSystemPrompt,
@@ -18,6 +19,9 @@ import {
 } from '../tools/tool-parser';
 import { inferenceClient } from './client';
 import type { BackendKind } from './types';
+
+export const MIN_AGENT_INSTANCES = 2;
+export const MAX_AGENT_INSTANCES = 20;
 
 export interface SwarmCandidateSummary {
   index: number;
@@ -32,6 +36,18 @@ export interface SwarmCandidateSummary {
   selected: boolean;
 }
 
+export interface SwarmTraceEntry {
+  id: number;
+  output: string;
+  visible: string;
+  steps: ToolStep[];
+  looped: boolean;
+  valid: boolean;
+  hasTools: boolean;
+  tokens: number;
+  group?: number | null;
+}
+
 export interface AgentSwarmMeta {
   instances: number;
   valid: number;
@@ -42,11 +58,13 @@ export interface AgentSwarmMeta {
   toolProb: number | null;
   winnerUsedTools: boolean;
   winnerHadTools: boolean;
+  totalToolCalls?: number;
   decider: string;
   routeMs: number;
   genMs: number;
   judgeMs: number;
   candidates: SwarmCandidateSummary[];
+  trace?: SwarmTraceEntry[];
 }
 
 export type SwarmPhase = 'routing' | 'routed' | 'generating' | 'judging' | 'done';
@@ -185,7 +203,6 @@ export function deduplicateSwarmCandidates(
     const existing = groupsMap.get(key);
     if (existing) {
       existing.votes += 1;
-      // Prefer valid candidate with tool steps or cleaner answer
       if (
         (inst.valid && !existing.representative.valid) ||
         (inst.valid === existing.representative.valid &&
@@ -314,7 +331,6 @@ export async function routeToolsForSwarm(
       temperature: 1.25,
     });
     const modelYes = probs[0] ?? 0.5;
-    // Blend heuristic + local model logit signal for calibrated routing on 144M models
     const blended = heur * 0.55 + modelYes * 0.45;
     const mode =
       blended >= TOOL_HIGH_THRESHOLD
@@ -346,6 +362,8 @@ export interface RunSwarmParams {
   maxNewTokens: number;
   enabledTools: ToolDefinition[];
   agentCount: number;
+  returnTrace?: boolean;
+  timeBudgetMs?: number;
   onProgress: (p: SwarmLiveProgress) => void;
   isCancelled: () => boolean;
 }
@@ -353,8 +371,12 @@ export interface RunSwarmParams {
 export async function runAgentSwarm(params: RunSwarmParams): Promise<AgentSwarmOutcome> {
   const tStart = performance.now();
   const manifest = getModelManifest(params.modelId);
-  const n = Math.max(2, Math.min(16, Math.round(params.agentCount || 4)));
+  const n = Math.max(
+    MIN_AGENT_INSTANCES,
+    Math.min(MAX_AGENT_INSTANCES, Math.round(params.agentCount || 4))
+  );
   const temp = params.temperature <= 0 ? 0.7 : params.temperature;
+  const timeBudgetMs = Math.max(15_000, params.timeBudgetMs ?? 120_000);
   const agentStates: Array<'queued' | 'running' | 'done' | 'error'> = Array.from(
     { length: n },
     () => 'queued'
@@ -396,8 +418,9 @@ export async function runAgentSwarm(params: RunSwarmParams): Promise<AgentSwarmO
     agentStates: [...agentStates],
   });
 
-  // Tokenize helper with small local cache across candidates
+  // Tokenize helper + per-run deduplicated tool execution cache
   const tokCache = new Map<string, number>();
+  const toolCache = new Map<string, ToolExecutionOutcome>();
   const countTokensSync = (s: string) => tokCache.get(s) ?? Math.ceil(s.length / 3) + 16;
   const warmTokenCount = async (s: string) => {
     if (tokCache.has(s)) return tokCache.get(s)!;
@@ -418,6 +441,7 @@ export async function runAgentSwarm(params: RunSwarmParams): Promise<AgentSwarmO
 
   for (let i = 0; i < n; i++) {
     if (params.isCancelled()) break;
+    if (i > 0 && performance.now() - tStart >= timeBudgetMs) break;
 
     const useTools =
       toolRoute.mode === 'on' || (toolRoute.mode === 'hybrid' && i < half);
@@ -509,6 +533,7 @@ export async function runAgentSwarm(params: RunSwarmParams): Promise<AgentSwarmO
             repetitionPenalty: params.repetitionPenalty,
             stopStrings: built.stopStrings,
             eosTokenId: manifest.architecture.eosTokenId,
+            suppressTokenIds: manifest.suppressedTokenIds,
           },
           () => {}
         );
@@ -557,12 +582,24 @@ export async function runAgentSwarm(params: RunSwarmParams): Promise<AgentSwarmO
             limitHit = true;
             break;
           }
-          const outcome = await executeToolCall(
-            call.name,
-            call.arguments,
-            agentTools,
-            thinkBody
-          );
+
+          const cacheKey = `${call.name}:${JSON.stringify(call.arguments)}`;
+          let outcome = toolCache.get(cacheKey);
+          if (outcome) {
+            outcome = {
+              modelText: outcome.modelText,
+              step: { ...outcome.step, think: thinkBody },
+            };
+          } else {
+            outcome = await executeToolCall(
+              call.name,
+              call.arguments,
+              agentTools,
+              thinkBody
+            );
+            toolCache.set(cacheKey, outcome);
+          }
+
           steps.push(outcome.step);
           roundToolResults.push(outcome.modelText);
           totalToolsUsed++;
@@ -607,6 +644,19 @@ export async function runAgentSwarm(params: RunSwarmParams): Promise<AgentSwarmO
       toolProb: toolRoute.prob,
       agentStates: [...agentStates],
     });
+
+    // Early unanimous consensus termination once >= 80% (min 4) of large swarms strongly agree
+    if (n >= 5 && instances.length >= Math.max(4, Math.ceil(n * 0.8))) {
+      const validInsts = instances.filter((x) => x.valid);
+      if (validInsts.length >= Math.max(4, Math.ceil(n * 0.8))) {
+        const distinctKeys = new Set(
+          validInsts.map((x) => normalizeAnswerText(x.visible || x.answer))
+        );
+        if (distinctKeys.size === 1) {
+          break;
+        }
+      }
+    }
   }
 
   const genMs = Math.max(1, Math.round(performance.now() - tGenStart));
@@ -633,6 +683,7 @@ export async function runAgentSwarm(params: RunSwarmParams): Promise<AgentSwarmO
         toolProb: toolRoute.prob,
         winnerUsedTools: false,
         winnerHadTools: false,
+        totalToolCalls: 0,
         decider: manifest.displayName,
         routeMs,
         genMs,
@@ -702,7 +753,6 @@ export async function runAgentSwarm(params: RunSwarmParams): Promise<AgentSwarmO
       probFwd = rawFwd;
       probRev = alignedRev;
 
-      // Combine bidirectional model judgment with consensus votes & validity bonus
       const totalVotes = topGroups.reduce((s, g) => s + g.votes, 0) || 1;
       const blended = topGroups.map((g, i) => {
         const bidir = ((rawFwd[i] ?? 0) + (alignedRev[i] ?? 0)) * 0.5;
@@ -736,8 +786,9 @@ export async function runAgentSwarm(params: RunSwarmParams): Promise<AgentSwarmO
     .map((_, i) => i)
     .sort((a, b) => (probs[b] ?? 0) - (probs[a] ?? 0));
 
+  const summaryLimit = params.returnTrace ? rankedIndices.length : 8;
   const candidatesSummary: SwarmCandidateSummary[] = rankedIndices
-    .slice(0, 6)
+    .slice(0, summaryLimit)
     .map((idx) => {
       const g = groups[idx];
       return {
@@ -758,6 +809,23 @@ export async function runAgentSwarm(params: RunSwarmParams): Promise<AgentSwarmO
       };
     });
 
+  let trace: SwarmTraceEntry[] | undefined;
+  if (params.returnTrace) {
+    const normToGroup = new Map<string, number>();
+    groups.forEach((g, gi) => normToGroup.set(g.normKey, gi));
+    trace = instances.map((inst) => ({
+      id: inst.id,
+      output: inst.output,
+      visible: inst.visible,
+      steps: inst.steps,
+      looped: inst.looped,
+      valid: inst.valid,
+      hasTools: inst.hasTools,
+      tokens: inst.tokens,
+      group: normToGroup.get(normalizeAnswerText(inst.visible || inst.output)) ?? null,
+    }));
+  }
+
   const totalMs = Math.max(1, Math.round(performance.now() - tStart));
   const agentMeta: AgentSwarmMeta = {
     instances: instances.length,
@@ -769,11 +837,13 @@ export async function runAgentSwarm(params: RunSwarmParams): Promise<AgentSwarmO
     toolProb: toolRoute.prob,
     winnerUsedTools: winner.steps.length > 0,
     winnerHadTools: winner.hasTools,
+    totalToolCalls: totalToolsUsed,
     decider: deciderName,
     routeMs,
     genMs,
     judgeMs,
     candidates: candidatesSummary,
+    ...(trace ? { trace } : {}),
   };
 
   params.onProgress({

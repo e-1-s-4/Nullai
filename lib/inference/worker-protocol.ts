@@ -98,8 +98,8 @@ export type WorkerInboundMessage =
   | {
       id: string;
       type: 'runDiagnostics';
-      bundle: DiagnosticsBundle;
-      fullLogitsBuffer: ArrayBuffer;
+      bundle?: DiagnosticsBundle | null;
+      fullLogitsBuffer?: ArrayBuffer | null;
     };
 
 export type WorkerOutboundMessage =

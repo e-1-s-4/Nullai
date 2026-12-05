@@ -50,7 +50,7 @@ export function FirstRunScreen() {
   };
 
   return (
-    <div className="mx-auto flex w-full max-w-[680px] flex-col justify-center px-5 py-10 sm:px-6 sm:py-12">
+    <div className="mx-auto flex w-full max-w-[820px] flex-col justify-center px-5 py-10 sm:px-6 sm:py-12">
       <div className="mb-8 flex items-center gap-3">
         <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)]">
           <NullMark className="h-5 w-5" />
@@ -67,16 +67,17 @@ export function FirstRunScreen() {
 
       <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6">
         <h2 className="text-base font-semibold text-balance text-[var(--text-primary)]">
-          Choose a local 144M model
+          Choose a local model
         </h2>
         <p className="mt-1.5 text-sm leading-relaxed text-[var(--text-secondary)]">
-          Null AI runs OpenCerebral&apos;s 144M-parameter models completely inside your browser via
-          WebGPU or WebAssembly — with optional tools, Agent Swarm consensus, and side-by-side
-          comparison.
+          Null AI runs OpenCerebral&apos;s <strong>Boris-2-Think</strong> &amp;{' '}
+          <strong>Boris-2</strong> and MinimaLabs&apos; <strong>KLM 1.6</strong> completely inside
+          your browser via WebGPU or WebAssembly — with optional tools, Agent Swarm consensus, and
+          side-by-side comparison.
         </p>
 
-        {/* Two-model selector cards */}
-        <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2" role="radiogroup" aria-label="Select local model">
+        {/* Three-model selector cards */}
+        <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3" role="radiogroup" aria-label="Select local model">
           {MODEL_LIST.map((m) => {
             const selected = settings.activeModelId === m.id;
             const c = cachedModels[m.id];
@@ -111,7 +112,12 @@ export function FirstRunScreen() {
                   </span>
                 </div>
                 <div className="mt-0.5 text-[11px] font-mono text-[var(--text-muted)]">
-                  {m.paramLabel} · {m.supportsChatML ? 'ChatML' : 'Base Q&A / Continue'}
+                  {m.paramLabel} ·{' '}
+                  {m.supportsChatML
+                    ? 'ChatML'
+                    : m.id === 'klm-1.6'
+                      ? 'AttnRes · Q&A'
+                      : 'Base Q&A / Continue'}
                 </div>
                 <p className="mt-1.5 text-xs leading-snug text-[var(--text-secondary)]">
                   {m.description}
@@ -159,7 +165,8 @@ export function FirstRunScreen() {
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
             <span>
               Origin Private File System (OPFS) is unavailable in this context. Secure HTTPS or
-              localhost in Chrome/Edge is required to store the 581 MB model locally.
+              localhost in Chrome/Edge is required to store the{' '}
+              {formatBytes(activeManifest.totalDownloadBytes)} model locally.
             </span>
           </div>
         )}
@@ -168,8 +175,9 @@ export function FirstRunScreen() {
           <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
             <HardDrive className="mt-0.5 h-4 w-4 shrink-0" />
             <span>
-              Low browser storage space ({formatBytes(quotaInfo.availableBytes)} available). At least
-              750 MB of free quota is recommended for {activeManifest.displayName}.
+              Low browser storage space ({formatBytes(quotaInfo.availableBytes)} available). At least{' '}
+              {formatBytes(Math.ceil(activeManifest.totalDownloadBytes * 1.25))} of free quota is
+              recommended for {activeManifest.displayName}.
             </span>
           </div>
         )}

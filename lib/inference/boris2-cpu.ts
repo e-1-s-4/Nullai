@@ -13,7 +13,7 @@ import {
 import type { SafetensorsFile } from './safetensors';
 import { Boris2Tokenizer } from './tokenizer';
 import { StopStringMatcher } from './stop-matcher';
-import { sampleFromLogits } from './sampling';
+import { applySuppressedTokensInPlace, sampleFromLogits } from './sampling';
 import { createWasmGemvRuntime, type WasmGemvRuntime } from './wasm-gemv';
 import type {
   EngineStatus,
@@ -122,7 +122,7 @@ function rmsnormInto(
 
 export async function loadBoris2CpuContext(
   sf: SafetensorsFile,
-  cfg: Boris2ArchitectureConfig = BORIS2_THINK_MANIFEST.architecture,
+  cfg: Boris2ArchitectureConfig = BORIS2_THINK_MANIFEST.architecture as Boris2ArchitectureConfig,
   onProgress?: (loaded: number, total: number, label: string) => void,
   signal?: AbortSignal
 ): Promise<Boris2CpuContext> {
@@ -1125,9 +1125,13 @@ export class Boris2CpuEngine implements InferenceEngine {
       if (signal?.aborted) throw new Error('Model loading aborted');
       const { sf, tokenizer } = await this.openSafetensors();
       this.tokenizer = tokenizer;
+      const arch = this.manifest.architecture;
+      if (arch.modelType !== 'boris2') {
+        throw new Error(`Invalid architecture for Boris2CpuEngine: ${arch.modelType}`);
+      }
       this.ctx = await loadBoris2CpuContext(
         sf,
-        this.manifest.architecture,
+        arch,
         (loaded, total, label) => {
           onProgress({
             stage: 'loading',
@@ -1221,13 +1225,24 @@ export class Boris2CpuEngine implements InferenceEngine {
 
       const decodeStart = performance.now();
 
+      const suppressIds =
+        req.suppressTokenIds && req.suppressTokenIds.length > 0
+          ? req.suppressTokenIds
+          : this.manifest.suppressedTokenIds;
+
       for (let step = 0; step < maxNew && !this.aborted && finishReason !== 'abort'; step++) {
         let nextId: number;
         const hasRepPenalty = (req.repetitionPenalty ?? 1.0) > 1.0;
         if (req.temperature <= 0 && !hasRepPenalty) {
           const yBase = this.ctx.yPtr >>> 2;
           const f32 = this.ctx.wasm.f32View();
-          f32.set(lastLogits, yBase);
+          if (suppressIds && suppressIds.length > 0) {
+            const masked = new Float32Array(lastLogits);
+            applySuppressedTokensInPlace(masked, suppressIds);
+            f32.set(masked, yBase);
+          } else {
+            f32.set(lastLogits, yBase);
+          }
           nextId = this.ctx.wasm.argmax(this.ctx.yPtr, cfg.vocabSize);
         } else {
           nextId = sampleFromLogits(lastLogits, {
@@ -1235,6 +1250,7 @@ export class Boris2CpuEngine implements InferenceEngine {
             topP: req.topP,
             repetitionPenalty: req.repetitionPenalty,
             recentTokenIds: ids,
+            suppressTokenIds: suppressIds,
           });
         }
 

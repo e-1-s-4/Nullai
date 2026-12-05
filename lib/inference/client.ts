@@ -191,14 +191,15 @@ class InferenceWorkerClient {
   }
 
   public runDiagnostics(
-    bundle: DiagnosticsBundle,
-    fullLogitsBuffer: ArrayBuffer,
+    bundle: DiagnosticsBundle | null,
+    fullLogitsBuffer: ArrayBuffer | null,
     onDiagProgress: (msg: string, completed: number, total: number) => void
   ): Promise<DiagnosticsReport> {
+    const transfer = fullLogitsBuffer ? [fullLogitsBuffer] : undefined;
     return this.call<DiagnosticsReport>(
       { type: 'runDiagnostics', bundle, fullLogitsBuffer },
       { onDiagProgress },
-      [fullLogitsBuffer]
+      transfer
     );
   }
 }

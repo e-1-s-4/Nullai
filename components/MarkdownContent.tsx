@@ -101,7 +101,87 @@ function CodeBlock({ children, className }: { children?: React.ReactNode; classN
   );
 }
 
+function wrapBareBoxed(src: string): string {
+  let out = '';
+  let i = 0;
+  while (i < src.length) {
+    const at = src.indexOf('\\boxed{', i);
+    if (at === -1) {
+      out += src.slice(i);
+      break;
+    }
+    let depth = 0;
+    let j = at + 6;
+    for (; j < src.length; j++) {
+      if (src[j] === '{' && src[j - 1] !== '\\') depth++;
+      else if (src[j] === '}' && src[j - 1] !== '\\') {
+        depth--;
+        if (depth === 0) break;
+      }
+    }
+    if (depth !== 0) {
+      out += src.slice(i, at + 7);
+      i = at + 7;
+      continue;
+    }
+    const before = at > 0 ? src[at - 1] : '';
+    const after = j + 1 < src.length ? src[j + 1] : '';
+    const wrapped = before === '$' || after === '$';
+    out += src.slice(i, at) + (wrapped ? src.slice(at, j + 1) : `$${src.slice(at, j + 1)}$`);
+    i = j + 1;
+  }
+  return out;
+}
+
+function preprocessMathMarkdown(text: string): string {
+  const codes: string[] = [];
+  const holdCode = (raw: string) => `\uE002${codes.push(raw) - 1}\uE003`;
+  let src = text.replace(/```[\s\S]*?```|`[^`\n]+`/g, holdCode);
+
+  const mathSpans: string[] = [];
+  const holdMath = (raw: string) => `\uE000${mathSpans.push(raw) - 1}\uE001`;
+  src = src.replace(/\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)/g, holdMath);
+  src = wrapBareBoxed(src);
+
+  let out = '';
+  let last = 0;
+  for (let i = 0; i < src.length; i++) {
+    if (src[i] !== '$' || src[i - 1] === '\\') continue;
+    let close = -1;
+    for (let j = i + 1; j < src.length; j++) {
+      if (src[j] === '\n') break;
+      if (src[j] === '$' && src[j - 1] !== '\\') {
+        close = j;
+        break;
+      }
+    }
+    const inner = close !== -1 ? src.slice(i + 1, close) : '';
+    const startsDigit = /\d/.test(src[i + 1] || '');
+    const hasMath =
+      inner.length > 0 &&
+      (/[\\^_{}=<>±×÷]/.test(inner) ||
+        (/^[\d\s.,+\-*/()a-zA-Z]+$/.test(inner) && /[+\-*/=a-zA-Z]/.test(inner)));
+    const looksMoneyProse = /\b(?:and|to|or|for|per|from|at|in|of|the|is|are|was|were)\b/i.test(
+      inner
+    );
+    if (startsDigit && (!hasMath || looksMoneyProse)) {
+      out += `${src.slice(last, i)}\\$`;
+    } else if (close !== -1 && inner.trim().length > 0 && !/^\s|\s$/.test(inner)) {
+      out += src.slice(last, i) + holdMath(src.slice(i, close + 1));
+      i = close;
+    } else {
+      continue;
+    }
+    last = i + 1;
+  }
+  out += src.slice(last);
+  out = out.replace(/\uE000(\d+)\uE001/g, (_, idx) => mathSpans[Number(idx)]);
+  out = out.replace(/\uE002(\d+)\uE003/g, (_, idx) => codes[Number(idx)]);
+  return out;
+}
+
 export function MarkdownContent({ content }: { content: string }) {
+  const prepared = preprocessMathMarkdown(content);
   return (
     <div className="null-prose break-words">
       <Markdown
@@ -162,7 +242,7 @@ export function MarkdownContent({ content }: { content: string }) {
           },
         }}
       >
-        {content}
+        {prepared}
       </Markdown>
     </div>
   );

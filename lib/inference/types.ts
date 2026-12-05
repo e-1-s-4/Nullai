@@ -21,6 +21,7 @@ export interface GenerateRequest {
   repetitionPenalty?: number;
   stopStrings: string[];
   eosTokenId: number;
+  suppressTokenIds?: number[];
 }
 
 export interface ScoreOptionsRequest {

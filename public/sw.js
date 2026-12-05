@@ -1,7 +1,7 @@
 /* Null AI Service Worker — caches app shell & static assets only.
    Model weights live in OPFS and are NEVER precached or intercepted here. */
 
-const CACHE_NAME = 'null-ai-shell-v5';
+const CACHE_NAME = 'null-ai-shell-v6';
 const APP_SHELL_URLS = [
   '/',
   '/diagnostics',

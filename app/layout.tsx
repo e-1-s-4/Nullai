@@ -19,7 +19,7 @@ export const viewport: Viewport = {
 
 export const metadata: Metadata = {
   title: 'Null AI — Local Browser Inference',
-  description: 'Your AI. Your device. Your data. Private, offline-capable AI chat powered by Boris-2-Think and Boris-2 in your browser.',
+  description: 'Your AI. Your device. Your data. Private, offline-capable AI chat powered by Boris-2-Think, Boris-2, and KLM 1.6 in your browser.',
   manifest: '/manifest.json',
   appleWebApp: {
     capable: true,
@@ -35,13 +35,13 @@ export const metadata: Metadata = {
   },
   openGraph: {
     title: 'Null AI — Local Browser Inference',
-    description: 'Your AI. Your device. Your data. Powered locally by Boris-2-Think and Boris-2.',
+    description: 'Your AI. Your device. Your data. Powered locally by Boris-2-Think, Boris-2, and KLM 1.6.',
     type: 'website',
   },
   twitter: {
     card: 'summary_large_image',
     title: 'Null AI — Local Browser Inference',
-    description: 'Your AI. Your device. Your data. Powered locally by Boris-2-Think and Boris-2.',
+    description: 'Your AI. Your device. Your data. Powered locally by Boris-2-Think, Boris-2, and KLM 1.6.',
   },
 };
 

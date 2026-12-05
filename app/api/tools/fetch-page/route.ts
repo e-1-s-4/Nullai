@@ -4,13 +4,21 @@ const MAX_BYTES = 2 * 1024 * 1024;
 const PAGE_WORDS = 1500;
 
 function isDisallowedHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase();
+  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (
     lower === 'localhost' ||
     lower.endsWith('.local') ||
     lower.endsWith('.internal') ||
     lower === '::1' ||
-    lower === '0.0.0.0'
+    lower === '::' ||
+    lower === '0.0.0.0' ||
+    lower.startsWith('fe80:') ||
+    lower.startsWith('fc') ||
+    lower.startsWith('fd') ||
+    lower.startsWith('::ffff:127.') ||
+    lower.startsWith('::ffff:10.') ||
+    lower.startsWith('::ffff:192.168.') ||
+    lower.startsWith('::ffff:169.254.')
   ) {
     return true;
   }
@@ -21,12 +29,17 @@ function isDisallowedHost(hostname: string): boolean {
       a === 10 ||
       a === 127 ||
       a === 0 ||
+      (a === 100 && b >= 64 && b <= 127) ||
       (a === 169 && b === 254) ||
       (a === 172 && b >= 16 && b <= 31) ||
       (a === 192 && b === 168)
     ) {
       return true;
     }
+  }
+  // Reject raw integer IP tricks (e.g. http://2130706433)
+  if (/^\d+$/.test(lower) || /^0x[0-9a-f]+$/i.test(lower)) {
+    return true;
   }
   return false;
 }
@@ -73,6 +86,19 @@ export async function POST(req: Request) {
       signal: AbortSignal.timeout(12_000),
     });
 
+    if (resp.url) {
+      try {
+        const finalUrl = new URL(resp.url);
+        if (isDisallowedHost(finalUrl.hostname)) {
+          return NextResponse.json({
+            result: 'Error: private or local network URLs are blocked',
+          });
+        }
+      } catch {
+        // ignore invalid resp.url
+      }
+    }
+
     if (!resp.ok) {
       return NextResponse.json({
         result: `Error: could not read the page (HTTP ${resp.status})`,
@@ -118,11 +144,12 @@ export async function POST(req: Request) {
     const parsedPage = Number.parseInt(String(body.page ?? '1'), 10);
     if (!Number.isFinite(parsedPage) || parsedPage < 1 || parsedPage > pages) {
       return NextResponse.json({
-        result: `Error: page ${body.page} does not exist (this page has ${pages})`,
+        result: `Error: page must be a number from 1 to ${pages}`,
       });
     }
     const start = (parsedPage - 1) * PAGE_WORDS;
-    const text = words.slice(start, start + PAGE_WORDS).join(' ');
+    const text =
+      words.slice(start, start + PAGE_WORDS).join(' ') + (parsedPage < pages ? ' ...' : '');
     const payload = {
       url: rawUrl,
       title,

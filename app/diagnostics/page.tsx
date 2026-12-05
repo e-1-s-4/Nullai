@@ -8,6 +8,7 @@ import { NullMark } from '../../components/NullMark';
 import { useAppStore } from '../../lib/store/app-store';
 import { inferenceClient } from '../../lib/inference/client';
 import { copyToClipboard } from '../../lib/utils';
+import { getModelManifest, MODEL_LIST, type ModelId } from '../../lib/model/manifest';
 import type { BackendKind } from '../../lib/inference/types';
 import type {
   DiagnosticsBundle,
@@ -33,9 +34,10 @@ export default function DiagnosticsPage() {
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [selectedBackend, setSelectedBackend] = useState<'auto' | BackendKind>('auto');
+  const [selectedModelId, setSelectedModelId] = useState<ModelId>('boris-2-think');
 
-  const thinkCached = Boolean(cachedModels['boris-2-think']?.ready);
-  const baseCached = Boolean(cachedModels['boris-2']?.ready);
+  const selectedManifest = getModelManifest(selectedModelId);
+  const selectedModelCached = Boolean(cachedModels[selectedModelId]?.ready);
 
   const handleRunDiagnostics = async () => {
     setError(null);
@@ -47,16 +49,15 @@ export default function DiagnosticsPage() {
         throw new Error('No WebGPU adapter found.');
       }
 
-      // Parity fixtures belong to Boris-2-Think; ensure it is loaded on the requested backend
-      const needSwitchModel = engineStatus.modelId !== 'boris-2-think';
+      const needSwitchModel = engineStatus.modelId !== selectedModelId;
       const needSwitchBackend =
         selectedBackend !== 'auto' && engineStatus.backend !== selectedBackend;
       if (engineStatus.state !== 'ready' || needSwitchModel || needSwitchBackend) {
-        setProgressMsg('Preparing local Boris-2-Think engine…');
-        if (thinkCached) {
-          await loadCachedModel(selectedBackend, 'boris-2-think');
+        setProgressMsg(`Preparing local ${selectedManifest.displayName} engine…`);
+        if (selectedModelCached) {
+          await loadCachedModel(selectedBackend, selectedModelId);
         } else {
-          await downloadAndStart(selectedBackend, 'boris-2-think');
+          await downloadAndStart(selectedBackend, selectedModelId);
         }
         const postLoadState = useAppStore.getState();
         if (postLoadState.runtimeError || postLoadState.engineStatus.state !== 'ready') {
@@ -68,16 +69,22 @@ export default function DiagnosticsPage() {
         }
       }
 
-      setProgressMsg('Loading local reference fixtures…');
-      const [bundleResp, binResp] = await Promise.all([
-        fetch('/fixtures/diagnostics-fixtures.json'),
-        fetch('/fixtures/full-logits.bin'),
-      ]);
-      if (!bundleResp.ok || !binResp.ok) {
-        throw new Error('Failed to load bundled diagnostics fixtures.');
+      let bundle: DiagnosticsBundle | null = null;
+      let fullLogitsBuf: ArrayBuffer | null = null;
+      if (selectedModelId === 'boris-2-think') {
+        setProgressMsg('Loading local reference fixtures…');
+        const [bundleResp, binResp] = await Promise.all([
+          fetch('/fixtures/diagnostics-fixtures.json'),
+          fetch('/fixtures/full-logits.bin'),
+        ]);
+        if (!bundleResp.ok || !binResp.ok) {
+          throw new Error('Failed to load bundled diagnostics fixtures.');
+        }
+        bundle = (await bundleResp.json()) as DiagnosticsBundle;
+        fullLogitsBuf = await binResp.arrayBuffer();
+      } else {
+        setProgressMsg(`Running ${selectedManifest.displayName} native self-diagnostics…`);
       }
-      const bundle = (await bundleResp.json()) as DiagnosticsBundle;
-      const fullLogitsBuf = await binResp.arrayBuffer();
 
       const res = await inferenceClient.runDiagnostics(
         bundle,
@@ -144,9 +151,10 @@ export default function DiagnosticsPage() {
           <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6">
             <h1 className="text-lg font-semibold">Browser Parity &amp; Hardware Verification</h1>
             <p className="mt-1.5 text-sm text-[var(--text-secondary)]">
-              Runs the pinned PyTorch FP32 reference fixtures (220 tokenizer strings, teacher-forced
-              logits, full-vocab logits, KV-cache equivalence, greedy generation, stop, abort, and
-              context-limit checks) on Boris-2-Think directly inside your active browser backend.
+              Runs pinned PyTorch FP32 reference fixtures (220 tokenizer strings, teacher-forced
+              logits, full-vocab logits, KV-cache equivalence, greedy generation) on Boris-2-Think,
+              or native self-diagnostics (tokenizer round-trip, recurrent/KV cache equivalence, stop,
+              abort, and context-limit checks) on Boris-2 and KLM 1.6.
             </p>
 
             <div className="mt-4 grid gap-4 border-t border-[var(--border-subtle)] pt-4 text-xs sm:grid-cols-3">
@@ -173,13 +181,30 @@ export default function DiagnosticsPage() {
               <div>
                 <div className="text-[var(--text-muted)]">OPFS Model Cache</div>
                 <div className="mt-0.5 font-medium">
-                  Think: {thinkCached ? 'Cached' : 'Not cached'} · Base:{' '}
-                  {baseCached ? 'Cached' : 'Not cached'}
+                  {MODEL_LIST.map(
+                    (m) => `${m.shortName}: ${cachedModels[m.id]?.ready ? 'Cached' : 'No'}`
+                  ).join(' · ')}
                 </div>
               </div>
             </div>
 
             <div className="mt-5 flex flex-wrap items-center gap-3">
+              <label className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
+                <span>Model:</span>
+                <select
+                  value={selectedModelId}
+                  onChange={(e) => setSelectedModelId(e.target.value as ModelId)}
+                  disabled={running || isDownloadingOrLoading}
+                  className="min-h-10 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
+                >
+                  {MODEL_LIST.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.displayName} ({m.paramLabel})
+                    </option>
+                  ))}
+                </select>
+              </label>
+
               <label className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
                 <span>Backend:</span>
                 <select
@@ -204,9 +229,11 @@ export default function DiagnosticsPage() {
                 <span>
                   {running
                     ? 'Running diagnostics…'
-                    : thinkCached
-                      ? 'Run full parity suite'
-                      : 'Download Boris-2-Think & run suite'}
+                    : selectedModelCached
+                      ? selectedModelId === 'boris-2-think'
+                        ? 'Run full parity suite'
+                        : `Run ${selectedManifest.displayName} self-check`
+                      : `Download ${selectedManifest.displayName} & run`}
                 </span>
               </button>
 
@@ -264,8 +291,9 @@ export default function DiagnosticsPage() {
                     Result: {report.overallPassed ? 'PASSED' : 'CHECK DETAILS'}
                   </h2>
                   <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                    Backend: {report.backend} · Precision: {report.precision} · Tokenizer:{' '}
-                    {report.tokenizerCasesPassed}/{report.tokenizerCasesTotal} · Stop:{' '}
+                    Model: {report.modelId} · Backend: {report.backend} · Precision:{' '}
+                    {report.precision} · Tokenizer: {report.tokenizerCasesPassed}/
+                    {report.tokenizerCasesTotal} · Stop:{' '}
                     {report.stopBehaviorPassed ? 'PASS' : 'FAIL'} · Abort:{' '}
                     {report.abortBehaviorPassed ? 'PASS' : 'FAIL'} · Context Limit:{' '}
                     {report.contextLimitBehaviorPassed ? 'PASS' : 'FAIL'}

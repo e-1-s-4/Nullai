@@ -1,4 +1,4 @@
-export type ModelId = 'boris-2-think' | 'boris-2';
+export type ModelId = 'boris-2-think' | 'boris-2' | 'klm-1.6';
 
 export interface ModelFileSpec {
   id: 'weights' | 'tokenizer' | 'config' | 'tokenizerConfig' | 'generationConfig';
@@ -34,6 +34,38 @@ export interface Boris2ArchitectureConfig {
   tieWordEmbeddings: boolean;
 }
 
+export interface KlmArchitectureConfig {
+  modelType: 'klm';
+  vocabSize: number;
+  activeVocabSize: number;
+  hiddenSize: number;
+  intermediateSize: number;
+  numHiddenLayers: number;
+  attentionEvery: number;
+  numAttentionHeads: number;
+  numKeyValueHeads: number;
+  headDim: number;
+  gdnHeads: number;
+  gdnHeadDim: number;
+  gdnConvKernel: number;
+  rmsNormEps: number;
+  gdnNormEps: number;
+  decayFloor: number;
+  ropeTheta: number;
+  maxPositionEmbeddings: number;
+  nBigrams: number;
+  nTrigrams: number;
+  ngramDim: number;
+  ngramOovRow: number;
+  eosResetsContext: boolean;
+  bosTokenId: number;
+  eosTokenId: number;
+  padTokenId: number;
+  tieWordEmbeddings: boolean;
+}
+
+export type ModelArchitectureConfig = Boris2ArchitectureConfig | KlmArchitectureConfig;
+
 export interface ModelManifest {
   id: ModelId;
   displayName: string;
@@ -42,6 +74,7 @@ export interface ModelManifest {
   description: string;
   isReasoningModel: boolean;
   supportsChatML: boolean;
+  supportsThinkingTokens?: boolean;
   repo: string;
   commit: string;
   license: string;
@@ -49,12 +82,13 @@ export interface ModelManifest {
   contextLength: number;
   defaultMaxNewTokens: number;
   stopStrings: string[];
+  suppressedTokenIds?: number[];
   eosToken: string;
   dtype: 'float32';
   files: ModelFileSpec[];
   totalDownloadBytes: number;
   inferenceDownloadBytes: number;
-  architecture: Boris2ArchitectureConfig;
+  architecture: ModelArchitectureConfig;
   promptFormat: {
     imStart: string;
     imEnd: string;
@@ -86,6 +120,36 @@ const SHARED_ARCHITECTURE: Boris2ArchitectureConfig = {
   ngramTrigramEntries: 23437,
   eosResetsContext: true,
   eosTokenId: 0,
+  padTokenId: 0,
+  tieWordEmbeddings: true,
+};
+
+const KLM_ARCHITECTURE: KlmArchitectureConfig = {
+  modelType: 'klm',
+  vocabSize: 4160,
+  activeVocabSize: 4100,
+  hiddenSize: 512,
+  intermediateSize: 1408,
+  numHiddenLayers: 24,
+  attentionEvery: 4,
+  numAttentionHeads: 8,
+  numKeyValueHeads: 4,
+  headDim: 64,
+  gdnHeads: 4,
+  gdnHeadDim: 128,
+  gdnConvKernel: 4,
+  rmsNormEps: 1e-6,
+  gdnNormEps: 1e-5,
+  decayFloor: -20.0,
+  ropeTheta: 10000.0,
+  maxPositionEmbeddings: 2048,
+  nBigrams: 125000,
+  nTrigrams: 38000,
+  ngramDim: 32,
+  ngramOovRow: 0,
+  eosResetsContext: true,
+  bosTokenId: 1,
+  eosTokenId: 2,
   padTokenId: 0,
   tieWordEmbeddings: true,
 };
@@ -148,6 +212,7 @@ export const BORIS2_THINK_MANIFEST: ModelManifest = {
   description: 'ChatML instruct & step-by-step reasoning model (<think>…</think>).',
   isReasoningModel: true,
   supportsChatML: true,
+  supportsThinkingTokens: true,
   repo: BORIS2_THINK_REPO,
   commit: BORIS2_THINK_COMMIT,
   license: 'Apache-2.0',
@@ -228,6 +293,7 @@ export const BORIS2_MANIFEST: ModelManifest = {
   description: 'Foundation pretrained language model for Q&A, completion, and comparison.',
   isReasoningModel: false,
   supportsChatML: false,
+  supportsThinkingTokens: false,
   repo: BORIS2_REPO,
   commit: BORIS2_COMMIT,
   license: 'Apache-2.0',
@@ -254,16 +320,115 @@ export const BORIS2_MANIFEST: ModelManifest = {
   },
 };
 
+const KLM_1_6_REPO = 'MinimaLabs/KLM-1.6';
+const KLM_1_6_COMMIT = '8fabc98abe194f7450cf19ed743caa7e85a4e5b0';
+
+const KLM_1_6_FILES: ModelFileSpec[] = [
+  {
+    id: 'weights',
+    path: 'model.safetensors',
+    url: hfResolveUrl(KLM_1_6_REPO, KLM_1_6_COMMIT, 'model.safetensors'),
+    sizeBytes: 396_104_400,
+    sha256: 'ef7c55e1aa26cc1e9082fe91e7f4835eccb281b5009038ca08e9009afb376c8d',
+    requiredForInference: true,
+  },
+  {
+    id: 'tokenizer',
+    path: 'tokenizer.json',
+    url: hfResolveUrl(KLM_1_6_REPO, KLM_1_6_COMMIT, 'tokenizer.json'),
+    sizeBytes: 264_391,
+    sha256: 'ae751ad0bb6c5ace7056bddc8ed00246cf7477583f0ac6b8217fb5f61deac91a',
+    requiredForInference: true,
+  },
+  {
+    id: 'config',
+    path: 'config.json',
+    url: hfResolveUrl(KLM_1_6_REPO, KLM_1_6_COMMIT, 'config.json'),
+    sizeBytes: 773,
+    sha256: 'b656237949276aa56ff7ad6a8902e4037175e52740704d4b02ee839204aa229e',
+    requiredForInference: true,
+  },
+  {
+    id: 'tokenizerConfig',
+    path: 'tokenizer_config.json',
+    url: hfResolveUrl(KLM_1_6_REPO, KLM_1_6_COMMIT, 'tokenizer_config.json'),
+    sizeBytes: 418,
+    sha256: 'e95f28f8dd89a2a1fc6efe32546d69666459ab4059b67cc9acbd98a0285574c3',
+    requiredForInference: false,
+  },
+  {
+    id: 'generationConfig',
+    path: 'generation_config.json',
+    url: hfResolveUrl(KLM_1_6_REPO, KLM_1_6_COMMIT, 'generation_config.json'),
+    sizeBytes: 798,
+    sha256: '71a90d83fef081008ff991785f58c4ced3d0eadefdc88986495f94d5885bf2e2',
+    requiredForInference: false,
+  },
+];
+
+const KLM_SUPPRESSED_TOKEN_IDS: number[] = [
+  0, // <pad>
+  1, // <bos>
+  ...Array.from({ length: 60 }, (_, i) => 4100 + i), // unused embedding padding [4100..4159]
+];
+
+export const KLM_1_6_MANIFEST: ModelManifest = {
+  id: 'klm-1.6',
+  displayName: 'KLM 1.6',
+  shortName: 'KLM 1.6',
+  paramLabel: '99M · Hybrid',
+  description:
+    'Hybrid Gated DeltaNet-2 + GQA foundation model with AttnRes and bigram/trigram memory.',
+  isReasoningModel: false,
+  supportsChatML: false,
+  supportsThinkingTokens: true,
+  repo: KLM_1_6_REPO,
+  commit: KLM_1_6_COMMIT,
+  license: 'Apache-2.0',
+  author: 'MinimaLabs',
+  contextLength: 2048,
+  defaultMaxNewTokens: 512,
+  stopStrings: ['<eos>', '<|im_end|>'],
+  suppressedTokenIds: KLM_SUPPRESSED_TOKEN_IDS,
+  eosToken: '<eos>',
+  dtype: 'float32',
+  files: KLM_1_6_FILES,
+  totalDownloadBytes: KLM_1_6_FILES.reduce((sum, f) => sum + f.sizeBytes, 0),
+  inferenceDownloadBytes: KLM_1_6_FILES.filter((f) => f.requiredForInference).reduce(
+    (sum, f) => sum + f.sizeBytes,
+    0
+  ),
+  architecture: KLM_ARCHITECTURE,
+  promptFormat: {
+    imStart: '',
+    imEnd: '',
+    roleSeparator: '\n',
+    turnSeparator: '\n\n',
+    supportsSystemRole: false,
+    priorAssistantTemplate: (answer: string) => answer,
+  },
+};
+
 export const MODEL_MANIFESTS: Record<ModelId, ModelManifest> = {
   'boris-2-think': BORIS2_THINK_MANIFEST,
   'boris-2': BORIS2_MANIFEST,
+  'klm-1.6': KLM_1_6_MANIFEST,
 };
 
-export const MODEL_LIST: ModelManifest[] = [BORIS2_THINK_MANIFEST, BORIS2_MANIFEST];
+export const MODEL_LIST: ModelManifest[] = [
+  BORIS2_THINK_MANIFEST,
+  BORIS2_MANIFEST,
+  KLM_1_6_MANIFEST,
+];
 
 export function getModelManifest(id?: string | null): ModelManifest {
   if (id === 'boris-2') return BORIS2_MANIFEST;
+  if (id === 'klm-1.6') return KLM_1_6_MANIFEST;
   return BORIS2_THINK_MANIFEST;
+}
+
+export function getModelLoadTotalSteps(manifest: ModelManifest): number {
+  return manifest.architecture.numHiddenLayers + 3;
 }
 
 export function formatBytes(bytes: number): string {

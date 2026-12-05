@@ -47,6 +47,7 @@ function decodeHtml(str: string): string {
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&#39;|&apos;/g, "'")
+    .replace(/&nbsp;/g, ' ')
     .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
     .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
     .replace(/<[^>]+>/g, ' ')
@@ -99,6 +100,39 @@ async function searchDuckDuckGoHtml(query: string, limit: number): Promise<Searc
   return results;
 }
 
+async function searchDuckDuckGoLite(query: string, limit: number): Promise<SearchResult[]> {
+  const resp = await fetch(`https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(query)}`, {
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (compatible; NullAI/1.0)',
+      'Accept-Language': 'en-US,en;q=0.9',
+    },
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!resp.ok) throw new Error(`DDG Lite status ${resp.status}`);
+  const html = await resp.text();
+  const linkRe = /class=['"]result-link['"][^>]*href=['"]([^'"]+)['"][^>]*>([\s\S]*?)<\/a>/gi;
+  const snipRe = /class=['"]result-snippet['"][^>]*>([\s\S]*?)<\/td>/gi;
+  const links: Array<{ url: string; title: string }> = [];
+  let lm: RegExpExecArray | null;
+  while ((lm = linkRe.exec(html)) !== null && links.length < limit) {
+    const url = normalizeDdgUrl(decodeHtml(lm[1]));
+    const title = decodeHtml(lm[2]);
+    if (title && /^https?:\/\//i.test(url)) {
+      links.push({ url, title });
+    }
+  }
+  const snippets: string[] = [];
+  let sm: RegExpExecArray | null;
+  while ((sm = snipRe.exec(html)) !== null && snippets.length < limit) {
+    snippets.push(decodeHtml(sm[1]));
+  }
+  return links.map((l, idx) => ({
+    title: clip(l.title, 12),
+    url: l.url,
+    snippet: focusSnippet(snippets[idx] || l.title, query, 120),
+  }));
+}
+
 async function searchWikipediaFallback(query: string, limit: number): Promise<SearchResult[]> {
   const url = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
     query
@@ -122,7 +156,7 @@ async function searchWikipediaFallback(query: string, limit: number): Promise<Se
 export async function POST(req: Request) {
   try {
     const body = (await req.json()) as { query?: unknown; maxResults?: unknown };
-    const query = typeof body.query === 'string' ? body.query.trim() : '';
+    const query = typeof body.query === 'string' ? body.query.replace(/\s+/g, ' ').trim().slice(0, 400) : '';
     if (!query) {
       return NextResponse.json({ results: [], error: 'Missing query' }, { status: 400 });
     }
@@ -186,6 +220,9 @@ export async function POST(req: Request) {
         results = await searchDuckDuckGoHtml(query, maxResults);
       } catch {
         results = [];
+      }
+      if (results.length === 0) {
+        results = await searchDuckDuckGoLite(query, maxResults).catch(() => []);
       }
       if (results.length === 0) {
         results = await searchWikipediaFallback(query, maxResults).catch(() => []);

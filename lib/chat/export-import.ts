@@ -60,6 +60,20 @@ const SwarmCandidateSchema = z
   })
   .strict();
 
+const SwarmTraceEntrySchema = z
+  .object({
+    id: z.number(),
+    output: z.string(),
+    visible: z.string(),
+    steps: z.array(ToolStepSchema),
+    looped: z.boolean(),
+    valid: z.boolean(),
+    hasTools: z.boolean(),
+    tokens: z.number(),
+    group: z.number().nullable().optional(),
+  })
+  .strict();
+
 const AgentSwarmSchema = z
   .object({
     instances: z.number(),
@@ -71,17 +85,19 @@ const AgentSwarmSchema = z
     toolProb: z.number().nullable(),
     winnerUsedTools: z.boolean(),
     winnerHadTools: z.boolean(),
+    totalToolCalls: z.number().optional(),
     decider: z.string(),
     routeMs: z.number(),
     genMs: z.number(),
     judgeMs: z.number(),
     candidates: z.array(SwarmCandidateSchema),
+    trace: z.array(SwarmTraceEntrySchema).optional(),
   })
   .strict();
 
 const MetadataSchema = z
   .object({
-    modelId: z.enum(['boris-2-think', 'boris-2']).optional(),
+    modelId: z.enum(['boris-2-think', 'boris-2', 'klm-1.6']).optional(),
     modelName: z.string().optional(),
     modelRepo: z.string(),
     modelRevision: z.string(),
@@ -107,7 +123,7 @@ const MetadataSchema = z
 
 const CompareResultSchema = z
   .object({
-    modelId: z.enum(['boris-2-think', 'boris-2']),
+    modelId: z.enum(['boris-2-think', 'boris-2', 'klm-1.6']),
     modelName: z.string(),
     rawContent: z.string(),
     thinking: z.string(),

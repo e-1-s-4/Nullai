@@ -29,6 +29,7 @@ export interface AppSettings {
   toolWeather: boolean;
   agentMode: boolean;
   agentInstances: number;
+  agentTrace: boolean;
   multiTurnEnabled: boolean;
   multiTurnCount: number;
   limitationsDismissed: boolean;
@@ -56,6 +57,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   toolWeather: false,
   agentMode: false,
   agentInstances: 4,
+  agentTrace: false,
   multiTurnEnabled: false,
   multiTurnCount: 4,
   limitationsDismissed: false,

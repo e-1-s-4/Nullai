@@ -114,6 +114,20 @@ export class SafetensorsFile {
     return new Float32Array(copy.buffer);
   }
 
+  public async readInt32(name: string): Promise<Int32Array> {
+    const meta = this.getMeta(name);
+    if (meta.dtype !== 'I32') {
+      throw new Error(`Expected I32 for ${name}, got ${meta.dtype}`);
+    }
+    const raw = await this.readTensorRaw(name);
+    if (raw.byteOffset % 4 === 0 && raw.byteLength === raw.buffer.byteLength) {
+      return new Int32Array(raw.buffer);
+    }
+    const copy = new Uint8Array(raw.byteLength);
+    copy.set(raw);
+    return new Int32Array(copy.buffer);
+  }
+
   public async readInt64AsBigInt(name: string): Promise<BigInt64Array> {
     const meta = this.getMeta(name);
     if (meta.dtype !== 'I64') {

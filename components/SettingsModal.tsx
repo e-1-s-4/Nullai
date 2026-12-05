@@ -242,7 +242,9 @@ export function SettingsModal() {
                   </div>
 
                   <div className="flex items-center justify-between gap-4">
-                    <span className="text-[var(--text-primary)]">Boris-2 prompt mode</span>
+                    <span className="text-[var(--text-primary)]">
+                      Base model prompt mode (Boris-2 / KLM 1.6)
+                    </span>
                     <div className="flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
                       {(
                         [
@@ -356,29 +358,47 @@ export function SettingsModal() {
                   Generates multiple candidate trajectories, routes tool decisions, deduplicates
                   answers, and runs bidirectional model judgment to pick the strongest reply.
                 </p>
-                <div className="mt-3">
-                  <label
-                    htmlFor="swarm-count"
-                    className="flex items-center justify-between text-xs text-[var(--text-primary)]"
-                  >
-                    <span>Swarm candidates</span>
-                    <span className="font-mono tabular-nums text-[var(--text-muted)]">
-                      {settings.agentInstances}
+                <div className="mt-3 space-y-2.5">
+                  <div>
+                    <label
+                      htmlFor="swarm-count"
+                      className="flex items-center justify-between text-xs text-[var(--text-primary)]"
+                    >
+                      <span>Swarm candidates</span>
+                      <span className="font-mono tabular-nums text-[var(--text-muted)]">
+                        {settings.agentInstances}
+                      </span>
+                    </label>
+                    <input
+                      id="swarm-count"
+                      type="range"
+                      min={2}
+                      max={20}
+                      step={1}
+                      disabled={!settings.agentMode}
+                      value={settings.agentInstances}
+                      onChange={(e) =>
+                        void updateSettings({ agentInstances: parseInt(e.target.value, 10) })
+                      }
+                      className="mt-1.5 w-full accent-[var(--accent)] disabled:opacity-40"
+                    />
+                  </div>
+                  <label className="flex items-center justify-between gap-4 text-xs">
+                    <span
+                      className={
+                        settings.agentMode ? 'text-[var(--text-primary)]' : 'text-[var(--text-muted)]'
+                      }
+                    >
+                      Save full trajectory trace
                     </span>
+                    <input
+                      type="checkbox"
+                      disabled={!settings.agentMode}
+                      checked={settings.agentTrace}
+                      onChange={(e) => void updateSettings({ agentTrace: e.target.checked })}
+                      className="h-3.5 w-3.5 accent-[var(--accent)] disabled:opacity-40"
+                    />
                   </label>
-                  <input
-                    id="swarm-count"
-                    type="range"
-                    min={2}
-                    max={16}
-                    step={1}
-                    disabled={!settings.agentMode}
-                    value={settings.agentInstances}
-                    onChange={(e) =>
-                      void updateSettings({ agentInstances: parseInt(e.target.value, 10) })
-                    }
-                    className="mt-1.5 w-full accent-[var(--accent)] disabled:opacity-40"
-                  />
                 </div>
               </section>
 

@@ -1,12 +1,18 @@
 /**
- * Tolerant streaming parser for Boris-2-Think output:
+ * Tolerant streaming parser for thinking & tool-call outputs across all Null AI models:
  *   <think>\n...\n</think>\n\nFinal answer: ...
  *
- * Designed so splitting the exact same raw output across ANY arbitrary chunk
- * boundaries produces identical final parsed state (verified by property tests).
+ * Also suppresses raw <tool_call>...</tool_call> markup from visible streaming answers
+ * (porting KLM-1.6-Chat's live tag holdback & pending tool detection) and keeps
+ * chunk-boundary invariance (splitting at any byte/char index gives identical final output).
  */
 
 export type StreamPhase = 'waiting' | 'thinking' | 'answer' | 'done';
+
+export interface PendingToolHint {
+  kind: 'calculator' | 'search' | 'tool';
+  tool: string;
+}
 
 export interface ParsedThinkOutput {
   phase: StreamPhase;
@@ -16,11 +22,60 @@ export interface ParsedThinkOutput {
   hasThinkingBlock: boolean;
   isEmptyThinking: boolean;
   usedFallbackRaw: boolean;
+  pendingToolCall?: PendingToolHint | null;
 }
 
 const OPEN_TAG = '<think>';
 const CLOSE_TAG = '</think>';
+const TOOL_OPEN_TAG = '<tool_call>';
 const FINAL_PREFIX_RE = /^\s*(?:Final\s+answer\s*:\s*)/i;
+
+/**
+ * Strip raw <tool_call> markup from visible answer text, holding back partial
+ * `<tool_call>` prefixes while actively streaming so raw tags never flash.
+ */
+function sanitizeVisibleToolMarkup(
+  text: string,
+  finalized: boolean
+): { visible: string; pendingToolCall: PendingToolHint | null } {
+  const callIdx = text.indexOf(TOOL_OPEN_TAG);
+  if (callIdx !== -1) {
+    const visible = text.slice(0, callIdx).trimEnd();
+    let pendingToolCall: PendingToolHint | null = null;
+    if (!finalized) {
+      const tail = text.slice(callIdx);
+      if (tail.includes('"calculator"')) {
+        pendingToolCall = { kind: 'calculator', tool: 'calculator' };
+      } else if (tail.includes('"web_search"')) {
+        pendingToolCall = { kind: 'search', tool: 'search' };
+      } else {
+        pendingToolCall = { kind: 'tool', tool: 'tool' };
+      }
+    }
+    return { visible, pendingToolCall };
+  }
+
+  if (!finalized) {
+    const lt = text.lastIndexOf('<');
+    if (lt !== -1 && TOOL_OPEN_TAG.startsWith(text.slice(lt))) {
+      return { visible: text.slice(0, lt).trimEnd(), pendingToolCall: null };
+    }
+  }
+  return { visible: text, pendingToolCall: null };
+}
+
+/**
+ * Compute what history/persistence should keep if a reply was stopped/aborted:
+ * empty string if stopped inside unclosed `<think>`, otherwise everything up to `<tool_call>`.
+ */
+export function keptPartial(raw: string): string {
+  const openIdx = raw.indexOf(OPEN_TAG);
+  if (openIdx !== -1 && raw.indexOf(CLOSE_TAG, openIdx + OPEN_TAG.length) === -1) {
+    return '';
+  }
+  const callIdx = raw.indexOf(TOOL_OPEN_TAG);
+  return callIdx === -1 ? raw : raw.slice(0, callIdx);
+}
 
 export function parseThinkOutput(raw: string, finalized: boolean): ParsedThinkOutput {
   const cleaned = raw;
@@ -38,21 +93,24 @@ export function parseThinkOutput(raw: string, finalized: boolean): ParsedThinkOu
         hasThinkingBlock: false,
         isEmptyThinking: false,
         usedFallbackRaw: false,
+        pendingToolCall: null,
       };
     }
 
     // No <think> tag at all
     const trimmedLeading = cleaned.trimStart();
     if (FINAL_PREFIX_RE.test(trimmedLeading)) {
-      const answer = trimmedLeading.replace(FINAL_PREFIX_RE, '');
+      const strippedPrefix = trimmedLeading.replace(FINAL_PREFIX_RE, '');
+      const sanitized = sanitizeVisibleToolMarkup(strippedPrefix, finalized);
       return {
         phase: finalized ? 'done' : 'answer',
         thinking: '',
-        answer,
+        answer: sanitized.visible,
         raw: cleaned,
         hasThinkingBlock: false,
         isEmptyThinking: true,
         usedFallbackRaw: false,
+        pendingToolCall: sanitized.pendingToolCall,
       };
     }
 
@@ -66,18 +124,21 @@ export function parseThinkOutput(raw: string, finalized: boolean): ParsedThinkOu
         hasThinkingBlock: false,
         isEmptyThinking: false,
         usedFallbackRaw: false,
+        pendingToolCall: null,
       };
     }
 
-    // Fallback: display raw text cleanly as answer
+    // Fallback: display raw text cleanly as answer (without exposing raw <tool_call>)
+    const sanitized = sanitizeVisibleToolMarkup(cleaned.trim(), finalized);
     return {
       phase: finalized ? 'done' : cleaned.length > 0 ? 'answer' : 'waiting',
       thinking: '',
-      answer: cleaned.trim(),
+      answer: sanitized.visible,
       raw: cleaned,
       hasThinkingBlock: false,
       isEmptyThinking: true,
-      usedFallbackRaw: cleaned.trim().length > 0,
+      usedFallbackRaw: sanitized.visible.trim().length > 0,
+      pendingToolCall: sanitized.pendingToolCall,
     };
   }
 
@@ -106,6 +167,7 @@ export function parseThinkOutput(raw: string, finalized: boolean): ParsedThinkOu
       hasThinkingBlock: true,
       isEmptyThinking: thinking.trim().length === 0,
       usedFallbackRaw: false,
+      pendingToolCall: null,
     };
   }
 
@@ -116,34 +178,39 @@ export function parseThinkOutput(raw: string, finalized: boolean): ParsedThinkOu
 
   // Strip leading whitespace/newlines and optional "Final answer:"
   const afterCloseTrimmed = afterClose.replace(/^\s+/, '');
-  let answer = '';
-  let usedFallbackRaw = false;
+  let rawAnswer = '';
+  const usedFallbackRaw = false;
 
   if (afterCloseTrimmed.length === 0) {
-    answer = '';
+    rawAnswer = '';
   } else if (FINAL_PREFIX_RE.test(afterCloseTrimmed)) {
-    answer = afterCloseTrimmed.replace(FINAL_PREFIX_RE, '');
+    rawAnswer = afterCloseTrimmed.replace(FINAL_PREFIX_RE, '');
   } else if (
     !finalized &&
     afterCloseTrimmed.length < 'Final answer:'.length &&
     'final answer:'.startsWith(afterCloseTrimmed.toLowerCase())
   ) {
     // Hold partial "Final answer:" while streaming
-    answer = '';
+    rawAnswer = '';
   } else {
-    // Model omitted "Final answer:" after </think> — show remaining text gracefully
-    answer = afterCloseTrimmed;
-    usedFallbackRaw = false;
+    rawAnswer = afterCloseTrimmed;
   }
 
+  const sanitized = sanitizeVisibleToolMarkup(rawAnswer, finalized);
+
   return {
-    phase: finalized ? 'done' : answer.length > 0 || afterCloseTrimmed.length > 0 ? 'answer' : 'thinking',
+    phase: finalized
+      ? 'done'
+      : sanitized.visible.length > 0 || afterCloseTrimmed.length > 0
+        ? 'answer'
+        : 'thinking',
     thinking: thinkingBody,
-    answer,
+    answer: sanitized.visible,
     raw: cleaned,
     hasThinkingBlock: true,
     isEmptyThinking,
     usedFallbackRaw,
+    pendingToolCall: sanitized.pendingToolCall,
   };
 }
 
