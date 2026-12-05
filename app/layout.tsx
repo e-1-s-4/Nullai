@@ -7,6 +7,7 @@ import '@fontsource/jetbrains-mono/400.css';
 import '@fontsource/jetbrains-mono/500.css';
 import 'katex/dist/katex.min.css';
 import './globals.css';
+import { withBasePath } from '../lib/base-path';
 
 export const viewport: Viewport = {
   themeColor: [
@@ -20,7 +21,7 @@ export const viewport: Viewport = {
 export const metadata: Metadata = {
   title: 'Null AI — Local Browser Inference',
   description: 'Your AI. Your device. Your data. Private, offline-capable AI chat powered by Boris-2-Think, Boris-2, and KLM 1.6 in your browser.',
-  manifest: '/manifest.json',
+  manifest: withBasePath('/manifest.json'),
   appleWebApp: {
     capable: true,
     statusBarStyle: 'default',
@@ -28,10 +29,10 @@ export const metadata: Metadata = {
   },
   icons: {
     icon: [
-      { url: '/icon.svg', type: 'image/svg+xml' },
-      { url: '/favicon-32x32.png', sizes: '32x32', type: 'image/png' },
+      { url: withBasePath('/icon.svg'), type: 'image/svg+xml' },
+      { url: withBasePath('/favicon-32x32.png'), sizes: '32x32', type: 'image/png' },
     ],
-    apple: '/apple-touch-icon.png',
+    apple: withBasePath('/apple-touch-icon.png'),
   },
   openGraph: {
     title: 'Null AI — Local Browser Inference',

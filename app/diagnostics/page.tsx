@@ -8,6 +8,7 @@ import { NullMark } from '../../components/NullMark';
 import { useAppStore } from '../../lib/store/app-store';
 import { inferenceClient } from '../../lib/inference/client';
 import { copyToClipboard } from '../../lib/utils';
+import { withBasePath } from '../../lib/base-path';
 import { getModelManifest, MODEL_LIST, type ModelId } from '../../lib/model/manifest';
 import type { BackendKind } from '../../lib/inference/types';
 import type {
@@ -74,8 +75,8 @@ export default function DiagnosticsPage() {
       if (selectedModelId === 'boris-2-think') {
         setProgressMsg('Loading local reference fixtures…');
         const [bundleResp, binResp] = await Promise.all([
-          fetch('/fixtures/diagnostics-fixtures.json'),
-          fetch('/fixtures/full-logits.bin'),
+          fetch(withBasePath('/fixtures/diagnostics-fixtures.json')),
+          fetch(withBasePath('/fixtures/full-logits.bin')),
         ]);
         if (!bundleResp.ok || !binResp.ok) {
           throw new Error('Failed to load bundled diagnostics fixtures.');

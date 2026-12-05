@@ -1,21 +1,24 @@
 /* Null AI Service Worker — caches app shell & static assets only.
    Model weights live in OPFS and are NEVER precached or intercepted here. */
 
-const CACHE_NAME = 'null-ai-shell-v6';
+const BASE_PATH = self.location.pathname.replace(/\/sw\.js$/, '');
+const withBase = (p) => `${BASE_PATH}${p.startsWith('/') ? p : `/${p}`}`;
+
+const CACHE_NAME = 'null-ai-shell-v7';
 const APP_SHELL_URLS = [
-  '/',
-  '/diagnostics',
-  '/about',
-  '/manifest.json',
-  '/icon.svg',
-  '/pwa-192x192.png',
-  '/pwa-512x512.png',
-  '/pwa-maskable-512x512.png',
-  '/apple-touch-icon.png',
-  '/favicon-32x32.png',
-  '/favicon.ico',
-  '/fixtures/diagnostics-fixtures.json',
-  '/fixtures/full-logits.bin',
+  withBase('/'),
+  withBase('/diagnostics/'),
+  withBase('/about/'),
+  withBase('/manifest.json'),
+  withBase('/icon.svg'),
+  withBase('/pwa-192x192.png'),
+  withBase('/pwa-512x512.png'),
+  withBase('/pwa-maskable-512x512.png'),
+  withBase('/apple-touch-icon.png'),
+  withBase('/favicon-32x32.png'),
+  withBase('/favicon.ico'),
+  withBase('/fixtures/diagnostics-fixtures.json'),
+  withBase('/fixtures/full-logits.bin'),
 ];
 
 function isNonHtmlAssetRequest(req, url) {
@@ -103,16 +106,21 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
 
   const url = new URL(req.url);
-  // Never intercept cross-origin model downloads (Hugging Face)
+  // Never intercept cross-origin downloads (Hugging Face, CORS tool APIs)
   if (url.origin !== self.location.origin) {
+    return;
+  }
+
+  // Never intercept requests outside this app's base path
+  if (BASE_PATH && url.pathname !== BASE_PATH && !url.pathname.startsWith(`${BASE_PATH}/`)) {
     return;
   }
 
   // Never intercept Next.js dev HMR endpoints, hot-update manifests, or API routes
   if (
-    url.pathname.startsWith('/_next/webpack-hmr') ||
+    url.pathname.startsWith(withBase('/_next/webpack-hmr')) ||
     url.pathname.includes('hot-update') ||
-    url.pathname.startsWith('/api/')
+    url.pathname.startsWith(withBase('/api/'))
   ) {
     return;
   }
@@ -134,7 +142,7 @@ self.addEventListener('fetch', (event) => {
         .catch(async () => {
           const cached = await caches.match(req, { ignoreSearch: true });
           if (cached) return cached;
-          const root = await caches.match('/');
+          const root = await caches.match(withBase('/'));
           return root || new Response('Offline', { status: 503 });
         })
     );

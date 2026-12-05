@@ -31,6 +31,7 @@ import { resolveGenerationSettings } from '../lib/chat/db';
 import { getActiveBranchNodes } from '../lib/chat/tree';
 import { useOnlineStatus } from '../hooks/use-pwa-install';
 import { formatBytes, getModelManifest, MODEL_LIST, type ModelId } from '../lib/model/manifest';
+import { BASE_PATH, withBasePath } from '../lib/base-path';
 import { FirstRunScreen } from './FirstRunScreen';
 import { MessageItem } from './MessageItem';
 import { NullMark } from './NullMark';
@@ -206,7 +207,7 @@ export function ChatWorkspace() {
       return;
     }
     navigator.serviceWorker
-      .register('/sw.js')
+      .register(withBasePath('/sw.js'), { scope: withBasePath('/') })
       .then((reg) => {
         if (reg.waiting) setSwWaiting(reg.waiting);
         reg.addEventListener('updatefound', () => {
@@ -226,7 +227,7 @@ export function ChatWorkspace() {
             const urls = performance
               .getEntriesByType('resource')
               .map((e) => e.name)
-              .filter((name) => name.startsWith(`${origin}/_next/static/`));
+              .filter((name) => name.startsWith(`${origin}${BASE_PATH}/_next/static/`));
             if (urls.length > 0) {
               activeSw.postMessage({ type: 'CACHE_URLS', urls });
             }

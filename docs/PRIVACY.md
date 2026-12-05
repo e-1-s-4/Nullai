@@ -18,7 +18,7 @@ Once the five model files are cached and SHA-256 verified in the browser's Origi
 ## 3. Content Security Policy (CSP)
 Deployment headers are shipped in `public/_headers`:
 ```
-Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://huggingface.co https://*.hf.co; worker-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self';
+Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://huggingface.co https://*.huggingface.co https://*.hf.co https://en.wikipedia.org https://*.wikipedia.org https://api.duckduckgo.com https://geocoding-api.open-meteo.com https://api.open-meteo.com; worker-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self';
 ```
 - **Why `'wasm-unsafe-eval'`?** Allows compiling the bundled WebAssembly F32 SIMD compute module (`lib/inference/wasm-gemv.ts`) without allowing JS `eval()`.
 - **Why `'unsafe-inline'` in `script-src`?** Next.js static export (`output: 'export'`) emits inline React Server Component payload scripts (`self.__next_f.push(...)`) per route HTML file. All executable application modules are self-hosted from `'self'`.

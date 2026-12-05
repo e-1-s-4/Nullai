@@ -108,8 +108,8 @@ export default function AboutPage() {
                 <strong>Local vs. network tools:</strong> The <strong>Calculator</strong> and{' '}
                 <strong>Clock / Timezone</strong> tools run 100% locally in your browser. Optional
                 internet tools (<strong>Web Search</strong>, <strong>Read Web Page</strong>, and{' '}
-                <strong>Weather</strong>) are disabled by default and only make requests through the
-                app&apos;s local tool API routes when explicitly enabled.
+                <strong>Weather</strong>) are disabled by default and make direct client-side CORS
+                requests from your browser only when explicitly enabled.
               </li>
               <li>
                 <strong>Honest network boundaries:</strong> When initially downloading model weights

@@ -460,5 +460,17 @@ test('extractVisibleAnswer strips Final answer consistently when reasoning is of
   const pageAborted = await executeToolCall('read_web_page', { url: 'https://example.com' }, defs, '', ac.signal);
   assert.equal(pageAborted.step.status, 'error');
   assert.equal(pageAborted.modelText, 'Cancelled.');
+
+  const weatherAborted = await executeToolCall('get_weather', { location: 'London' }, defs, '', ac.signal);
+  assert.equal(weatherAborted.step.status, 'error');
+  assert.equal(weatherAborted.modelText, 'Cancelled.');
+
+  const blockedLocal = await executeToolCall('read_web_page', { url: 'http://127.0.0.1:3000/' }, defs);
+  assert.equal(blockedLocal.step.status, 'error');
+  assert.match(blockedLocal.modelText, /blocked/i);
+
+  const blockedIpv6Mapped = await executeToolCall('read_web_page', { url: 'http://[::ffff:7f00:1]/' }, defs);
+  assert.equal(blockedIpv6Mapped.step.status, 'error');
+  assert.match(blockedIpv6Mapped.modelText, /blocked/i);
 });
 

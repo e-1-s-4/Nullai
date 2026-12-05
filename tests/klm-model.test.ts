@@ -298,7 +298,7 @@ test('KLM 1.6 Safetensors I32/I64/F32 loading and CPU forward-pass cached == unc
   // Batch prefill prefix [1, 5, 6, 2] then step through [7, 8, 9]
   const splitCache = createKlmCpuCache(cfg, seq.length);
   forwardKlmPrefillBatch(ctx, splitCache, seq.slice(0, 4), 4, false);
-  let splitLast = new Float32Array(cfg.vocabSize);
+  let splitLast: Float32Array = new Float32Array(cfg.vocabSize);
   for (let pos = 4; pos < seq.length; pos++) {
     splitLast = forwardKlmStepCached(ctx, splitCache, seq, pos, pos === seq.length - 1);
   }

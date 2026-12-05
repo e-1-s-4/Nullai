@@ -1,6 +1,11 @@
 import type { NextConfig } from 'next';
 import { PHASE_DEVELOPMENT_SERVER } from 'next/constants';
 
+const rawBasePath =
+  process.env.NEXT_PUBLIC_BASE_PATH ??
+  (process.env.GITHUB_PAGES === 'true' ? '/Nullai' : '');
+const basePath = rawBasePath.trim().replace(/\/+$/, '').replace(/^\/$/, '');
+
 export default function createNextConfig(phase: string): NextConfig {
   return {
     distDir: phase === PHASE_DEVELOPMENT_SERVER ? '.cache/next-dev' : '.next',
@@ -14,11 +19,12 @@ export default function createNextConfig(phase: string): NextConfig {
     experimental: {
       devtoolSegmentExplorer: false,
     },
-    // Allow access to remote image placeholder.
     images: {
       unoptimized: true,
     },
-    output: 'standalone',
+    output: 'export',
+    trailingSlash: true,
+    ...(basePath ? { basePath, assetPrefix: basePath } : {}),
     transpilePackages: ['motion'],
     webpack: (config, { dev }) => {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
