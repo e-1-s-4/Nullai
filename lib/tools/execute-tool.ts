@@ -85,6 +85,19 @@ export async function executeToolCall(
         },
       };
     }
+    if (signal?.aborted) {
+      return {
+        modelText: 'Cancelled.',
+        step: {
+          tool: 'search',
+          status: 'error',
+          think: thinkBody,
+          query,
+          results: [],
+          result: 'Cancelled',
+        },
+      };
+    }
     try {
       const resp = await fetch('/api/tools/search', {
         method: 'POST',
@@ -92,6 +105,18 @@ export async function executeToolCall(
         body: JSON.stringify({ query, maxResults: 3 }),
         signal,
       });
+      if (!resp.ok) {
+        return {
+          modelText: `Error: search failed (HTTP ${resp.status})`,
+          step: {
+            tool: 'search',
+            status: 'error',
+            think: thinkBody,
+            query,
+            results: [],
+          },
+        };
+      }
       const data = (await resp.json()) as { results?: SearchResultItem[]; error?: string };
       const results = Array.isArray(data.results) ? data.results : [];
       return {
@@ -104,15 +129,17 @@ export async function executeToolCall(
           results,
         },
       };
-    } catch {
+    } catch (err) {
+      const aborted = signal?.aborted || (err instanceof Error && err.name === 'AbortError');
       return {
-        modelText: 'No results found.',
+        modelText: aborted ? 'Cancelled.' : 'No results found.',
         step: {
           tool: 'search',
           status: 'error',
           think: thinkBody,
           query,
           results: [],
+          ...(aborted ? { result: 'Cancelled' } : {}),
         },
       };
     }
@@ -121,6 +148,18 @@ export async function executeToolCall(
   if (name === 'read_web_page') {
     const url = String(args.url ?? '').trim();
     const page = String(args.page ?? '1');
+    if (signal?.aborted) {
+      return {
+        modelText: 'Cancelled.',
+        step: {
+          tool: 'read_web_page',
+          status: 'error',
+          think: thinkBody,
+          arguments: { url, page },
+          result: 'Cancelled',
+        },
+      };
+    }
     try {
       const resp = await fetch('/api/tools/fetch-page', {
         method: 'POST',
@@ -128,6 +167,19 @@ export async function executeToolCall(
         body: JSON.stringify({ url, page }),
         signal,
       });
+      if (!resp.ok) {
+        const result = `Error: could not read the page (HTTP ${resp.status})`;
+        return {
+          modelText: result,
+          step: {
+            tool: 'read_web_page',
+            status: 'error',
+            think: thinkBody,
+            arguments: { url, page },
+            result,
+          },
+        };
+      }
       const data = (await resp.json()) as { result?: string };
       const result = data.result ?? 'Error: could not read the page';
       return {
@@ -141,7 +193,10 @@ export async function executeToolCall(
         },
       };
     } catch (err) {
-      const result = `Error: could not read the page (${err instanceof Error ? err.message : 'NetworkError'})`;
+      const aborted = signal?.aborted || (err instanceof Error && err.name === 'AbortError');
+      const result = aborted
+        ? 'Cancelled.'
+        : `Error: could not read the page (${err instanceof Error ? err.message : 'NetworkError'})`;
       return {
         modelText: result,
         step: {
@@ -157,6 +212,18 @@ export async function executeToolCall(
 
   if (name === 'get_weather') {
     const location = String(args.location ?? '').trim();
+    if (signal?.aborted) {
+      return {
+        modelText: 'Cancelled.',
+        step: {
+          tool: 'get_weather',
+          status: 'error',
+          think: thinkBody,
+          arguments: { location },
+          result: 'Cancelled',
+        },
+      };
+    }
     try {
       const resp = await fetch('/api/tools/weather', {
         method: 'POST',
@@ -164,6 +231,19 @@ export async function executeToolCall(
         body: JSON.stringify({ location }),
         signal,
       });
+      if (!resp.ok) {
+        const result = `Error: no weather for '${location}' (HTTP ${resp.status})`;
+        return {
+          modelText: result,
+          step: {
+            tool: 'get_weather',
+            status: 'error',
+            think: thinkBody,
+            arguments: { location },
+            result,
+          },
+        };
+      }
       const data = (await resp.json()) as { result?: string };
       const result = data.result ?? `Error: no weather for '${location}'`;
       return {
@@ -177,7 +257,10 @@ export async function executeToolCall(
         },
       };
     } catch (err) {
-      const result = `Error: no weather for '${location}' (${err instanceof Error ? err.message : 'NetworkError'})`;
+      const aborted = signal?.aborted || (err instanceof Error && err.name === 'AbortError');
+      const result = aborted
+        ? 'Cancelled.'
+        : `Error: no weather for '${location}' (${err instanceof Error ? err.message : 'NetworkError'})`;
       return {
         modelText: result,
         step: {

@@ -25,7 +25,7 @@ import {
   type Conversation,
 } from '../chat/tree';
 import { buildPrompt } from '../chat/prompt';
-import { keptPartial, ThinkingStreamParser } from '../chat/stream-parser';
+import { finalizePlainAnswer, keptPartial, ThinkingStreamParser } from '../chat/stream-parser';
 import {
   exportActiveBranchMarkdown,
   exportConversationsJson,
@@ -267,6 +267,7 @@ let deviceLostUnsub: (() => void) | null = null;
 let generationLock = false;
 let userCancelledLoad = false;
 let userAbortedGeneration = false;
+let activeGenerationAbortController: AbortController | null = null;
 let undoTimer: ReturnType<typeof setTimeout> | null = null;
 
 export const useAppStore = create<AppState>((set, get) => ({
@@ -412,13 +413,16 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   async selectActiveModel(modelId: ModelId) {
     const curSettings = get().settings;
+    const manifest = getModelManifest(modelId);
     const nextCompare = curSettings.compareModelId === modelId ? null : curSettings.compareModelId;
     const nextSettings: AppSettings = {
       ...curSettings,
       activeModelId: modelId,
       compareModelId: nextCompare,
+      reasoningEnabled: curSettings.useRecommendedSettings
+        ? manifest.recommendedSettings.reasoningEnabled
+        : curSettings.reasoningEnabled,
     };
-    const manifest = getModelManifest(modelId);
     const cacheStat = get().cachedModels[modelId];
     set({
       settings: nextSettings,
@@ -562,6 +566,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     if (get().isGenerating) {
       userAbortedGeneration = true;
+      activeGenerationAbortController?.abort();
     }
     await inferenceClient.abort();
   },
@@ -652,6 +657,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const activeStreamNode = activeStreamId ? get().nodesById[activeStreamId] : undefined;
     if (get().isGenerating && activeStreamNode?.conversationId === id) {
       userAbortedGeneration = true;
+      activeGenerationAbortController?.abort();
       await inferenceClient.abort();
     }
     await deleteConversationFromDb(id);
@@ -697,6 +703,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!conv) return;
     if (get().isGenerating) {
       userAbortedGeneration = true;
+      activeGenerationAbortController?.abort();
       await inferenceClient.abort();
     }
     const convNodes = Object.values(get().nodesById).filter((n) => n.conversationId === activeId);
@@ -984,7 +991,12 @@ export const useAppStore = create<AppState>((set, get) => ({
       await get().selectActiveModel(patch.activeModelId);
       return;
     }
-    const next = { ...get().settings, ...patch };
+    const cur = get().settings;
+    const nextPatch = { ...patch };
+    if (patch.useRecommendedSettings === true && patch.reasoningEnabled === undefined) {
+      nextPatch.reasoningEnabled = getModelManifest(cur.activeModelId).recommendedSettings.reasoningEnabled;
+    }
+    const next = { ...cur, ...nextPatch };
     set({ settings: next });
     await saveSettingsToDb(next);
   },
@@ -1177,6 +1189,7 @@ async function executeSlotTrajectory({
         enabledTools,
         agentCount: settings.agentInstances,
         returnTrace: settings.agentTrace,
+        abortSignal: activeGenerationAbortController?.signal,
         onProgress: (p) => set({ swarmProgress: p }),
         isCancelled: () => userAbortedGeneration,
       });
@@ -1263,6 +1276,7 @@ async function executeSlotTrajectory({
     let lastFinishReason: 'stop' | 'length' | 'abort' | 'error' = 'stop';
     let lastBackend: BackendKind = get().engineStatus.backend ?? 'wasm-cpu';
     let finalRawContent = '';
+    let accumulatedThinking = '';
     let finalThinking = '';
     let finalAnswer = '';
     let thinkingEndedMs: number | null = null;
@@ -1372,7 +1386,10 @@ async function executeSlotTrajectory({
         lastTps = tps;
         if (roundParser) {
           const parsed = roundParser.current();
-          if (thinkingEndedMs === null && parsed.answer.length > 0 && parsed.thinking.length > 0) {
+          const combinedThinking = [accumulatedThinking, parsed.thinking]
+            .filter(Boolean)
+            .join('\n\n');
+          if (thinkingEndedMs === null && parsed.answer.length > 0 && combinedThinking.length > 0) {
             thinkingEndedMs = Date.now();
           }
           const transientSteps = parsed.pendingToolCall
@@ -1381,13 +1398,13 @@ async function executeSlotTrajectory({
                 {
                   tool: parsed.pendingToolCall.tool,
                   status: 'pending' as const,
-                  think: parsed.thinking,
+                  think: parsed.thinking || combinedThinking,
                 },
               ]
             : steps;
           patchSlot(slot, {
             rawContent: (exactBuilt.assistantOpeningPrefix || '') + parsed.raw,
-            thinking: parsed.thinking,
+            thinking: combinedThinking,
             answer: parsed.answer,
             steps: transientSteps.length > 0 ? transientSteps : undefined,
           });
@@ -1404,7 +1421,7 @@ async function executeSlotTrajectory({
             : steps;
           patchSlot(slot, {
             rawContent: (exactBuilt.assistantOpeningPrefix || '') + roundPlainBuffer,
-            thinking: '',
+            thinking: accumulatedThinking,
             answer: stripped.visible,
             steps: transientSteps.length > 0 ? transientSteps : undefined,
           });
@@ -1461,24 +1478,28 @@ async function executeSlotTrajectory({
       lastBackend = genResult.backend;
       lastFinishReason = genResult.finishReason;
 
-      const cleanRoundBody = genResult.cleanText || roundPlainBuffer;
+      const cleanRoundBody = genResult.cleanText ?? roundPlainBuffer;
       const rawCandidate = (exactBuilt.assistantOpeningPrefix || '') + cleanRoundBody;
       const fullRoundRaw =
         genResult.finishReason === 'abort' || userAbortedGeneration
           ? keptPartial(rawCandidate) || rawCandidate
           : rawCandidate;
 
+      let roundThinking = '';
       if (roundParser) {
         const finalParsed = roundParser.finalize();
+        roundThinking = finalParsed.thinking;
+        accumulatedThinking = [accumulatedThinking, roundThinking]
+          .filter(Boolean)
+          .join('\n\n');
         finalRawContent = fullRoundRaw;
-        finalThinking = finalParsed.thinking;
+        finalThinking = accumulatedThinking;
         finalAnswer =
           finalParsed.answer || (finalParsed.usedFallbackRaw ? finalParsed.raw : '');
       } else {
         finalRawContent = fullRoundRaw;
-        finalThinking = '';
-        const callAt = fullRoundRaw.indexOf('<tool_call>');
-        finalAnswer = (callAt === -1 ? fullRoundRaw : fullRoundRaw.slice(0, callAt)).trim();
+        finalThinking = accumulatedThinking;
+        finalAnswer = finalizePlainAnswer(fullRoundRaw);
       }
 
       if (
@@ -1525,7 +1546,7 @@ async function executeSlotTrajectory({
         const pendingStep: ToolStep = {
           tool: call.name === 'web_search' ? 'search' : call.name,
           status: 'pending',
-          think: finalThinking,
+          think: roundThinking || finalThinking,
           query: call.name === 'web_search' ? String(call.arguments.query ?? '') : undefined,
           expression:
             call.name === 'calculator' ? String(call.arguments.expression ?? '') : undefined,
@@ -1539,11 +1560,16 @@ async function executeSlotTrajectory({
           call.name,
           call.arguments,
           enabledTools,
-          finalThinking
+          roundThinking || finalThinking,
+          activeGenerationAbortController?.signal
         );
         steps[stepIdx] = outcome.step;
-        roundToolOutputs.push(outcome.modelText);
         patchSlot(slot, { steps: [...steps] });
+        if (userAbortedGeneration || activeGenerationAbortController?.signal.aborted) {
+          lastFinishReason = 'abort';
+          break;
+        }
+        roundToolOutputs.push(outcome.modelText);
       }
 
       if (limitHit || roundToolOutputs.length === 0 || userAbortedGeneration) {
@@ -1643,6 +1669,8 @@ async function runGenerationBeneathUserNode(
   }
 
   userAbortedGeneration = false;
+  activeGenerationAbortController?.abort();
+  activeGenerationAbortController = new AbortController();
   const settings = get().settings;
   const primaryModelId = settings.activeModelId;
   const compareModelId =
@@ -1788,6 +1816,7 @@ async function runGenerationBeneathUserNode(
       await saveNodeOnly(latest);
     }
   } finally {
+    activeGenerationAbortController = null;
     set({
       isGenerating: false,
       activeStreamingNodeId: null,
@@ -1816,6 +1845,8 @@ async function retryCompareSlotOnExistingNode(
   }
 
   userAbortedGeneration = false;
+  activeGenerationAbortController?.abort();
+  activeGenerationAbortController = new AbortController();
   const settings = get().settings;
   const compareModelId = asstNode.compareResult.modelId;
   const primaryModelId = settings.activeModelId;
@@ -1888,6 +1919,7 @@ async function retryCompareSlotOnExistingNode(
     }
     await pendingDbPersist;
   } finally {
+    activeGenerationAbortController = null;
     set({
       isGenerating: false,
       activeStreamingNodeId: null,

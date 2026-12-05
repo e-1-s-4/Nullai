@@ -137,11 +137,13 @@ export function extractVisibleAnswer(
   const parsed = parseThinkOutput(rawText, true);
   if (!reasoningEnabled) {
     const clean = withoutExtraThinking(rawText).trim();
+    const stripped = parseThinkOutput(clean, true);
+    const cleanAnswer = (stripped.answer || clean).trim();
     return {
-      visible: clean,
+      visible: cleanAnswer,
       thinking: '',
-      answer: parsed.answer || clean,
-      complete: clean.length > 0,
+      answer: cleanAnswer,
+      complete: cleanAnswer.length > 0,
     };
   }
   if (rawText.includes('<think>') && !rawText.includes('</think>')) {
@@ -364,6 +366,7 @@ export interface RunSwarmParams {
   agentCount: number;
   returnTrace?: boolean;
   timeBudgetMs?: number;
+  abortSignal?: AbortSignal;
   onProgress: (p: SwarmLiveProgress) => void;
   isCancelled: () => boolean;
 }
@@ -545,7 +548,7 @@ export async function runAgentSwarm(params: RunSwarmParams): Promise<AgentSwarmO
 
         const rawRoundText =
           (built.assistantOpeningPrefix || '') +
-          (genRes.cleanText || genRes.rawText);
+          (genRes.cleanText ?? genRes.rawText);
         agentOut = !params.reasoningEnabled && manifest.supportsChatML
           ? EMPTY_THINK_PREFIX + withoutExtraThinking(rawRoundText)
           : rawRoundText;
@@ -558,6 +561,7 @@ export async function runAgentSwarm(params: RunSwarmParams): Promise<AgentSwarmO
         const roundToolResults: string[] = [];
         let limitHit = false;
         for (let k = 0; k < calls.length; k++) {
+          if (params.isCancelled() || params.abortSignal?.aborted) break;
           const call = calls[k];
           const thinkBody = k === 0 ? extractThinkingBody(agentOut) : '';
           if (
@@ -596,8 +600,12 @@ export async function runAgentSwarm(params: RunSwarmParams): Promise<AgentSwarmO
               call.name,
               call.arguments,
               agentTools,
-              thinkBody
+              thinkBody,
+              params.abortSignal
             );
+            if (params.isCancelled() || params.abortSignal?.aborted) {
+              break;
+            }
             toolCache.set(cacheKey, outcome);
           }
 
@@ -605,7 +613,7 @@ export async function runAgentSwarm(params: RunSwarmParams): Promise<AgentSwarmO
           roundToolResults.push(outcome.modelText);
           totalToolsUsed++;
         }
-        if (limitHit || roundToolResults.length === 0) break;
+        if (limitHit || roundToolResults.length === 0 || params.isCancelled()) break;
         intermediateToolMessages.push({ role: 'assistant', content: agentOut });
         for (const r of roundToolResults) {
           intermediateToolMessages.push({ role: 'tool', content: r });

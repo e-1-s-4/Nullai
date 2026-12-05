@@ -165,8 +165,8 @@ export function SettingsModal() {
                             <div className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
                               <span>{m.displayName}</span>
                               {isLoaded && (
-                                <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-700 dark:text-emerald-300">
-                                  Loaded
+                                <span className="font-mono text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                                  · Loaded
                                 </span>
                               )}
                             </div>
@@ -298,17 +298,18 @@ export function SettingsModal() {
                       Enable reasoning (&lt;think&gt;)
                       {settings.useRecommendedSettings && !activeManifest.isReasoningModel && (
                         <span className="block text-[11px] text-[var(--text-muted)]">
-                          Boris-2-Think only in HF recommended mode
+                          Off in {activeManifest.displayName} HF preset (uncheck HF preset below to customize)
                         </span>
                       )}
                     </span>
                     <input
                       type="checkbox"
-                      checked={settings.reasoningEnabled}
+                      disabled={settings.useRecommendedSettings && !activeManifest.isReasoningModel}
+                      checked={resolvedGen.reasoningEnabled}
                       onChange={(e) =>
                         void updateSettings({ reasoningEnabled: e.target.checked })
                       }
-                      className="h-4 w-4 shrink-0 accent-[var(--accent)]"
+                      className="h-4 w-4 shrink-0 accent-[var(--accent)] disabled:opacity-45"
                     />
                   </label>
                   <label className="flex items-center justify-between gap-4">
@@ -525,11 +526,11 @@ export function SettingsModal() {
                         className="h-4 w-4 shrink-0 accent-[var(--accent)]"
                       />
                     </label>
-                    {settings.useRecommendedSettings && (
-                      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
-                        <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                          Active ({activeManifest.displayName}): t={resolvedGen.temperature} · p={resolvedGen.topP} · rep={resolvedGen.repetitionPenalty} · max={resolvedGen.maxNewTokens}
-                        </span>
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
+                      <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                        {settings.useRecommendedSettings ? 'Active' : 'Custom'} ({activeManifest.displayName}): t={resolvedGen.temperature} · p={resolvedGen.topP} · rep={resolvedGen.repetitionPenalty} · max={resolvedGen.maxNewTokens}
+                      </span>
+                      {settings.useRecommendedSettings ? (
                         <button
                           type="button"
                           onClick={() => {
@@ -540,14 +541,24 @@ export function SettingsModal() {
                               topP: rec.topP,
                               repetitionPenalty: rec.repetitionPenalty,
                               maxNewTokens: rec.maxNewTokens,
+                              reasoningEnabled: rec.reasoningEnabled,
+                              boris2PromptMode: rec.promptMode,
                             });
                           }}
                           className="font-medium text-[var(--accent)] hover:underline"
                         >
                           Customize manually
                         </button>
-                      </div>
-                    )}
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void updateSettings({ useRecommendedSettings: true })}
+                          className="font-medium text-[var(--accent)] hover:underline"
+                        >
+                          Use HF preset
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   <div>

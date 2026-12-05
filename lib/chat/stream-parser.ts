@@ -232,3 +232,19 @@ export class ThinkingStreamParser {
     return parseThinkOutput(this.buffer, this.finalized);
   }
 }
+
+/**
+ * Cleanly extract visible answer text when running with reasoning disabled
+ * (or on non-reasoning models), removing any `<think>...</think>` prefix,
+ * optional `Final answer:` lead-in, and trailing `<tool_call>` markup.
+ */
+export function finalizePlainAnswer(fullRoundRaw: string): string {
+  const closeIdx = fullRoundRaw.indexOf(CLOSE_TAG);
+  const withoutPre =
+    closeIdx !== -1 ? fullRoundRaw.slice(closeIdx + CLOSE_TAG.length).trimStart() : fullRoundRaw;
+  const parsed = parseThinkOutput(withoutPre, true);
+  const candidate = parsed.answer || (parsed.usedFallbackRaw ? parsed.raw : withoutPre);
+  const callAt = candidate.indexOf(TOOL_OPEN_TAG);
+  return (callAt === -1 ? candidate : candidate.slice(0, callAt)).trim();
+}
+

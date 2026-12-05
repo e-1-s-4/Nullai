@@ -11,6 +11,7 @@ import {
   Columns2,
   Download,
   FileText,
+  GitBranch,
   Globe,
   Menu,
   PanelLeft,
@@ -19,7 +20,6 @@ import {
   Search,
   Settings,
   SlidersHorizontal,
-  Sparkles,
   Square,
   Trash2,
   Undo2,
@@ -388,7 +388,7 @@ export function ChatWorkspace() {
   return (
     <div className="flex min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]">
       {/* Top Workspace Header */}
-      <header className="flex min-h-14 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 sm:px-4">
+      <header className="flex min-h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 sm:min-h-14 sm:px-4 sm:py-2">
         <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
           {!sidebarOpen && (
             <div className="hidden items-center gap-1 md:flex">
@@ -553,7 +553,7 @@ export function ChatWorkspace() {
       </header>
 
       {/* Mobile Secondary Controls Bar (Compare + Base Prompt Mode) */}
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 px-3 py-1.5 text-xs sm:hidden">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 px-3 py-1 text-xs sm:hidden">
         <label className="flex min-w-0 flex-1 items-center gap-1.5">
           <Columns2 className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
           <span className="sr-only">Compare with model (mobile)</span>
@@ -791,6 +791,10 @@ export function ChatWorkspace() {
                       ? `Multi-turn enabled (last ${settings.multiTurnCount} messages).`
                       : 'Single-turn mode.'}
                   </p>
+                  <p className="mt-1.5 font-mono text-[11px] text-[var(--text-muted)]">
+                    {resolvedActive.usingRecommended ? 'HF preset' : 'Custom'}: t={resolvedActive.temperature} · p={resolvedActive.topP} · rep={resolvedActive.repetitionPenalty} · max={resolvedActive.maxNewTokens}
+                    {activeManifest.supportsChatML ? ' · ChatML' : ` · ${resolvedActive.boris2PromptMode === 'qa' ? 'Q&A' : 'Continue'}`}
+                  </p>
                   {engineStatus.backend === 'wasm-cpu' && (
                     <p className="mt-1.5 text-xs text-[var(--text-muted)]">
                       {capabilities?.hasWebGpu &&
@@ -840,7 +844,7 @@ export function ChatWorkspace() {
                 <div className="mt-6 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-xs">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2 font-medium text-[var(--text-primary)]">
-                      <Sparkles className="h-4 w-4 text-[var(--accent)]" />
+                      <GitBranch className="h-4 w-4 text-[var(--accent)]" />
                       <span>
                         Agent Swarm ·{' '}
                         {swarmProgress.phase === 'routing'
@@ -963,31 +967,31 @@ export function ChatWorkspace() {
                     type="button"
                     aria-pressed={settings.agentMode}
                     onClick={() => void updateSettings({ agentMode: !settings.agentMode })}
-                    className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors ${
+                    className={`inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors sm:min-h-8 ${
                       settings.agentMode
                         ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
                         : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]'
                     }`}
                   >
-                    <Sparkles className="h-3.5 w-3.5" />
+                    <GitBranch className="h-3.5 w-3.5" />
                     <span>Swarm · {settings.agentInstances}</span>
                   </button>
 
                   {usesThinkingModel && (
                     <button
                       type="button"
-                      aria-pressed={settings.reasoningEnabled}
+                      aria-pressed={resolvedActive.reasoningEnabled}
                       onClick={() =>
-                        void updateSettings({ reasoningEnabled: !settings.reasoningEnabled })
+                        void updateSettings({ reasoningEnabled: !resolvedActive.reasoningEnabled })
                       }
-                      className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors ${
-                        settings.reasoningEnabled
+                      className={`inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors sm:min-h-8 ${
+                        resolvedActive.reasoningEnabled
                           ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
                           : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]'
                       }`}
                     >
                       <Brain className="h-3.5 w-3.5" />
-                      <span>Think {settings.reasoningEnabled ? 'On' : 'Off'}</span>
+                      <span>Think {resolvedActive.reasoningEnabled ? 'On' : 'Off'}</span>
                     </button>
                   )}
 
@@ -996,7 +1000,7 @@ export function ChatWorkspace() {
                       type="button"
                       aria-expanded={quickToolsOpen}
                       onClick={() => setQuickToolsOpen((o) => !o)}
-                      className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors ${
+                      className={`inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors sm:min-h-8 ${
                         activeToolCount > 0 || settings.systemPrompt.trim().length > 0
                           ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
                           : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]'
@@ -1116,7 +1120,7 @@ export function ChatWorkspace() {
                                 <span>
                                   {activeManifest.shortName}: t={activeManifest.recommendedSettings.temperature} · p={activeManifest.recommendedSettings.topP} · rep={activeManifest.recommendedSettings.repetitionPenalty} · max={activeManifest.recommendedSettings.maxNewTokens}
                                 </span>
-                                {settings.useRecommendedSettings && (
+                                {settings.useRecommendedSettings ? (
                                   <button
                                     type="button"
                                     onClick={() => {
@@ -1127,14 +1131,29 @@ export function ChatWorkspace() {
                                         topP: rec.topP,
                                         repetitionPenalty: rec.repetitionPenalty,
                                         maxNewTokens: rec.maxNewTokens,
+                                        reasoningEnabled: rec.reasoningEnabled,
+                                        boris2PromptMode: rec.promptMode,
                                       });
                                     }}
                                     className="shrink-0 font-sans font-medium text-[var(--accent)] hover:underline"
                                   >
                                     Customize
                                   </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => void updateSettings({ useRecommendedSettings: true })}
+                                    className="shrink-0 font-sans font-medium text-[var(--accent)] hover:underline"
+                                  >
+                                    Reset HF
+                                  </button>
                                 )}
                               </div>
+                              {activeToolCount > 0 && !activeManifest.supportsChatML && (
+                                <p className="mt-1.5 border-t border-[var(--border-subtle)] pt-1.5 text-[11px] leading-snug text-[var(--text-secondary)]">
+                                  Tool-calling is tuned for ChatML (Boris-2-Think); base models ({activeManifest.shortName}) may omit tool tags.
+                                </p>
+                              )}
                             </div>
 
                             <label className="flex items-center justify-between">

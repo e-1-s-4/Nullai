@@ -2,7 +2,7 @@
   "id": "/",
   "name": "Null AI",
   "short_name": "Null AI",
-  "description": "Your AI. Your device. Your data. Local-first browser AI chat powered by Boris-2-Think.",
+  "description": "Your AI. Your device. Your data. Local-first browser AI chat powered by Boris-2-Think, Boris-2, and KLM 1.6.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

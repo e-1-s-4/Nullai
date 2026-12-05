@@ -13,11 +13,11 @@ import {
   Copy,
   ExternalLink,
   FileText,
+  GitBranch,
   Globe,
   Loader2,
   Pencil,
   RotateCcw,
-  Sparkles,
 } from 'lucide-react';
 import type { AgentSwarmMeta } from '../lib/inference/agent-swarm';
 import type { ToolStep } from '../lib/tools/tool-parser';
@@ -143,18 +143,24 @@ function ToolStepCard({ step }: { step: ToolStep }) {
         </button>
 
         {results.length > 0 && !open && (
-          <div className="flex flex-wrap gap-1.5 border-t border-[var(--border-subtle)] px-3 py-1.5">
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 border-t border-[var(--border-subtle)] px-3 py-1.5">
             {results.map((r, idx) => (
-              <a
-                key={`${r.url}_${idx}`}
-                href={r.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex max-w-[180px] items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-              >
-                <Globe className="h-2.5 w-2.5 shrink-0 text-[var(--text-muted)]" />
-                <span className="truncate">{getHostname(r.url)}</span>
-              </a>
+              <React.Fragment key={`${r.url}_${idx}`}>
+                {idx > 0 && (
+                  <span aria-hidden="true" className="text-[var(--border-strong)]">
+                    ·
+                  </span>
+                )}
+                <a
+                  href={r.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex max-w-[180px] items-center gap-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:underline"
+                >
+                  <Globe className="h-2.5 w-2.5 shrink-0 text-[var(--text-muted)]" />
+                  <span className="truncate">{getHostname(r.url)}</span>
+                </a>
+              </React.Fragment>
             ))}
           </div>
         )}
@@ -249,12 +255,12 @@ function AgentSwarmCard({ agent }: { agent: AgentSwarmMeta }) {
         className="flex w-full flex-wrap items-center justify-between gap-2 px-3 py-2 text-left hover:bg-[var(--bg-muted)]/60 focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
       >
         <div className="flex items-center gap-2">
-          <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+          <GitBranch className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
           <span className="font-medium text-[var(--text-primary)]">
             Agent Swarm ({agent.instances} agents)
           </span>
-          <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--text-primary)]">
-            {confPct}% conf
+          <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+            · {confPct}% conf
           </span>
         </div>
         <div className="flex items-center gap-2 text-[11px] font-mono text-[var(--text-muted)]">
@@ -277,26 +283,27 @@ function AgentSwarmCard({ agent }: { agent: AgentSwarmMeta }) {
             </span>
           </div>
 
-          <div className="space-y-1.5">
+          <div className="divide-y divide-[var(--border-subtle)] border-t border-[var(--border-subtle)]">
             {agent.candidates.map((cand) => {
               const barPct = Math.max(2, Math.min(100, Math.round(cand.prob * 100)));
               return (
                 <div
                   key={cand.index}
-                  className={`rounded-md border px-2.5 py-2 ${
+                  className={`py-2 ${
                     cand.selected
-                      ? 'border-[var(--accent)] bg-[var(--accent-soft)]/50'
-                      : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]'
+                      ? 'border-l-2 border-l-[var(--accent)] pl-2.5'
+                      : 'pl-1'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 font-mono text-[11px]">
+                    <div className="flex items-center gap-2 font-mono text-[11px]">
                       <span className="font-semibold text-[var(--text-primary)]">
                         #{cand.index + 1}
                       </span>
                       {cand.selected && (
-                        <span className="rounded bg-[var(--accent)] px-1 py-0.5 text-[10px] font-semibold text-[var(--accent-fg)]">
-                          WINNER
+                        <span className="inline-flex items-center gap-0.5 font-sans text-[11px] font-semibold text-[var(--accent)]">
+                          <Check className="h-3 w-3" />
+                          Selected
                         </span>
                       )}
                       <span className="text-[var(--text-muted)]">
@@ -310,7 +317,7 @@ function AgentSwarmCard({ agent }: { agent: AgentSwarmMeta }) {
                         : ''}
                     </div>
                   </div>
-                  <div className="mt-1 h-1.5 w-full overflow-hidden rounded bg-[var(--border-subtle)]">
+                  <div className="mt-1 h-1 w-full overflow-hidden rounded-sm bg-[var(--border-subtle)]">
                     <div
                       className="h-full bg-[var(--accent)]"
                       style={{ width: `${barPct}%` }}
@@ -340,11 +347,11 @@ function AgentSwarmCard({ agent }: { agent: AgentSwarmMeta }) {
                 />
               </button>
               {traceOpen && (
-                <div className="mt-1.5 max-h-64 space-y-1.5 overflow-y-auto pr-0.5">
+                <div className="mt-1.5 max-h-64 divide-y divide-[var(--border-subtle)] overflow-y-auto border-t border-[var(--border-subtle)] pr-0.5">
                   {agent.trace.map((entry) => (
                     <div
                       key={entry.id}
-                      className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-[11px]"
+                      className="py-1.5 font-mono text-[11px]"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2 text-[var(--text-muted)]">
                         <span className="font-semibold text-[var(--text-primary)]">

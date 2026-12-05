@@ -84,8 +84,11 @@ export default function AboutPage() {
                       <span className="font-mono">commit {m.commit.slice(0, 10)}</span>
                       <span className="font-mono tabular-nums">{formatBytes(m.totalDownloadBytes)}</span>
                     </div>
-                    <div className="mt-2 border-t border-[var(--border-subtle)] pt-1.5 font-mono text-[10px] text-[var(--text-muted)]">
-                      HF: t={rec.temperature} · p={rec.topP} · rep={rec.repetitionPenalty} · max={rec.maxNewTokens}
+                    <div className="mt-2 flex flex-wrap gap-x-2.5 gap-y-0.5 border-t border-[var(--border-subtle)] pt-1.5 font-mono text-[10px] text-[var(--text-muted)]">
+                      <span>HF: t={rec.temperature}</span>
+                      <span>p={rec.topP}</span>
+                      <span>rep={rec.repetitionPenalty}</span>
+                      <span>max={rec.maxNewTokens}</span>
                     </div>
                   </div>
                 );

@@ -55,7 +55,7 @@ export function FirstRunScreen() {
   );
 
   return (
-    <div className="mx-auto flex w-full max-w-[820px] flex-col justify-center px-4 py-6 sm:px-6 sm:py-12">
+    <div className="mx-auto my-auto flex w-full max-w-[820px] flex-col px-4 py-6 sm:px-6 sm:py-10">
       <div className="mb-6 flex items-center gap-3 sm:mb-8">
         <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)]">
           <NullMark className="h-5 w-5" />
@@ -107,10 +107,10 @@ export function FirstRunScreen() {
                     {m.displayName}
                   </span>
                   <span
-                    className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium ${
+                    className={`inline-flex shrink-0 items-center gap-1 font-mono text-[11px] font-medium tabular-nums ${
                       isCached
-                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                        : 'bg-[var(--bg-muted)] text-[var(--text-muted)]'
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-[var(--text-muted)]'
                     }`}
                   >
                     {isCached && <CheckCircle2 className="h-3 w-3" />}
@@ -123,7 +123,7 @@ export function FirstRunScreen() {
                     ? 'ChatML'
                     : m.id === 'klm-1.6'
                       ? 'AttnRes · Q&A / Continue'
-                      : 'Base · Q&A / Continue'}
+                      : 'Q&A / Continue'}
                 </div>
                 <p className="mt-1.5 flex-1 text-xs leading-snug text-[var(--text-secondary)]">
                   {m.description}
@@ -162,7 +162,7 @@ export function FirstRunScreen() {
         </dl>
 
         {capabilities && !capabilities.isChromiumDesktopLikely && (
-          <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-muted)] p-3 text-xs text-[var(--text-secondary)]">
+          <div className="mt-4 flex items-start gap-2.5 border-t border-[var(--border-subtle)] pt-3.5 text-xs text-[var(--text-secondary)]">
             <Cpu className="mt-0.5 h-4 w-4 shrink-0 text-[var(--text-primary)]" />
             <span>
               Primary verified targets are desktop Chrome and Edge. Your current browser can still run
@@ -172,7 +172,7 @@ export function FirstRunScreen() {
         )}
 
         {capabilities && !capabilities.opfsSupported && (
-          <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-red-300 bg-red-50 p-3 text-xs text-red-900 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200">
+          <div className="mt-4 flex items-start gap-2.5 border-l-2 border-red-500 bg-red-500/8 py-2 pl-3 pr-2 text-xs text-red-900 dark:text-red-200">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
             <span>
               Origin Private File System (OPFS) is unavailable in this context. Secure HTTPS or
@@ -183,7 +183,7 @@ export function FirstRunScreen() {
         )}
 
         {quotaInfo?.lowSpaceWarning && (
-          <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+          <div className="mt-4 flex items-start gap-2.5 border-l-2 border-amber-500 bg-amber-500/8 py-2 pl-3 pr-2 text-xs text-amber-900 dark:text-amber-200">
             <HardDrive className="mt-0.5 h-4 w-4 shrink-0" />
             <span>
               Low browser storage space ({formatBytes(quotaInfo.availableBytes)} available). At least{' '}
@@ -194,7 +194,7 @@ export function FirstRunScreen() {
         )}
 
         {cacheCorruptOrIncomplete && !isDownloadingOrLoading && (
-          <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+          <div className="mt-4 flex items-start gap-2.5 border-l-2 border-amber-500 bg-amber-500/8 py-2 pl-3 pr-2 text-xs text-amber-900 dark:text-amber-200">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
             <span>
               {partialCacheBytes > 0
@@ -207,7 +207,7 @@ export function FirstRunScreen() {
         {runtimeError && (
           <div
             role="alert"
-            className="mt-4 flex items-start gap-2.5 rounded-lg border border-red-300 bg-red-50 p-3 text-xs text-red-900 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+            className="mt-4 flex items-start gap-2.5 border-l-2 border-red-500 bg-red-500/8 py-2 pl-3 pr-2 text-xs text-red-900 dark:text-red-200"
           >
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
             <div className="flex-1">
@@ -218,7 +218,7 @@ export function FirstRunScreen() {
         )}
 
         {isDownloadingOrLoading && loadProgress && (
-          <div className="mt-5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-muted)] p-4">
+          <div className="mt-5 border-t border-[var(--border-subtle)] pt-4">
             <div className="flex items-center justify-between text-xs">
               <span className="font-medium text-[var(--text-primary)]">
                 {loadProgress.message || 'Preparing…'}
@@ -235,7 +235,7 @@ export function FirstRunScreen() {
               aria-valuemin={0}
               aria-valuemax={100}
               aria-valuenow={pct}
-              className="mt-2 h-2 w-full overflow-hidden rounded-md bg-[var(--border-subtle)]"
+              className="mt-2 h-2 w-full overflow-hidden rounded-sm bg-[var(--border-subtle)]"
             >
               <div
                 className="h-full bg-[var(--accent)] transition-all duration-150"

@@ -9,7 +9,8 @@ import {
   runCurrentTimeTool,
   withoutExtraThinking,
 } from '../lib/tools/tool-parser';
-import { EMPTY_THINK_PREFIX } from '../lib/tools/execute-tool';
+import { EMPTY_THINK_PREFIX, executeToolCall } from '../lib/tools/execute-tool';
+import { isDisallowedHost, isReadableContentType } from '../lib/tools/ssrf-guard';
 import {
   BORIS2_MANIFEST,
   BORIS2_THINK_MANIFEST,
@@ -415,3 +416,49 @@ test('Export/import round-trips nodes with ToolSteps, AgentSwarmMeta, and Compar
   assert.equal(parsed.nodes[1].agent?.trace?.length, 1);
   assert.equal(parsed.nodes[1].compareResult?.modelId, 'klm-1.6');
 });
+
+test('SSRF guards block local/private hosts and IPv4-mapped IPv6 forms while allowing public domains', () => {
+  assert.equal(isDisallowedHost('localhost'), true);
+  assert.equal(isDisallowedHost('sub.localhost'), true);
+  assert.equal(isDisallowedHost('127.0.0.1'), true);
+  assert.equal(isDisallowedHost('169.254.169.254'), true);
+  assert.equal(isDisallowedHost('172.16.0.1'), true);
+  assert.equal(isDisallowedHost('192.168.1.10'), true);
+  assert.equal(isDisallowedHost('100.64.0.1'), true);
+  assert.equal(isDisallowedHost('[::1]'), true);
+  assert.equal(isDisallowedHost('[::ffff:127.0.0.1]'), true);
+  assert.equal(isDisallowedHost('[::ffff:7f00:1]'), true);
+  assert.equal(isDisallowedHost('[::ffff:a9fe:a9fe]'), true);
+  assert.equal(isDisallowedHost('2130706433'), true);
+  assert.equal(isDisallowedHost('example.com'), false);
+  assert.equal(isDisallowedHost('huggingface.co'), false);
+
+  assert.equal(isReadableContentType('text/html; charset=utf-8'), true);
+  assert.equal(isReadableContentType('application/json'), true);
+  assert.equal(isReadableContentType('application/pdf'), false);
+  assert.equal(isReadableContentType('image/png'), false);
+});
+
+test('extractVisibleAnswer strips Final answer consistently when reasoning is off and executeToolCall honors AbortSignal', async () => {
+  const noThink = extractVisibleAnswer('<think>\n\n</think>\n\nFinal answer: 42', false);
+  assert.equal(noThink.visible, '42');
+  assert.equal(noThink.answer, '42');
+  assert.equal(noThink.thinking, '');
+
+  const ac = new AbortController();
+  ac.abort();
+  const defs = getEnabledToolDefs({
+    search: true,
+    calculator: false,
+    webPage: true,
+    clock: false,
+    weather: true,
+  });
+  const searchAborted = await executeToolCall('web_search', { query: 'hello' }, defs, '', ac.signal);
+  assert.equal(searchAborted.step.status, 'error');
+  assert.equal(searchAborted.step.result, 'Cancelled');
+  const pageAborted = await executeToolCall('read_web_page', { url: 'https://example.com' }, defs, '', ac.signal);
+  assert.equal(pageAborted.step.status, 'error');
+  assert.equal(pageAborted.modelText, 'Cancelled.');
+});
+

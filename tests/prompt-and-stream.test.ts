@@ -9,7 +9,7 @@ import {
   neutralizeTemplateMarkers,
   serializeChatML,
 } from '../lib/chat/prompt';
-import { ThinkingStreamParser } from '../lib/chat/stream-parser';
+import { finalizePlainAnswer, ThinkingStreamParser } from '../lib/chat/stream-parser';
 import { createSyntheticTokenizer } from './helpers/synthetic-tokenizer';
 
 function loadTok(): Boris2Tokenizer {
@@ -241,3 +241,17 @@ test('Prompt builder: clamps oversized system and user prompts strictly within b
   assert.ok(builtUserClamp.promptTokens <= 104, `Expected promptTokens <= 104, got ${builtUserClamp.promptTokens}`);
   assert.ok(builtUserClamp.effectiveMaxNewTokens >= 16);
 });
+
+test('finalizePlainAnswer strips empty think prefix, Final answer prefix, and trailing <tool_call>', () => {
+  assert.equal(finalizePlainAnswer('<think>\n\n</think>\n\nThe answer is 42.'), 'The answer is 42.');
+  assert.equal(
+    finalizePlainAnswer('<think>\n\n</think>\n\nFinal answer: Paris'),
+    'Paris'
+  );
+  assert.equal(
+    finalizePlainAnswer('<think>\n\n</think>\n\nChecking now.<tool_call>{"name":"calculator","arguments":{"expression":"2+2"}}</tool_call>'),
+    'Checking now.'
+  );
+  assert.equal(finalizePlainAnswer('Direct base model reply'), 'Direct base model reply');
+});
+

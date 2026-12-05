@@ -170,14 +170,18 @@ export async function POST(req: Request) {
       const resp = await fetch(`${base}/search?q=${encodeURIComponent(query)}&format=json`, {
         signal: AbortSignal.timeout(12_000),
       });
+      if (!resp.ok) throw new Error(`SearXNG status ${resp.status}`);
       const json = (await resp.json()) as {
         results?: Array<{ title?: string; url?: string; content?: string }>;
       };
-      results = (json.results ?? []).slice(0, maxResults).map((r) => ({
-        title: clip(r.title || 'Result', 12),
-        url: r.url || '',
-        snippet: focusSnippet(r.content || '', query, 120),
-      }));
+      results = (json.results ?? [])
+        .filter((r) => typeof r.url === 'string' && /^https?:\/\//i.test(r.url))
+        .slice(0, maxResults)
+        .map((r) => ({
+          title: clip(r.title || 'Result', 12),
+          url: r.url!,
+          snippet: focusSnippet(r.content || '', query, 120),
+        }));
     } else if (backend === 'brave' && process.env.BRAVE_API_KEY) {
       const resp = await fetch(
         `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(
@@ -188,14 +192,18 @@ export async function POST(req: Request) {
           signal: AbortSignal.timeout(12_000),
         }
       );
+      if (!resp.ok) throw new Error(`Brave Search status ${resp.status}`);
       const json = (await resp.json()) as {
         web?: { results?: Array<{ title?: string; url?: string; description?: string }> };
       };
-      results = (json.web?.results ?? []).slice(0, maxResults).map((r) => ({
-        title: clip(r.title || 'Result', 12),
-        url: r.url || '',
-        snippet: focusSnippet(r.description || '', query, 120),
-      }));
+      results = (json.web?.results ?? [])
+        .filter((r) => typeof r.url === 'string' && /^https?:\/\//i.test(r.url))
+        .slice(0, maxResults)
+        .map((r) => ({
+          title: clip(r.title || 'Result', 12),
+          url: r.url!,
+          snippet: focusSnippet(r.description || '', query, 120),
+        }));
     } else if (backend === 'tavily' && process.env.TAVILY_API_KEY) {
       const resp = await fetch('https://api.tavily.com/search', {
         method: 'POST',
@@ -207,14 +215,18 @@ export async function POST(req: Request) {
         }),
         signal: AbortSignal.timeout(15_000),
       });
+      if (!resp.ok) throw new Error(`Tavily Search status ${resp.status}`);
       const json = (await resp.json()) as {
         results?: Array<{ title?: string; url?: string; content?: string }>;
       };
-      results = (json.results ?? []).slice(0, maxResults).map((r) => ({
-        title: clip(r.title || 'Result', 12),
-        url: r.url || '',
-        snippet: focusSnippet(r.content || '', query, 120),
-      }));
+      results = (json.results ?? [])
+        .filter((r) => typeof r.url === 'string' && /^https?:\/\//i.test(r.url))
+        .slice(0, maxResults)
+        .map((r) => ({
+          title: clip(r.title || 'Result', 12),
+          url: r.url!,
+          snippet: focusSnippet(r.content || '', query, 120),
+        }));
     } else {
       try {
         results = await searchDuckDuckGoHtml(query, maxResults);
