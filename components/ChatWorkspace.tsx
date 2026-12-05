@@ -611,7 +611,7 @@ export function ChatWorkspace() {
           </div>
         ) : (
           <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
-            {resolvedActive.usingRecommended ? 'HF preset' : 'Custom'}
+            ChatML
           </span>
         )}
       </div>

@@ -122,8 +122,8 @@ export function FirstRunScreen() {
                   {m.supportsChatML
                     ? 'ChatML'
                     : m.id === 'klm-1.6'
-                      ? 'AttnRes · Q&A'
-                      : 'Base Q&A / Continue'}
+                      ? 'AttnRes · Q&A / Continue'
+                      : 'Base · Q&A / Continue'}
                 </div>
                 <p className="mt-1.5 flex-1 text-xs leading-snug text-[var(--text-secondary)]">
                   {m.description}
