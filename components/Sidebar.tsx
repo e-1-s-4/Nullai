@@ -19,6 +19,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useAppStore } from '../lib/store/app-store';
 import { usePWAInstall } from '../hooks/use-pwa-install';
 import { NullMark } from './NullMark';
@@ -39,7 +40,24 @@ export function Sidebar() {
     exportAllJson,
     importJsonFile,
     importMarkdownFile,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      conversations: s.conversations,
+      activeConversationId: s.activeConversationId,
+      sidebarOpen: s.sidebarOpen,
+      setSidebarOpen: s.setSidebarOpen,
+      createNewChat: s.createNewChat,
+      selectConversation: s.selectConversation,
+      renameConversation: s.renameConversation,
+      deleteConversation: s.deleteConversation,
+      togglePinConversation: s.togglePinConversation,
+      setSearchOpen: s.setSearchOpen,
+      setSettingsOpen: s.setSettingsOpen,
+      exportAllJson: s.exportAllJson,
+      importJsonFile: s.importJsonFile,
+      importMarkdownFile: s.importMarkdownFile,
+    }))
+  );
 
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIosGuide, setShowIosGuide] = useState(false);

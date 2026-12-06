@@ -60,6 +60,13 @@ const SAFE_SCHEMA = {
 
 function CodeBlock({ children, className }: { children?: React.ReactNode; className?: string }) {
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const extractText = (node: React.ReactNode): string => {
     if (typeof node === 'string') return node;
@@ -74,7 +81,8 @@ function CodeBlock({ children, className }: { children?: React.ReactNode; classN
     const text = extractText(children);
     if (await copyToClipboard(text)) {
       setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopied(false), 1600);
     }
   };
 
@@ -180,7 +188,11 @@ function preprocessMathMarkdown(text: string): string {
   return out;
 }
 
-export function MarkdownContent({ content }: { content: string }) {
+export const MarkdownContent = React.memo(function MarkdownContent({
+  content,
+}: {
+  content: string;
+}) {
   const prepared = preprocessMathMarkdown(content);
   return (
     <div className="null-prose break-words">
@@ -253,4 +265,4 @@ export function MarkdownContent({ content }: { content: string }) {
       </Markdown>
     </div>
   );
-}
+});

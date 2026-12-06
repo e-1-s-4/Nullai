@@ -75,6 +75,20 @@ export interface ResolvedGenerationSettings {
   usingRecommended: boolean;
 }
 
+export function getRecommendedSettingsPatch(modelId: ModelId): Partial<AppSettings> {
+  const manifest = getModelManifest(modelId);
+  const rec = manifest.recommendedSettings;
+  return {
+    useRecommendedSettings: true,
+    temperature: rec.temperature,
+    topP: rec.topP,
+    repetitionPenalty: rec.repetitionPenalty,
+    maxNewTokens: rec.maxNewTokens,
+    reasoningEnabled: rec.reasoningEnabled,
+    boris2PromptMode: rec.promptMode,
+  };
+}
+
 export function resolveGenerationSettings(
   settings: AppSettings,
   modelId: ModelId = settings.activeModelId
@@ -88,7 +102,7 @@ export function resolveGenerationSettings(
       repetitionPenalty: rec.repetitionPenalty,
       maxNewTokens: rec.maxNewTokens,
       reasoningEnabled: manifest.isReasoningModel ? settings.reasoningEnabled : rec.reasoningEnabled,
-      boris2PromptMode: settings.boris2PromptMode,
+      boris2PromptMode: rec.promptMode,
       usingRecommended: true,
     };
   }
@@ -97,17 +111,14 @@ export function resolveGenerationSettings(
     topP: settings.topP,
     repetitionPenalty: settings.repetitionPenalty,
     maxNewTokens: settings.maxNewTokens,
-    reasoningEnabled:
-      manifest.isReasoningModel || manifest.supportsThinkingTokens
-        ? settings.reasoningEnabled
-        : false,
+    reasoningEnabled: manifest.isReasoningModel ? settings.reasoningEnabled : false,
     boris2PromptMode: settings.boris2PromptMode,
     usingRecommended: false,
   };
 }
 
 export const DB_NAME = 'null-ai-db';
-export const DB_VERSION = 2;
+export const DB_VERSION = 3;
 
 export interface NullAiDbSchema extends DBSchema {
   conversations: {
@@ -141,6 +152,9 @@ export function migrateNullAiDb(
   }
   if (oldVersion < 2) {
     // v2 ensures conversations index exists cleanly and allows pinned sorting in memory
+  }
+  if (oldVersion < 3) {
+    // v3 aligns base-model promptMode resolution via resolveGenerationSettings without dropping user records
   }
 }
 

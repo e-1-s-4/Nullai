@@ -4,11 +4,12 @@
 const BASE_PATH = self.location.pathname.replace(/\/sw\.js$/, '');
 const withBase = (p) => `${BASE_PATH}${p.startsWith('/') ? p : `/${p}`}`;
 
-const CACHE_NAME = 'null-ai-shell-v7';
+const CACHE_NAME = 'null-ai-shell-v8';
 const APP_SHELL_URLS = [
   withBase('/'),
   withBase('/diagnostics/'),
   withBase('/about/'),
+  withBase('/404.html'),
   withBase('/manifest.json'),
   withBase('/icon.svg'),
   withBase('/pwa-192x192.png'),
@@ -142,6 +143,12 @@ self.addEventListener('fetch', (event) => {
         .catch(async () => {
           const cached = await caches.match(req, { ignoreSearch: true });
           if (cached) return cached;
+          if (!url.pathname.endsWith('/')) {
+            const withTrailing = await caches.match(`${url.origin}${url.pathname}/`, {
+              ignoreSearch: true,
+            });
+            if (withTrailing) return withTrailing;
+          }
           const root = await caches.match(withBase('/'));
           return root || new Response('Offline', { status: 503 });
         })

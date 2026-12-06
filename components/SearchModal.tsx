@@ -3,6 +3,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { Search, X } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useAppStore } from '../lib/store/app-store';
 import { buildSearchIndex, runSearch, splitHighlightSegments } from '../lib/chat/search';
 
@@ -13,10 +14,19 @@ export function SearchModal() {
     conversations,
     nodesById,
     selectConversation,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      searchOpen: s.searchOpen,
+      setSearchOpen: s.setSearchOpen,
+      conversations: s.conversations,
+      nodesById: s.nodesById,
+      selectConversation: s.selectConversation,
+    }))
+  );
 
   const [query, setQuery] = useState('');
   const [selectedIdx, setSelectedIdx] = useState(0);
+  const dialogRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const prevFocusRef = useRef<HTMLElement | null>(null);
 
@@ -38,6 +48,22 @@ export function SearchModal() {
       } else if (e.key === 'Escape' && searchOpen) {
         e.preventDefault();
         closeSearch();
+      } else if (e.key === 'Tab' && searchOpen && dialogRef.current) {
+        const focusable = Array.from(
+          dialogRef.current.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'
+          )
+        );
+        if (focusable.length === 0) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
     window.addEventListener('keydown', onKey);
@@ -86,6 +112,7 @@ export function SearchModal() {
           }}
         >
           <motion.div
+            ref={dialogRef}
             initial={{ opacity: 0, scale: 0.98, y: -6 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.98, y: -6 }}

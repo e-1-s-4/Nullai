@@ -1,30 +1,24 @@
-# Manual Hardware Verification Guide (WebGPU)
+# Manual Hardware Verification Guide (WebGPU & All 3 Models)
 
-Because headless sandboxes lack physical GPU drivers (`hasGpu: false`), WebGPU execution on real consumer GPUs must be verified on desktop Chrome or Microsoft Edge.
+Because headless CI containers lack physical GPU drivers (`navigator.gpu.requestAdapter() === null`), real WebGPU shader execution and full safetensors runs on desktop hardware must be verified manually in Chrome or Edge.
 
 ## 1. Prerequisites
-- Desktop **Google Chrome** (v113+) or **Microsoft Edge** (v113+) with WebGPU enabled and a working hardware GPU adapter.
-- ~1.5 GB free disk space for browser OPFS storage (`~554 MiB` model files + resume headroom).
-- Initial internet access to download `opencerebral/Boris-2-Think` weights from Hugging Face (zero internet needed afterwards).
+- Desktop **Google Chrome** (v113+) or **Microsoft Edge** (v113+) with WebGPU enabled.
+- ~2.0 GB free disk space for OPFS storage across all three models (`Boris-2-Think` ~581 MB, `Boris-2` ~581 MB, `KLM 1.6` ~396 MB).
+- Initial internet access to stream model files from Hugging Face (zero internet needed afterward for chat or offline tools).
 
-## 2. Step-by-Step Verification
-1. Open the deployed Null AI URL (or `http://localhost:3000` locally).
-2. Click **Diagnostics** in the sidebar (or navigate directly to `/diagnostics`).
-3. Confirm **WebGPU Adapter** reads `Available`.
-4. Leave **Backend** set to `Auto (WebGPU preferred)` (or explicitly choose `WebGPU only`).
-5. Click **Download model & run suite** (or **Run full parity suite** if already cached).
-   - Observe OPFS download progress (`~554.0 MiB` across 5 files) and SHA-256 verification.
-   - Observe weight upload progress into GPU buffers.
-   - Wait for all 12 fixture prompts + 220 tokenizer cases + stop/abort/context-limit checks to complete.
-6. Verify the report header shows:
-   - `Backend: webgpu · Precision: float32`
-   - `Adapter info` displays your real GPU (`vendor`, `architecture`, `fallback=false`).
-   - `Tokenizer: 220/220`
-   - `Stop: PASS · Abort: PASS · Context Limit: PASS`
-   - All 12 fixtures show `TF Max Diff < 5e-4`, `Top-1 = 100.0%`, `Full Logits < 5e-4`, and `Greedy = EXACT` (or record exact diverging step + top-1/top-2 margin if FP32 driver rounding causes a tie-break).
-7. Click **Copy JSON report** and save the hardware report alongside your test log.
+## 2. Step-by-Step Verification (`/diagnostics`)
+1. Open Null AI (`http://localhost:3000` or `https://e-1-s-4.github.io/Nullai/`).
+2. Navigate to `/diagnostics/`.
+3. Confirm **WebGPU Adapter** reports `Available`.
+4. Test each of the three models (`Boris-2-Think`, `Boris-2`, `KLM 1.6`) with **Auto (WebGPU preferred)** and compare against **WASM/CPU**:
+   - **Boris-2-Think:** Runs 220+ tokenizer parity cases, 12 PyTorch FP32 reference fixture prompts, KV-cached vs uncached checks, and stop/abort/context-limit assertions. Verify `TF Max Diff < 5e-4`, `Top-1 = 100%`, `Greedy = EXACT`, and `Tokenizer: 220/220`.
+   - **Boris-2 & KLM 1.6:** Runs Native Browser Self-Checks verifying tokenizer round-trip, KV-cached vs uncached equivalence (`kvMax < 1e-4`), stop/abort/context-limit behavior, and real `tok/s` throughput on both `webgpu` and `wasm-cpu`.
+5. Click **Copy JSON report** to capture adapter info and metrics.
 
-## 3. Additional Real-Hardware Checks
-- **Chat acceptance check:** Return to `/`, enter `Tom has 3 boxes with 6 pencils each. He gives 5 pencils to his friend. How many pencils does Tom have left?`, verify streaming `<think>` block auto-collapses when complete, final answer states `13`, and footer shows `WebGPU` + measured `tok/s`.
-- **Offline PWA verification:** After initial setup, enable Chrome DevTools **Network -> Offline** (and verify in **Application -> Service Workers**), reload the page, and confirm chat + diagnostics continue working with zero failed weight fetches.
-- **Cross-browser sanity check (Firefox / Safari):** Open on Firefox or Safari; confirm capability detection reports accurate WebGPU / OPFS / WASM status without crashing.
+## 3. Chat, Base Continuation, Compare, Tools & Offline Checks
+- **Boris-2-Think Q&A + `<think>`:** Ask `Tom has 3 boxes with 6 pencils each. He gives 5 pencils to his friend. How many pencils does Tom have left?`. Verify collapsible `<think>` drawer stops at completion and final answer outputs `13`.
+- **Base Models (`Boris-2` & `KLM 1.6`) Continuation & Continue Button:** Switch to `Boris-2` or `KLM 1.6`, verify prompt mode defaults to **Continuation**, `<think>` toggle is locked off with explanation, HF preset values apply (`temp 0.8 / top_p 0.95 / max 128` for Boris-2; `temp 0.7 / top_p 0.9 / max 200` for KLM 1.6), and clicking **Continue** seamlessly appends tokens to completion/truncated responses.
+- **Compare Mode & Agent Swarm:** Enable Compare mode (e.g., `Boris-2-Think` vs `KLM 1.6`) and verify parallel streaming + branch comparison.
+- **Local vs Internet Tools:** Confirm `Calculator` works offline (with network tools OFF by default), and verify optional `Web search` / `Weather forecast` only fire when explicitly enabled in Settings.
+- **Offline PWA:** Enable DevTools **Network -> Offline**, reload `/`, `/about/`, and `/diagnostics/`, and confirm cached app shell + OPFS weights run without network calls.

@@ -3,6 +3,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  ArrowRight,
   Calculator,
   Check,
   ChevronDown,
@@ -19,6 +20,7 @@ import {
   Pencil,
   RotateCcw,
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import type { AgentSwarmMeta } from '../lib/inference/agent-swarm';
 import type { ToolStep } from '../lib/tools/tool-parser';
 import {
@@ -102,7 +104,7 @@ function ToolStepCard({ step }: { step: ToolStep }) {
   if (step.tool === 'calculator') {
     return (
       <div
-        className={`flex items-center justify-between gap-3 rounded-lg border px-3 py-2 text-xs ${
+        className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${
           step.status === 'error'
             ? 'border-red-300 bg-red-50/70 text-red-800 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300'
             : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)]'
@@ -114,6 +116,9 @@ function ToolStepCard({ step }: { step: ToolStep }) {
           <span className="text-[var(--text-muted)]">=</span>
           <span className="font-semibold text-[var(--text-primary)]">{step.result ?? ''}</span>
         </div>
+        <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
+          App tool · Local
+        </span>
       </div>
     );
   }
@@ -131,7 +136,8 @@ function ToolStepCard({ step }: { step: ToolStep }) {
           <div className="flex min-w-0 items-center gap-2">
             <Globe className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
             <span className="truncate font-medium text-[var(--text-primary)]">
-              Searched: <span className="font-normal text-[var(--text-secondary)]">{step.query}</span>
+              App tool · Search:{' '}
+              <span className="font-normal text-[var(--text-secondary)]">{step.query}</span>
             </span>
           </div>
           <div className="flex shrink-0 items-center gap-1.5 text-[var(--text-muted)]">
@@ -207,12 +213,12 @@ function ToolStepCard({ step }: { step: ToolStep }) {
 
   const summary =
     step.tool === 'read_web_page'
-      ? `Read page: ${String(step.arguments?.url ?? '')}`
+      ? `App tool · Read page: ${String(step.arguments?.url ?? '')}`
       : step.tool === 'get_weather'
-        ? `Weather: ${String(step.arguments?.location ?? '')}`
+        ? `App tool · Weather: ${String(step.arguments?.location ?? '')}`
         : step.tool === 'current_time'
-          ? `Time (${String(step.arguments?.timezone ?? 'UTC')})`
-          : `Tool: ${step.tool}`;
+          ? `App tool · Local time (${String(step.arguments?.timezone ?? 'UTC')})`
+          : `App tool · ${step.tool}`;
 
   return (
     <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs">
@@ -289,10 +295,10 @@ function AgentSwarmCard({ agent }: { agent: AgentSwarmMeta }) {
               return (
                 <div
                   key={cand.index}
-                  className={`py-2 ${
+                  className={`rounded-md px-2.5 py-2 ${
                     cand.selected
-                      ? 'border-l-2 border-l-[var(--accent)] pl-2.5'
-                      : 'pl-1'
+                      ? 'border border-[var(--accent)]/45 bg-[var(--accent-soft)]/50'
+                      : 'border border-transparent'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
@@ -429,6 +435,13 @@ function AssistantColumn({
       : defaultThinkingOpen;
   const [elapsedSec, setElapsedSec] = useState<number>(0);
   const [thinkingCopied, setThinkingCopied] = useState(false);
+  const thinkCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (thinkCopyTimerRef.current) clearTimeout(thinkCopyTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (!isThisStreaming || !thinkingStartTimeMs) return;
@@ -487,7 +500,8 @@ function AssistantColumn({
                 onClick={async () => {
                   if (await copyToClipboard(thinking)) {
                     setThinkingCopied(true);
-                    setTimeout(() => setThinkingCopied(false), 1600);
+                    if (thinkCopyTimerRef.current) clearTimeout(thinkCopyTimerRef.current);
+                    thinkCopyTimerRef.current = setTimeout(() => setThinkingCopied(false), 1600);
                   }
                 }}
                 aria-label="Copy thinking trace"
@@ -608,7 +622,7 @@ function AssistantColumn({
   );
 }
 
-export function MessageItem({
+export const MessageItem = React.memo(function MessageItem({
   node,
   conversationId,
 }: {
@@ -616,35 +630,66 @@ export function MessageItem({
   conversationId: string;
 }) {
   const {
-    conversations,
-    nodesById,
-    settings,
+    expandThinkingByDefault,
     isGenerating,
-    activeStreamingNodeId,
-    activeCompareStreamingNodeId,
-    thinkingStartTimeMs,
+    isPrimaryStreaming,
+    isCompareStreaming,
+    primaryStartTimeMs,
+    compareStartTimeMs,
+    branchSiblingsCount,
+    branchIndex,
+  } = useAppStore(
+    useShallow((s) => {
+      const conv = s.conversations.find((c) => c.id === conversationId);
+      const bi = conv
+        ? getBranchInfo(conv, s.nodesById, node.id)
+        : { siblings: [node.id], index: 0 };
+      const primaryStreaming =
+        s.isGenerating &&
+        s.activeStreamingNodeId === node.id &&
+        s.activeCompareStreamingNodeId !== node.id;
+      const compareStreaming =
+        s.isGenerating && s.activeCompareStreamingNodeId === node.id;
+      return {
+        expandThinkingByDefault: s.settings.expandThinkingByDefault,
+        isGenerating: s.isGenerating,
+        isPrimaryStreaming: primaryStreaming,
+        isCompareStreaming: compareStreaming,
+        primaryStartTimeMs: primaryStreaming ? s.primaryStartTimeMs : null,
+        compareStartTimeMs: compareStreaming ? s.compareStartTimeMs : null,
+        branchSiblingsCount: bi.siblings.length,
+        branchIndex: bi.index,
+      };
+    })
+  );
+
+  const {
     editUserNode,
     regenerateAssistantNode,
+    continueAssistantNode,
     retryCompareSlot,
     switchBranch,
-  } = useAppStore();
-
-  const conv = conversations.find((c) => c.id === conversationId);
-  const branchInfo = conv
-    ? getBranchInfo(conv, nodesById, node.id)
-    : { siblings: [node.id], index: 0, parentKey: '__root__' };
+  } = useAppStore(
+    useShallow((s) => ({
+      editUserNode: s.editUserNode,
+      regenerateAssistantNode: s.regenerateAssistantNode,
+      continueAssistantNode: s.continueAssistantNode,
+      retryCompareSlot: s.retryCompareSlot,
+      switchBranch: s.switchBranch,
+    }))
+  );
 
   const [isEditing, setIsEditing] = useState(false);
   const [editDraft, setEditDraft] = useState(node.rawContent);
   const [copied, setCopied] = useState(false);
   const editTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const isPrimaryStreaming =
-    isGenerating &&
-    activeStreamingNodeId === node.id &&
-    activeCompareStreamingNodeId !== node.id;
-  const isCompareStreaming =
-    isGenerating && activeCompareStreamingNodeId === node.id;
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (!isEditing) return;
@@ -663,7 +708,8 @@ export function MessageItem({
       node.role === 'user' ? node.rawContent : node.answer || node.rawContent;
     if (await copyToClipboard(text)) {
       setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopied(false), 1600);
     }
   };
 
@@ -731,8 +777,8 @@ export function MessageItem({
 
         <div className="mt-1 flex items-center gap-2 text-xs text-[var(--text-muted)]">
           <BranchSwitcher
-            siblingsCount={branchInfo.siblings.length}
-            index={branchInfo.index}
+            siblingsCount={branchSiblingsCount}
+            index={branchIndex}
             disabled={isGenerating}
             onPrev={() => void switchBranch(node.id, -1)}
             onNext={() => void switchBranch(node.id, 1)}
@@ -800,8 +846,8 @@ export function MessageItem({
               agent={node.agent}
               metadata={node.metadata}
               isThisStreaming={isPrimaryStreaming}
-              thinkingStartTimeMs={thinkingStartTimeMs}
-              expandThinkingByDefault={settings.expandThinkingByDefault}
+              thinkingStartTimeMs={primaryStartTimeMs}
+              expandThinkingByDefault={expandThinkingByDefault}
               isGenerating={isGenerating}
               onRetry={() => void regenerateAssistantNode(node.id)}
             />
@@ -818,8 +864,8 @@ export function MessageItem({
               agent={node.compareResult.agent}
               metadata={node.compareResult.metadata}
               isThisStreaming={isCompareStreaming}
-              thinkingStartTimeMs={thinkingStartTimeMs}
-              expandThinkingByDefault={settings.expandThinkingByDefault}
+              thinkingStartTimeMs={compareStartTimeMs}
+              expandThinkingByDefault={expandThinkingByDefault}
               isGenerating={isGenerating}
               onRetry={() => void retryCompareSlot(node.id)}
             />
@@ -837,8 +883,8 @@ export function MessageItem({
             agent={node.agent}
             metadata={node.metadata}
             isThisStreaming={isPrimaryStreaming}
-            thinkingStartTimeMs={thinkingStartTimeMs}
-            expandThinkingByDefault={settings.expandThinkingByDefault}
+            thinkingStartTimeMs={primaryStartTimeMs}
+            expandThinkingByDefault={expandThinkingByDefault}
             isGenerating={isGenerating}
             onRetry={() => void regenerateAssistantNode(node.id)}
           />
@@ -848,8 +894,8 @@ export function MessageItem({
       {/* Action & branch bar */}
       <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-[var(--text-muted)]">
         <BranchSwitcher
-          siblingsCount={branchInfo.siblings.length}
-          index={branchInfo.index}
+          siblingsCount={branchSiblingsCount}
+          index={branchIndex}
           disabled={isGenerating}
           onPrev={() => void switchBranch(node.id, -1)}
           onNext={() => void switchBranch(node.id, 1)}
@@ -865,6 +911,25 @@ export function MessageItem({
           <span>{copied ? 'Copied' : 'Copy'}</span>
         </button>
 
+        {!isPrimaryStreaming &&
+          !isCompareStreaming &&
+          node.status !== 'error' &&
+          (node.rawContent.trim().length > 0 || node.answer.trim().length > 0) &&
+          (node.status === 'interrupted' ||
+            node.metadata?.finishReason === 'length' ||
+            node.metadata?.promptMode === 'completion') && (
+            <button
+              type="button"
+              disabled={isGenerating}
+              onClick={() => void continueAssistantNode(node.id)}
+              aria-label="Continue generating response"
+              className="inline-flex min-h-9 items-center gap-1 rounded-md px-2 py-1 hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+            >
+              <ArrowRight className="h-3.5 w-3.5" />
+              <span>Continue</span>
+            </button>
+          )}
+
         <button
           type="button"
           disabled={isGenerating}
@@ -878,4 +943,4 @@ export function MessageItem({
       </div>
     </article>
   );
-}
+});

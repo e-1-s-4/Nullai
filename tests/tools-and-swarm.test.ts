@@ -115,7 +115,7 @@ test('Model manifests configure Boris-2-Think, Boris-2, and KLM 1.6 accurately',
   assert.equal(BORIS2_MANIFEST.repo, 'opencerebral/Boris-2');
   assert.equal(BORIS2_MANIFEST.commit, '118661fe24f6234eaaad7b71324cfb146de46764');
   assert.equal(KLM_1_6_MANIFEST.supportsChatML, false);
-  assert.equal(KLM_1_6_MANIFEST.supportsThinkingTokens, true);
+  assert.equal(KLM_1_6_MANIFEST.supportsThinkingTokens, false);
   assert.equal(KLM_1_6_MANIFEST.architecture.modelType, 'klm');
   assert.equal(KLM_1_6_MANIFEST.repo, 'MinimaLabs/KLM-1.6');
   assert.equal(KLM_1_6_MANIFEST.eosToken, '<eos>');
@@ -132,24 +132,30 @@ test('Model manifests configure Boris-2-Think, Boris-2, and KLM 1.6 accurately',
   const baseTok = BORIS2_MANIFEST.files.find((f) => f.id === 'tokenizer')!;
   assert.equal(thinkTok.sha256, baseTok.sha256);
 
-  // HF recommended generation settings per model
+  // HF recommended generation settings & provenance per model
   assert.equal(getRecommendedSettings('boris-2-think').temperature, 0.7);
   assert.equal(getRecommendedSettings('boris-2-think').topP, 0.9);
   assert.equal(getRecommendedSettings('boris-2-think').repetitionPenalty, 1.1);
   assert.equal(getRecommendedSettings('boris-2-think').maxNewTokens, 512);
   assert.equal(getRecommendedSettings('boris-2-think').reasoningEnabled, true);
+  assert.equal(getRecommendedSettings('boris-2-think').promptMode, 'qa');
+  assert.equal(getRecommendedSettings('boris-2-think').provenance.temperature, 'generation_config');
 
   assert.equal(getRecommendedSettings('boris-2').temperature, 0.8);
   assert.equal(getRecommendedSettings('boris-2').topP, 0.95);
   assert.equal(getRecommendedSettings('boris-2').repetitionPenalty, 1.0);
   assert.equal(getRecommendedSettings('boris-2').maxNewTokens, 128);
   assert.equal(getRecommendedSettings('boris-2').reasoningEnabled, false);
+  assert.equal(getRecommendedSettings('boris-2').promptMode, 'completion');
+  assert.equal(getRecommendedSettings('boris-2').provenance.repetitionPenalty, 'app_default');
 
   assert.equal(getRecommendedSettings('klm-1.6').temperature, 0.7);
   assert.equal(getRecommendedSettings('klm-1.6').topP, 0.9);
   assert.equal(getRecommendedSettings('klm-1.6').repetitionPenalty, 1.0);
   assert.equal(getRecommendedSettings('klm-1.6').maxNewTokens, 200);
   assert.equal(getRecommendedSettings('klm-1.6').reasoningEnabled, false);
+  assert.equal(getRecommendedSettings('klm-1.6').promptMode, 'completion');
+  assert.equal(getRecommendedSettings('klm-1.6').provenance.suppressedTokenIds, 'app_default');
 });
 
 test('buildPrompt supports Boris-2 Q&A/completion, reasoning toggle, keepReasoning, and tool turns', () => {
@@ -213,7 +219,8 @@ test('buildPrompt supports Boris-2 Q&A/completion, reasoning toggle, keepReasoni
     countTokens: charCount,
   });
   assert.ok(borisQa.serialized.includes('User: What is water?'));
-  assert.ok(borisQa.serialized.includes('Assistant: Let me think step by step.'));
+  assert.ok(borisQa.serialized.endsWith('Assistant:'));
+  assert.ok(!borisQa.serialized.includes('Let me think step by step.'));
   assert.ok(borisQa.stopStrings.includes('\nUser:'));
   assert.ok(borisQa.stopStrings.includes('\nHuman:'));
   assert.ok(borisQa.stopStrings.includes('\nQuestion:'));

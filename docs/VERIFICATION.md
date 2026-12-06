@@ -1,48 +1,30 @@
 # Null AI — Verification Matrix
 
-**Rules:** Every requirement below is marked strictly as **VERIFIED** (with exact command/run evidence), **UNVERIFIED**, or **BLOCKED**. Nothing is skipped or marked passed without execution evidence.
+**Rules:** Every item below reflects actual code inspection and checks executed on branch `overhaul/nullai`. Anything requiring hardware or external caches unavailable inside the build container is marked explicitly as **UNVERIFIED (ENV)**.
 
 ---
 
-## 1. Core Architecture, Manifest & Parity Gates
+## 1. Automated Verification (Build Container)
 
-| Requirement | Status | Evidence |
+| Area / Check | Status | Evidence |
 |---|---|---|
-| Single `ModelManifest` abstraction (`opencerebral/Boris-2-Think`, commit `4342d623a1c00fa62fbe86ced96cf384c2b4c876`, `580,996,179` bytes) | **VERIFIED** | `lib/model/manifest.ts`; 5 pinned files downloaded & SHA-256 verified into `.cache/boris2/` and in-browser OPFS (`580,996,179` bytes). |
-| Gate G1 runtime selection & model inspection (`docs/INFERENCE.md`, `docs/DECISIONS.md`) | **VERIFIED** | Inspected `config.json`, `modeling_boris2.py`, `tokenizer.json`; HF `CORS` / `206 Partial Content` verified (`docs/INFERENCE.md` §4). |
-| Tokenizer parity (`Boris2Tokenizer` vs HF `AutoTokenizer`, `225+` cases) | **VERIFIED** | `./node_modules/.bin/tsx --test tests/tokenizer.test.ts` — `ok 13` (all cases matched). |
-| WASM SIMD (`f32x4`) `gemv_f32`, `gemm_f32`, `argmax_f32` kernels | **VERIFIED** | `./node_modules/.bin/tsx --test tests/wasm-gemv.test.ts` — `ok 15` (exact parity vs JS F32 reference). |
-| Gate G2 CPU/WASM F32 parity (`12` prompt fixtures, teacher-forced top-20, 3-step full-vocab logits, KV cache vs uncached, greedy generation, stop/length/abort) | **VERIFIED** | `npm run test:parity` — **PASS 12/12** (`tf_max <= 2.14e-4`, `full_max <= 1.40e-4`, `kvMax < 1e-5`, greedy 100% EXACT across all 12 prompts + stop/length/abort). |
-| Sampling (`argmaxLogits`, repetition penalty, temperature/top-p, NaN/zero-sum safeguards) | **VERIFIED** | `npm test` (`tests/sampling.test.ts` — `ok 3`). |
-| WebGPU (`WGSL`) F32 inference on consumer hardware GPU | **UNVERIFIED** | Sandbox has no physical GPU (`navigator.gpu.requestAdapter() === null`). Implementation complete in `lib/inference/boris2-webgpu.ts`; rejection of `"WebGPU only"` without wasting weight downloads verified in Chromium (`No WebGPU adapter found.`). Hardware check procedure documented in `docs/MANUAL_TESTING.md` & `/diagnostics`. |
+| ESLint (`npm run lint`) | **VERIFIED** | Executed on `overhaul/nullai` (`exit 0`, zero warnings/errors). |
+| TypeScript (`npx tsc --noEmit`) | **VERIFIED** | Executed on `overhaul/nullai` (`exit 0`). |
+| Unit Test Suite (`npm test`, 9 suites / 35 tests) | **VERIFIED (34 pass, 1 skip)** | `tests/db-migration.test.ts`, `tests/export-import-search.test.ts`, `tests/klm-model.test.ts`, `tests/prompt-and-stream.test.ts`, `tests/sampling.test.ts`, `tests/tokenizer.test.ts` (1 skip: `.cache/boris2/tokenizer.json` absent), `tests/tools-and-swarm.test.ts`, `tests/tree.test.ts`, `tests/wasm-gemv.test.ts`. |
+| KLM `WGSL_GDN_ONORM` indexing & CPU forward pass (`tests/klm-model.test.ts`) | **VERIFIED** | Synthetic KLM Safetensors I32/I64/F32 load + cached == uncached equivalence across EOS boundary + shader `g1Bias[idx]` assertion pass. |
+| IndexedDB `v1/v2 -> v3` migration & per-model HF presets (`tests/db-migration.test.ts`) | **VERIFIED** | Preserves conversations/nodes, populates `modelConfigs`, resolves HF presets + provenance, keeps `enableWebTools: false` default. |
+| Prompt injection guard, Continuation, Tools, SSRF & Swarm (`tests/prompt-and-stream.test.ts`, `tests/tools-and-swarm.test.ts`) | **VERIFIED** | Neutralizes ChatML/EOS delimiters, verifies `buildContinuePrompt`, SSRF IP/host blocks, calculator expressions, `<tool_call>` parsing, and base-model swarm safety. |
+| WASM SIMD `f32x4` & `argmaxLogits` (`tests/wasm-gemv.test.ts`, `tests/sampling.test.ts`) | **VERIFIED** | Exact F32 parity vs JS reference and safe handling of `NaN`/`Infinity`/top-p/repetition penalty. |
+| HTTP `206 Content-Range` validation (`tests/klm-model.test.ts`) | **VERIFIED** | `parseContentRange` strictly validates offset/total bounds. |
+| Static Builds (`npm run build` & `npm run build:gh-pages`) & Static Server (`scripts/serve-static.mjs`) | **VERIFIED** | Both `/` and `/Nullai/` static exports build and serve `/`, `/about/`, `/diagnostics/`, `manifest.json`, and `sw.js` cleanly. |
 
 ---
 
-## 2. P0 Requirements (Worker, Resumable Download, Chat & Privacy)
+## 2. Environment-Limited Items (Require Desktop Browser / Downloaded Weights)
 
-| Requirement | Status | Evidence |
+| Area / Check | Status | Reason / Next Step |
 |---|---|---|
-| Dedicated Web Worker + non-blocking streaming UI (`workers/inference.worker.ts`) | **VERIFIED** | Chromium E2E runs (`1440x900` & `390x844`) + serialized worker queue keeping `abort`/`getStatus` non-blocking. |
-| Resumable HTTP `Range` OPFS download + streaming SHA-256 (`hash-wasm`) + Web Locks guard | **VERIFIED** | Chromium E2E: `Download and start` -> `Cancel` -> `Resume download and start` (from `.partial` OPFS file) -> SHA-256 verification -> model load (`Ask Boris-2-Think`). |
-| Chat streaming with collapsible `<think>` timer + empty-`<think>` support + unclosed-`<think>` fallback | **VERIFIED** | Chromium E2E (`r2-desktop-chat-light.png`) + `npm test` (`tests/prompt-and-stream.test.ts`). |
-| Stop mid-stream (`Esc` / Stop button), Regenerate sibling branch, Edit user prompt with branching | **VERIFIED** | Chromium E2E verified `Interrupted — partial output saved.`, `2/2` branch switchers on both user and assistant nodes + `npm test` (`tests/tree.test.ts`). |
-| IndexedDB persistence (`idb`) + v1->v2 migration + reload `streaming -> interrupted` recovery | **VERIFIED** | `npm test` (`tests/db-migration.test.ts`) + Chromium reload persistence E2E. |
-| Single-turn default prompting + ChatML template-injection neutralization | **VERIFIED** | `npm test` (`tests/prompt-and-stream.test.ts`). |
-| Privacy architecture (zero cloud inference/telemetry, CSP `connect-src`, external Markdown image & link protection) | **VERIFIED** | Chromium E2E & network inspection: remote `<img>` converts to safe label/link (0 image requests), protocol-relative `//` & unsafe Markdown links render as inert `<span>`, `public/_headers` includes `https://*.huggingface.co` + `https://huggingface.co` + `https://*.hf.co`. |
-| First-run screen, real capability detection, actual backend reporting, limitations notice, `/about` | **VERIFIED** | Chromium desktop & mobile `390x844` checks (`scrollWidth <= innerWidth`, zero console errors) + `/about` navigation. |
-
----
-
-## 3. P1 & P2 Requirements (Multi-Turn, Search, Export/Import, Offline PWA, Diagnostics, Build)
-
-| Requirement | Status | Evidence |
-|---|---|---|
-| Experimental multi-turn opt-in (count N individual messages, exclude prior `<think>`, drop oldest over `2048` budget, clamp oversized system prompts) | **VERIFIED** | `npm test` (`tests/prompt-and-stream.test.ts` — 7/7) + Chromium multi-turn E2E. |
-| Local full-text search (`MiniSearch`, `Ctrl/Cmd+K`, WAI-ARIA combobox/listbox, snippet highlights, keyboard navigation) | **VERIFIED** | `npm test` (`tests/export-import-search.test.ts`) + Chromium `Ctrl+K` combobox/option selection verification. |
-| JSON export/import (`zod` schema, prototype-pollution, tree-map/orphan-root & cycle rejection, ID collision remapping) & Markdown export/import | **VERIFIED** | `npm test` (`tests/export-import-search.test.ts` — 5/5) + Chromium JSON import & Markdown export checks. |
-| Settings, Light/Dark/System themes, Accent colors, Font sizes, Conversation Pinning & Inline Rename, Keyboard Focus Management | **VERIFIED** | Chromium Settings focus trap/restoration + Dark/Emerald theme toggle + Sidebar inline rename + mobile drawer close. |
-| Offline PWA (`public/sw.js`, `manifest.json`, bundled fonts/KaTeX/highlight.js) | **VERIFIED** | `public/sw.js` (`null-ai-shell-v4`) precaches 37 shell assets including `/index.html`, `/diagnostics.html`, `/about.html`, and `/404.html`; offline `/diagnostics` load verified in headless Chromium against static `out/` on `127.0.0.1:4173`. |
-| SW waiting-update banner (`Update available, reload`) under multi-version Service Worker deployment | **UNVERIFIED** | Implemented in `components/ChatWorkspace.tsx` (`controllerchange` + `SKIP_WAITING`); not triggered live via two sequential SW script versions in E2E. |
-| `Clear model cache` & `Delete all data` reset | **VERIFIED** | `app-store.ts` clears OPFS, IndexedDB, localStorage & SW shell caches cleanly back to First-Run Screen. |
-| Diagnostics UI (`/diagnostics`, desktop & `"WebGPU only"` rejection) | **VERIFIED** | Chromium desktop check (`"No WebGPU adapter found."` fail-fast without downloading weights) and static `/diagnostics.html` `200 OK`. |
-| Production Static Build, Lint, Typecheck & Unit Suite | **VERIFIED** | `npm run build` (`compile_applet` with `NODE_ENV=production`), `npm run lint` (`lint_applet`), `npx tsc --noEmit`, and `npm test` (20/20 tests) passing after final edit. |
+| Full `Boris-2-Think` PyTorch Parity (`npm run test:parity`) | **UNVERIFIED (ENV)** | `.cache/boris2/` safetensors weights not downloaded inside container; run `npm run test:parity` in an environment with network/weight cache. |
+| Live HF `206` OPFS Download + Multi-Tab `navigator.locks` | **UNVERIFIED (ENV)** | Implemented & static-verified; exercise live HF download + Cancel/Resume in Chrome/Edge via `docs/MANUAL_TESTING.md`. |
+| Hardware WebGPU WGSL Execution (`boris2-webgpu.ts`, `klm-webgpu.ts`) | **UNVERIFIED (ENV)** | Container has no GPU (`navigator.gpu` unavailable); verify on desktop Chrome/Edge v113+ via `/diagnostics/`. |
+| Live Browser Offline SW Update (`null-ai-shell-v8`) & Mobile Viewport Render | **UNVERIFIED (ENV)** | Responsive Tailwind breakpoints (`360px`/`768px`/`1280px`) and SW fallback implemented; verify live visual layout & DevTools Offline reload in Chrome/Edge. |

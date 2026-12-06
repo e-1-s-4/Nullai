@@ -11,13 +11,14 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useAppStore } from '../lib/store/app-store';
 import { formatBytes, getModelManifest, MODEL_LIST } from '../lib/model/manifest';
 import { NullMark } from './NullMark';
 
 export function FirstRunScreen() {
   const {
-    settings,
+    activeModelId,
     cachedModels,
     modelCached,
     cacheCorruptOrIncomplete,
@@ -34,9 +35,29 @@ export function FirstRunScreen() {
     clearModelCacheOnly,
     abortLoadOrGeneration,
     setSettingsOpen,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      activeModelId: s.settings.activeModelId,
+      cachedModels: s.cachedModels,
+      modelCached: s.modelCached,
+      cacheCorruptOrIncomplete: s.cacheCorruptOrIncomplete,
+      partialCacheBytes: s.partialCacheBytes,
+      quotaInfo: s.quotaInfo,
+      capabilities: s.capabilities,
+      isDownloadingOrLoading: s.isDownloadingOrLoading,
+      loadProgress: s.loadProgress,
+      runtimeError: s.runtimeError,
+      multiTabConflict: s.multiTabConflict,
+      selectActiveModel: s.selectActiveModel,
+      downloadAndStart: s.downloadAndStart,
+      loadCachedModel: s.loadCachedModel,
+      clearModelCacheOnly: s.clearModelCacheOnly,
+      abortLoadOrGeneration: s.abortLoadOrGeneration,
+      setSettingsOpen: s.setSettingsOpen,
+    }))
+  );
 
-  const activeManifest = getModelManifest(settings.activeModelId);
+  const activeManifest = getModelManifest(activeModelId);
   const totalBytes = loadProgress?.totalBytes || activeManifest.totalDownloadBytes;
   const loadedBytes = loadProgress?.loadedBytes || 0;
   const pct = totalBytes > 0 ? Math.min(100, Math.round((loadedBytes / totalBytes) * 100)) : 0;
@@ -84,7 +105,7 @@ export function FirstRunScreen() {
         {/* Three-model selector cards */}
         <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3" role="radiogroup" aria-label="Select local model">
           {MODEL_LIST.map((m) => {
-            const selected = settings.activeModelId === m.id;
+            const selected = activeModelId === m.id;
             const c = cachedModels[m.id];
             const isCached = Boolean(c?.ready);
             const rec = m.recommendedSettings;
@@ -122,14 +143,14 @@ export function FirstRunScreen() {
                   {m.supportsChatML
                     ? 'ChatML'
                     : m.id === 'klm-1.6'
-                      ? 'AttnRes · Q&A / Continue'
-                      : 'Q&A / Continue'}
+                      ? 'AttnRes · Continuation'
+                      : 'Continuation'}
                 </div>
                 <p className="mt-1.5 flex-1 text-xs leading-snug text-[var(--text-secondary)]">
                   {m.description}
                 </p>
-                <div className="mt-2.5 border-t border-[var(--border-subtle)] pt-2 font-mono text-[10px] text-[var(--text-muted)]">
-                  HF: temp {rec.temperature} · p{rec.topP} · max {rec.maxNewTokens}
+                <div className="mt-2.5 border-t border-[var(--border-subtle)] pt-2 font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
+                  HF: temp {rec.temperature} · top_p {rec.topP} · max {rec.maxNewTokens}
                 </div>
               </button>
             );
@@ -161,6 +182,17 @@ export function FirstRunScreen() {
           </div>
         </dl>
 
+        <div className="mt-4 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3.5 py-2.5 text-xs text-[var(--text-secondary)]">
+          <div className="font-medium text-[var(--text-primary)]">
+            {activeManifest.displayName} notes
+          </div>
+          <ul className="mt-1 list-disc space-y-0.5 pl-4 leading-relaxed">
+            {activeManifest.limitations.map((note, idx) => (
+              <li key={idx}>{note}</li>
+            ))}
+          </ul>
+        </div>
+
         {capabilities && !capabilities.isChromiumDesktopLikely && (
           <div className="mt-4 flex items-start gap-2.5 border-t border-[var(--border-subtle)] pt-3.5 text-xs text-[var(--text-secondary)]">
             <Cpu className="mt-0.5 h-4 w-4 shrink-0 text-[var(--text-primary)]" />
@@ -172,7 +204,7 @@ export function FirstRunScreen() {
         )}
 
         {capabilities && !capabilities.opfsSupported && (
-          <div className="mt-4 flex items-start gap-2.5 border-l-2 border-red-500 bg-red-500/8 py-2 pl-3 pr-2 text-xs text-red-900 dark:text-red-200">
+          <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-red-300 bg-red-500/8 px-3 py-2.5 text-xs text-red-900 dark:border-red-900/60 dark:text-red-200">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
             <span>
               Origin Private File System (OPFS) is unavailable in this context. Secure HTTPS or
@@ -183,7 +215,7 @@ export function FirstRunScreen() {
         )}
 
         {quotaInfo?.lowSpaceWarning && (
-          <div className="mt-4 flex items-start gap-2.5 border-l-2 border-amber-500 bg-amber-500/8 py-2 pl-3 pr-2 text-xs text-amber-900 dark:text-amber-200">
+          <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-amber-300 bg-amber-500/8 px-3 py-2.5 text-xs text-amber-900 dark:border-amber-900/60 dark:text-amber-200">
             <HardDrive className="mt-0.5 h-4 w-4 shrink-0" />
             <span>
               Low browser storage space ({formatBytes(quotaInfo.availableBytes)} available). At least{' '}
@@ -194,7 +226,7 @@ export function FirstRunScreen() {
         )}
 
         {cacheCorruptOrIncomplete && !isDownloadingOrLoading && (
-          <div className="mt-4 flex items-start gap-2.5 border-l-2 border-amber-500 bg-amber-500/8 py-2 pl-3 pr-2 text-xs text-amber-900 dark:text-amber-200">
+          <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-amber-300 bg-amber-500/8 px-3 py-2.5 text-xs text-amber-900 dark:border-amber-900/60 dark:text-amber-200">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
             <span>
               {partialCacheBytes > 0
@@ -207,7 +239,7 @@ export function FirstRunScreen() {
         {runtimeError && (
           <div
             role="alert"
-            className="mt-4 flex items-start gap-2.5 border-l-2 border-red-500 bg-red-500/8 py-2 pl-3 pr-2 text-xs text-red-900 dark:text-red-200"
+            className="mt-4 flex items-start gap-2.5 rounded-lg border border-red-300 bg-red-500/8 px-3 py-2.5 text-xs text-red-900 dark:border-red-900/60 dark:text-red-200"
           >
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
             <div className="flex-1">

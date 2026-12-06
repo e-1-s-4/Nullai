@@ -3,6 +3,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { CheckCircle2, Download, Trash2, X } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useAppStore } from '../lib/store/app-store';
 import {
   resolveGenerationSettings,
@@ -15,7 +16,15 @@ import {
   getModelManifest,
   MODEL_LIST,
   type ModelId,
+  type SettingProvenance,
 } from '../lib/model/manifest';
+
+function provenanceLabel(prov: SettingProvenance, usingRecommended: boolean): string {
+  if (!usingRecommended) return 'Custom';
+  if (prov === 'generation_config') return 'HF generation_config';
+  if (prov === 'model_card') return 'HF Model Card';
+  return 'App Default';
+}
 
 export function SettingsModal() {
   const {
@@ -23,6 +32,7 @@ export function SettingsModal() {
     setSettingsOpen,
     settings,
     updateSettings,
+    resetModelSettingsToRecommended,
     resetSettings,
     cachedModels,
     quotaInfo,
@@ -35,7 +45,27 @@ export function SettingsModal() {
     clearModelCacheOnly,
     deleteAllUserData,
     exportAllJson,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      settingsOpen: s.settingsOpen,
+      setSettingsOpen: s.setSettingsOpen,
+      settings: s.settings,
+      updateSettings: s.updateSettings,
+      resetModelSettingsToRecommended: s.resetModelSettingsToRecommended,
+      resetSettings: s.resetSettings,
+      cachedModels: s.cachedModels,
+      quotaInfo: s.quotaInfo,
+      capabilities: s.capabilities,
+      engineStatus: s.engineStatus,
+      isDownloadingOrLoading: s.isDownloadingOrLoading,
+      selectActiveModel: s.selectActiveModel,
+      downloadAndStart: s.downloadAndStart,
+      loadCachedModel: s.loadCachedModel,
+      clearModelCacheOnly: s.clearModelCacheOnly,
+      deleteAllUserData: s.deleteAllUserData,
+      exportAllJson: s.exportAllJson,
+    }))
+  );
 
   const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
   const [cacheNotice, setCacheNotice] = useState<string | null>(null);
@@ -173,8 +203,8 @@ export function SettingsModal() {
                             <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">
                               {m.paramLabel} · {formatBytes(m.totalDownloadBytes)}
                             </div>
-                            <div className="mt-1 font-mono text-[10px] text-[var(--text-muted)]">
-                              HF preset: temp {m.recommendedSettings.temperature} · p{m.recommendedSettings.topP} · rep {m.recommendedSettings.repetitionPenalty} · max {m.recommendedSettings.maxNewTokens}
+                            <div className="mt-1 font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
+                              HF: temp {m.recommendedSettings.temperature} · top_p {m.recommendedSettings.topP} · rep {m.recommendedSettings.repetitionPenalty} · max {m.recommendedSettings.maxNewTokens}
                             </div>
                           </div>
                           <div className="flex items-center gap-1.5">
@@ -258,9 +288,14 @@ export function SettingsModal() {
                   </div>
 
                   <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-                    <span className="text-[var(--text-primary)]">
-                      Base model prompt mode (Boris-2 / KLM 1.6)
-                    </span>
+                    <div>
+                      <span className="text-[var(--text-primary)]">
+                        Base model prompt mode (Boris-2 / KLM 1.6)
+                      </span>
+                      <span className="block text-[11px] text-[var(--text-muted)]">
+                        Continuation is the native HF default; Q&amp;A adds a User/Assistant wrapper.
+                      </span>
+                    </div>
                     <div className="inline-flex self-start rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 sm:self-auto">
                       {(
                         [
@@ -271,10 +306,10 @@ export function SettingsModal() {
                         <button
                           key={mode}
                           type="button"
-                          aria-pressed={settings.boris2PromptMode === mode}
+                          aria-pressed={resolvedGen.boris2PromptMode === mode}
                           onClick={() => void updateSettings({ boris2PromptMode: mode })}
                           className={`min-h-8 rounded-md px-2.5 text-xs font-medium whitespace-nowrap ${
-                            settings.boris2PromptMode === mode
+                            resolvedGen.boris2PromptMode === mode
                               ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
                               : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                           }`}
@@ -296,15 +331,15 @@ export function SettingsModal() {
                   <label className="flex items-center justify-between gap-4">
                     <span className="text-[var(--text-primary)]">
                       Enable reasoning (&lt;think&gt;)
-                      {settings.useRecommendedSettings && !activeManifest.isReasoningModel && (
+                      {!activeManifest.isReasoningModel && (
                         <span className="block text-[11px] text-[var(--text-muted)]">
-                          Off in {activeManifest.displayName} HF preset (uncheck HF preset below to customize)
+                          Only supported on Boris-2-Think ({activeManifest.displayName} is a base continuation model).
                         </span>
                       )}
                     </span>
                     <input
                       type="checkbox"
-                      disabled={settings.useRecommendedSettings && !activeManifest.isReasoningModel}
+                      disabled={!activeManifest.isReasoningModel}
                       checked={resolvedGen.reasoningEnabled}
                       onChange={(e) =>
                         void updateSettings({ reasoningEnabled: e.target.checked })
@@ -335,31 +370,69 @@ export function SettingsModal() {
                     />
                   </label>
 
-                  <div className="grid grid-cols-1 gap-2 pt-2 text-xs sm:grid-cols-2">
-                    {(
-                      [
-                        { key: 'toolSearch', label: 'Web search', val: settings.toolSearch },
-                        { key: 'toolCalculator', label: 'Calculator (local)', val: settings.toolCalculator },
-                        { key: 'toolWebPage', label: 'Read web pages', val: settings.toolWebPage },
-                        { key: 'toolClock', label: 'Clock / timezone (local)', val: settings.toolClock },
-                        { key: 'toolWeather', label: 'Weather forecast', val: settings.toolWeather },
-                      ] as const
-                    ).map((tool) => (
-                      <label
-                        key={tool.key}
-                        className="flex items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-2"
-                      >
-                        <span className="text-[var(--text-primary)]">{tool.label}</span>
-                        <input
-                          type="checkbox"
-                          checked={tool.val}
-                          onChange={(e) =>
-                            void updateSettings({ [tool.key]: e.target.checked })
-                          }
-                          className="h-3.5 w-3.5 accent-[var(--accent)]"
-                        />
-                      </label>
-                    ))}
+                  <div className="space-y-3 pt-2 text-xs">
+                    <div>
+                      <div className="mb-1.5 text-[11px] font-medium text-[var(--text-muted)]">
+                        Local Offline Tools (100% on-device)
+                      </div>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        {(
+                          [
+                            { key: 'toolCalculator', label: 'Calculator', val: settings.toolCalculator },
+                            { key: 'toolClock', label: 'Clock / timezone', val: settings.toolClock },
+                          ] as const
+                        ).map((tool) => (
+                          <label
+                            key={tool.key}
+                            className="flex items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-2"
+                          >
+                            <span className="text-[var(--text-primary)]">{tool.label}</span>
+                            <input
+                              type="checkbox"
+                              checked={tool.val}
+                              onChange={(e) =>
+                                void updateSettings({ [tool.key]: e.target.checked })
+                              }
+                              className="h-3.5 w-3.5 accent-[var(--accent)]"
+                            />
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="mb-1.5 flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+                        <span className="font-medium">Optional Internet Tools (Off by default)</span>
+                        <span>Direct browser CORS</span>
+                      </div>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        {(
+                          [
+                            { key: 'toolSearch', label: 'Web search', val: settings.toolSearch },
+                            { key: 'toolWebPage', label: 'Read web pages', val: settings.toolWebPage },
+                            { key: 'toolWeather', label: 'Weather forecast', val: settings.toolWeather },
+                          ] as const
+                        ).map((tool) => (
+                          <label
+                            key={tool.key}
+                            className="flex items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-2"
+                          >
+                            <span className="text-[var(--text-primary)]">{tool.label}</span>
+                            <input
+                              type="checkbox"
+                              checked={tool.val}
+                              onChange={(e) =>
+                                void updateSettings({ [tool.key]: e.target.checked })
+                              }
+                              className="h-3.5 w-3.5 accent-[var(--accent)]"
+                            />
+                          </label>
+                        ))}
+                      </div>
+                      <p className="mt-1.5 text-[11px] leading-snug text-[var(--text-muted)]">
+                        Web search (Wikipedia / DuckDuckGo) and Weather (Open-Meteo) query public endpoints directly from your browser; some websites block direct page fetches via CORS.
+                      </p>
+                    </div>
                   </div>
                 </div>
               </section>
@@ -527,24 +600,13 @@ export function SettingsModal() {
                       />
                     </label>
                     <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
-                      <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                      <span className="font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
                         {settings.useRecommendedSettings ? 'Active' : 'Custom'} ({activeManifest.displayName}): t={resolvedGen.temperature} · p={resolvedGen.topP} · rep={resolvedGen.repetitionPenalty} · max={resolvedGen.maxNewTokens}
                       </span>
                       {settings.useRecommendedSettings ? (
                         <button
                           type="button"
-                          onClick={() => {
-                            const rec = activeManifest.recommendedSettings;
-                            void updateSettings({
-                              useRecommendedSettings: false,
-                              temperature: rec.temperature,
-                              topP: rec.topP,
-                              repetitionPenalty: rec.repetitionPenalty,
-                              maxNewTokens: rec.maxNewTokens,
-                              reasoningEnabled: rec.reasoningEnabled,
-                              boris2PromptMode: rec.promptMode,
-                            });
-                          }}
+                          onClick={() => void updateSettings({ useRecommendedSettings: false })}
                           className="font-medium text-[var(--accent)] hover:underline"
                         >
                           Customize manually
@@ -552,10 +614,10 @@ export function SettingsModal() {
                       ) : (
                         <button
                           type="button"
-                          onClick={() => void updateSettings({ useRecommendedSettings: true })}
+                          onClick={() => void resetModelSettingsToRecommended(activeManifest.id)}
                           className="font-medium text-[var(--accent)] hover:underline"
                         >
-                          Use HF preset
+                          Reset {activeManifest.shortName} to HF preset
                         </button>
                       )}
                     </div>
@@ -588,7 +650,12 @@ export function SettingsModal() {
                             : 'text-[var(--text-primary)]'
                         }`}
                       >
-                        <span>Temperature</span>
+                        <span>
+                          Temperature{' '}
+                          <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                            ({provenanceLabel(activeManifest.recommendedSettings.provenance.temperature, settings.useRecommendedSettings)})
+                          </span>
+                        </span>
                         <span className="font-mono tabular-nums text-[var(--text-muted)]">
                           {resolvedGen.temperature === 0
                             ? '0 (greedy)'
@@ -619,7 +686,12 @@ export function SettingsModal() {
                             : 'text-[var(--text-primary)]'
                         }`}
                       >
-                        <span>Top-p</span>
+                        <span>
+                          Top-p{' '}
+                          <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                            ({provenanceLabel(activeManifest.recommendedSettings.provenance.topP, settings.useRecommendedSettings)})
+                          </span>
+                        </span>
                         <span className="font-mono tabular-nums">
                           {isGreedy ? 'Disabled (greedy)' : resolvedGen.topP.toFixed(2)}
                         </span>
@@ -650,7 +722,12 @@ export function SettingsModal() {
                             : 'text-[var(--text-primary)]'
                         }`}
                       >
-                        <span>Repetition penalty</span>
+                        <span>
+                          Repetition penalty{' '}
+                          <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                            ({provenanceLabel(activeManifest.recommendedSettings.provenance.repetitionPenalty, settings.useRecommendedSettings)})
+                          </span>
+                        </span>
                         <span className="font-mono tabular-nums text-[var(--text-muted)]">
                           {resolvedGen.repetitionPenalty <= 1.0
                             ? '1.00 (off)'
@@ -683,7 +760,12 @@ export function SettingsModal() {
                             : 'text-[var(--text-primary)]'
                         }`}
                       >
-                        <span>Max new tokens</span>
+                        <span>
+                          Max new tokens{' '}
+                          <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                            ({provenanceLabel(activeManifest.recommendedSettings.provenance.maxNewTokens, settings.useRecommendedSettings)})
+                          </span>
+                        </span>
                         <span className="font-mono tabular-nums text-[var(--text-muted)]">
                           {resolvedGen.maxNewTokens}
                         </span>

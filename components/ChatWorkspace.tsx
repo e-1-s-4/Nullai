@@ -26,6 +26,7 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useAppStore } from '../lib/store/app-store';
 import { resolveGenerationSettings } from '../lib/chat/db';
 import { getActiveBranchNodes } from '../lib/chat/tree';
@@ -93,6 +94,55 @@ const BASE_COMPLETION_PROMPTS = [
   },
 ];
 
+const LiveTokensPerSecBadge = React.memo(function LiveTokensPerSecBadge() {
+  const { isGenerating, liveTokensPerSec } = useAppStore(
+    useShallow((s) => ({
+      isGenerating: s.isGenerating,
+      liveTokensPerSec: s.liveTokensPerSec,
+    }))
+  );
+  if (!isGenerating || liveTokensPerSec <= 0) return null;
+  return (
+    <span className="font-mono tabular-nums text-[var(--text-muted)] whitespace-nowrap">
+      {liveTokensPerSec.toFixed(1)} tok/s
+    </span>
+  );
+});
+
+const LiveContextMeter = React.memo(function LiveContextMeter() {
+  const { liveContextUsed, liveContextWindow } = useAppStore(
+    useShallow((s) => ({
+      liveContextUsed: s.liveContextUsed,
+      liveContextWindow: s.liveContextWindow,
+    }))
+  );
+  const ctxRatio = liveContextWindow > 0 ? Math.min(1, liveContextUsed / liveContextWindow) : 0;
+  const ctxPct = Math.round(ctxRatio * 100);
+  const ctxColor =
+    ctxRatio >= 0.95
+      ? 'bg-red-500'
+      : ctxRatio >= 0.75
+        ? 'bg-amber-500'
+        : 'bg-[var(--accent)]';
+
+  return (
+    <div
+      title={`Prompt & active context: ${liveContextUsed} / ${liveContextWindow} tokens (${ctxPct}%)`}
+      className="flex items-center gap-2 text-[11px] font-mono tabular-nums text-[var(--text-muted)]"
+    >
+      <div className="h-1.5 w-16 overflow-hidden rounded bg-[var(--border-subtle)] sm:w-24">
+        <div
+          className={`h-full transition-all duration-150 ${ctxColor}`}
+          style={{ width: `${ctxPct}%` }}
+        />
+      </div>
+      <span>
+        {liveContextUsed} / {liveContextWindow} tok
+      </span>
+    </div>
+  );
+});
+
 export function ChatWorkspace() {
   const {
     hydrated,
@@ -107,10 +157,7 @@ export function ChatWorkspace() {
     loadProgress,
     engineStatus,
     isGenerating,
-    liveTokensPerSec,
     liveWarning,
-    liveContextUsed,
-    liveContextWindow,
     swarmProgress,
     undoClearData,
     runtimeError,
@@ -125,6 +172,7 @@ export function ChatWorkspace() {
     sendPrompt,
     abortLoadOrGeneration,
     updateSettings,
+    resetModelSettingsToRecommended,
     clearCurrentChatWithUndo,
     undoClearChat,
     dismissUndoClear,
@@ -132,7 +180,45 @@ export function ChatWorkspace() {
     exportCurrentMarkdown,
     dismissRuntimeError,
     dismissLiveWarning,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      hydrated: s.hydrated,
+      conversations: s.conversations,
+      nodesById: s.nodesById,
+      activeConversationId: s.activeConversationId,
+      settings: s.settings,
+      cachedModels: s.cachedModels,
+      modelCached: s.modelCached,
+      capabilities: s.capabilities,
+      isDownloadingOrLoading: s.isDownloadingOrLoading,
+      loadProgress: s.loadProgress,
+      engineStatus: s.engineStatus,
+      isGenerating: s.isGenerating,
+      liveWarning: s.liveWarning,
+      swarmProgress: s.swarmProgress,
+      undoClearData: s.undoClearData,
+      runtimeError: s.runtimeError,
+      sidebarOpen: s.sidebarOpen,
+      setSidebarOpen: s.setSidebarOpen,
+      setSearchOpen: s.setSearchOpen,
+      setSettingsOpen: s.setSettingsOpen,
+      createNewChat: s.createNewChat,
+      selectActiveModel: s.selectActiveModel,
+      downloadAndStart: s.downloadAndStart,
+      loadCachedModel: s.loadCachedModel,
+      sendPrompt: s.sendPrompt,
+      abortLoadOrGeneration: s.abortLoadOrGeneration,
+      updateSettings: s.updateSettings,
+      resetModelSettingsToRecommended: s.resetModelSettingsToRecommended,
+      clearCurrentChatWithUndo: s.clearCurrentChatWithUndo,
+      undoClearChat: s.undoClearChat,
+      dismissUndoClear: s.dismissUndoClear,
+      estimateContextTokens: s.estimateContextTokens,
+      exportCurrentMarkdown: s.exportCurrentMarkdown,
+      dismissRuntimeError: s.dismissRuntimeError,
+      dismissLiveWarning: s.dismissLiveWarning,
+    }))
+  );
 
   const isOnline = useOnlineStatus();
   const [composerText, setComposerText] = useState('');
@@ -165,12 +251,8 @@ export function ChatWorkspace() {
   const usesBasePromptMode =
     !activeManifest.supportsChatML ||
     Boolean(compareManifest && !compareManifest.supportsChatML);
-  const usesThinkingModel = Boolean(
-    activeManifest.isReasoningModel ||
-      compareManifest?.isReasoningModel ||
-      (!settings.useRecommendedSettings &&
-        (activeManifest.supportsThinkingTokens || compareManifest?.supportsThinkingTokens))
-  );
+  const usesThinkingModel =
+    activeManifest.isReasoningModel || Boolean(compareManifest?.isReasoningModel);
 
   const activeToolCount = [
     settings.toolSearch,
@@ -181,7 +263,7 @@ export function ChatWorkspace() {
   ].filter(Boolean).length;
 
   const examplePrompts = !activeManifest.supportsChatML
-    ? settings.boris2PromptMode === 'completion'
+    ? resolvedActive.boris2PromptMode === 'completion'
       ? BASE_COMPLETION_PROMPTS
       : BASE_QA_PROMPTS
     : THINK_EXAMPLE_PROMPTS;
@@ -374,20 +456,11 @@ export function ChatWorkspace() {
       ? 'max-w-[1160px]'
       : 'max-w-[740px]';
 
-  const ctxRatio = liveContextWindow > 0 ? Math.min(1, liveContextUsed / liveContextWindow) : 0;
-  const ctxPct = Math.round(ctxRatio * 100);
-  const ctxColor =
-    ctxRatio >= 0.95
-      ? 'bg-red-500'
-      : ctxRatio >= 0.75
-        ? 'bg-amber-500'
-        : 'bg-[var(--accent)]';
-
   const showFirstRun =
     !isActiveModelReady && !modelCached && visibleNodes.length === 0;
 
   return (
-    <div className="flex min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]">
+    <div className="flex min-w-0 flex-1 flex-col overflow-x-hidden bg-[var(--bg-canvas)]">
       {/* Top Workspace Header */}
       <header className="flex min-h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 sm:min-h-14 sm:px-4 sm:py-2">
         <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
@@ -488,7 +561,7 @@ export function ChatWorkspace() {
                 disabled={isGenerating}
                 onClick={() => void updateSettings({ boris2PromptMode: 'qa' })}
                 className={`rounded-md px-2 py-1 font-medium transition-colors ${
-                  settings.boris2PromptMode === 'qa'
+                  resolvedActive.boris2PromptMode === 'qa'
                     ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
                     : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                 }`}
@@ -500,7 +573,7 @@ export function ChatWorkspace() {
                 disabled={isGenerating}
                 onClick={() => void updateSettings({ boris2PromptMode: 'completion' })}
                 className={`rounded-md px-2 py-1 font-medium transition-colors ${
-                  settings.boris2PromptMode === 'completion'
+                  resolvedActive.boris2PromptMode === 'completion'
                     ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
                     : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                 }`}
@@ -513,11 +586,7 @@ export function ChatWorkspace() {
 
         <div className="flex shrink-0 items-center gap-1 text-xs text-[var(--text-secondary)] sm:gap-2">
           <span className="hidden truncate md:inline">{statusLabel}</span>
-          {isGenerating && liveTokensPerSec > 0 && (
-            <span className="font-mono tabular-nums text-[var(--text-muted)] whitespace-nowrap">
-              {liveTokensPerSec.toFixed(1)} tok/s
-            </span>
-          )}
+          <LiveTokensPerSecBadge />
           {activeConv && visibleNodes.length > 0 && (
             <button
               type="button"
@@ -590,7 +659,7 @@ export function ChatWorkspace() {
               disabled={isGenerating}
               onClick={() => void updateSettings({ boris2PromptMode: 'qa' })}
               className={`rounded px-2 py-1 font-medium transition-colors ${
-                settings.boris2PromptMode === 'qa'
+                resolvedActive.boris2PromptMode === 'qa'
                   ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
                   : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
               }`}
@@ -602,7 +671,7 @@ export function ChatWorkspace() {
               disabled={isGenerating}
               onClick={() => void updateSettings({ boris2PromptMode: 'completion' })}
               className={`rounded px-2 py-1 font-medium transition-colors ${
-                settings.boris2PromptMode === 'completion'
+                resolvedActive.boris2PromptMode === 'completion'
                   ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
                   : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
               }`}
@@ -612,7 +681,7 @@ export function ChatWorkspace() {
           </div>
         ) : (
           <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
-            ChatML
+            {resolvedActive.reasoningEnabled ? 'ChatML · Think' : 'ChatML'}
           </span>
         )}
       </div>
@@ -1042,8 +1111,50 @@ export function ChatWorkspace() {
                         </div>
 
                         <div className="mt-2.5 space-y-2.5">
-                          <div className="text-[11px] font-medium text-[var(--text-muted)]">
-                            Local &amp; Web Tools
+                          <div className="flex items-center justify-between text-[11px] font-medium text-[var(--text-muted)]">
+                            <span>Local Tools</span>
+                            <span>100% offline</span>
+                          </div>
+                          <div className="grid grid-cols-2 gap-1.5">
+                            {(
+                              [
+                                {
+                                  key: 'toolCalculator',
+                                  label: 'Calculator',
+                                  icon: Calculator,
+                                  val: settings.toolCalculator,
+                                },
+                                {
+                                  key: 'toolClock',
+                                  label: 'Clock',
+                                  icon: Clock,
+                                  val: settings.toolClock,
+                                },
+                              ] as const
+                            ).map((t) => {
+                              const Icon = t.icon;
+                              return (
+                                <button
+                                  key={t.key}
+                                  type="button"
+                                  aria-pressed={t.val}
+                                  onClick={() => void updateSettings({ [t.key]: !t.val })}
+                                  className={`flex min-h-9 items-center gap-1.5 rounded-md border px-2 py-1.5 text-left transition-colors ${
+                                    t.val
+                                      ? 'border-[var(--accent)] bg-[var(--accent-soft)] font-medium text-[var(--text-primary)]'
+                                      : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)]'
+                                  }`}
+                                >
+                                  <Icon className="h-3.5 w-3.5 shrink-0" />
+                                  <span className="truncate">{t.label}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          <div className="flex items-center justify-between text-[11px] font-medium text-[var(--text-muted)]">
+                            <span>Internet Tools</span>
+                            <span>Direct CORS</span>
                           </div>
                           <div className="grid grid-cols-2 gap-1.5">
                             {(
@@ -1055,22 +1166,10 @@ export function ChatWorkspace() {
                                   val: settings.toolSearch,
                                 },
                                 {
-                                  key: 'toolCalculator',
-                                  label: 'Calculator',
-                                  icon: Calculator,
-                                  val: settings.toolCalculator,
-                                },
-                                {
                                   key: 'toolWebPage',
                                   label: 'Web pages',
                                   icon: FileText,
                                   val: settings.toolWebPage,
-                                },
-                                {
-                                  key: 'toolClock',
-                                  label: 'Clock',
-                                  icon: Clock,
-                                  val: settings.toolClock,
                                 },
                                 {
                                   key: 'toolWeather',
@@ -1117,25 +1216,14 @@ export function ChatWorkspace() {
                                   className="h-4 w-4 accent-[var(--accent)]"
                                 />
                               </label>
-                              <div className="mt-1 flex items-center justify-between gap-2 font-mono text-[10px] text-[var(--text-muted)]">
+                              <div className="mt-1 flex items-center justify-between gap-2 font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
                                 <span>
                                   {activeManifest.shortName}: t={activeManifest.recommendedSettings.temperature} · p={activeManifest.recommendedSettings.topP} · rep={activeManifest.recommendedSettings.repetitionPenalty} · max={activeManifest.recommendedSettings.maxNewTokens}
                                 </span>
                                 {settings.useRecommendedSettings ? (
                                   <button
                                     type="button"
-                                    onClick={() => {
-                                      const rec = activeManifest.recommendedSettings;
-                                      void updateSettings({
-                                        useRecommendedSettings: false,
-                                        temperature: rec.temperature,
-                                        topP: rec.topP,
-                                        repetitionPenalty: rec.repetitionPenalty,
-                                        maxNewTokens: rec.maxNewTokens,
-                                        reasoningEnabled: rec.reasoningEnabled,
-                                        boris2PromptMode: rec.promptMode,
-                                      });
-                                    }}
+                                    onClick={() => void updateSettings({ useRecommendedSettings: false })}
                                     className="shrink-0 font-sans font-medium text-[var(--accent)] hover:underline"
                                   >
                                     Customize
@@ -1143,7 +1231,7 @@ export function ChatWorkspace() {
                                 ) : (
                                   <button
                                     type="button"
-                                    onClick={() => void updateSettings({ useRecommendedSettings: true })}
+                                    onClick={() => void resetModelSettingsToRecommended(activeManifest.id)}
                                     className="shrink-0 font-sans font-medium text-[var(--accent)] hover:underline"
                                   >
                                     Reset HF
@@ -1152,7 +1240,7 @@ export function ChatWorkspace() {
                               </div>
                               {activeToolCount > 0 && !activeManifest.supportsChatML && (
                                 <p className="mt-1.5 border-t border-[var(--border-subtle)] pt-1.5 text-[11px] leading-snug text-[var(--text-secondary)]">
-                                  Tool-calling is tuned for ChatML (Boris-2-Think); base models ({activeManifest.shortName}) may omit tool tags.
+                                  Tool-calling is tuned for ChatML (Boris-2-Think); base models ({activeManifest.shortName}) use prompt wrappers and may omit tool tags.
                                 </p>
                               )}
                             </div>
@@ -1335,20 +1423,7 @@ export function ChatWorkspace() {
                 </div>
 
                 {/* Live Context Window Meter */}
-                <div
-                  title={`Prompt & active context: ${liveContextUsed} / ${liveContextWindow} tokens (${ctxPct}%)`}
-                  className="flex items-center gap-2 text-[11px] font-mono tabular-nums text-[var(--text-muted)]"
-                >
-                  <div className="h-1.5 w-16 overflow-hidden rounded bg-[var(--border-subtle)] sm:w-24">
-                    <div
-                      className={`h-full transition-all duration-150 ${ctxColor}`}
-                      style={{ width: `${ctxPct}%` }}
-                    />
-                  </div>
-                  <span>
-                    {liveContextUsed} / {liveContextWindow} tok
-                  </span>
-                </div>
+                <LiveContextMeter />
               </div>
 
               <form
@@ -1373,7 +1448,7 @@ export function ChatWorkspace() {
                   placeholder={
                     canSubmitPrompt
                       ? !activeManifest.supportsChatML &&
-                        settings.boris2PromptMode === 'completion'
+                        resolvedActive.boris2PromptMode === 'completion'
                         ? `Enter text for ${activeManifest.displayName} to continue…`
                         : `Message ${activeManifest.displayName}${compareManifest ? ` vs ${compareManifest.displayName}` : ''}…`
                       : `Download ${activeManifest.displayName} to start chatting…`

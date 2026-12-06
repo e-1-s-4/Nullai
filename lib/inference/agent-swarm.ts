@@ -316,6 +316,13 @@ export async function routeToolsForSwarm(
   if (tools.length === 0) return { mode: 'disabled', prob: null };
 
   const heur = heuristicToolNeedScore(prompt, tools);
+  const manifest = getModelManifest(modelId);
+  if (!manifest.supportsChatML) {
+    const mode =
+      heur >= TOOL_HIGH_THRESHOLD ? 'on' : heur <= TOOL_LOW_THRESHOLD ? 'off' : 'hybrid';
+    return { mode, prob: Number(heur.toFixed(4)) };
+  }
+
   try {
     const toolNames = tools.map((t) => t.name).join(', ');
     const q = `${TOOL_ROUTE_QUESTION} Available tools: ${toolNames}.`;
@@ -378,8 +385,7 @@ export async function runAgentSwarm(params: RunSwarmParams): Promise<AgentSwarmO
     MIN_AGENT_INSTANCES,
     Math.min(MAX_AGENT_INSTANCES, Math.round(params.agentCount || 4))
   );
-  const temp =
-    params.temperature <= 0 ? manifest.recommendedSettings.temperature : params.temperature;
+  const temp = Math.max(0, params.temperature);
   const timeBudgetMs = Math.max(15_000, params.timeBudgetMs ?? 120_000);
   const agentStates: Array<'queued' | 'running' | 'done' | 'error'> = Array.from(
     { length: n },
@@ -622,8 +628,7 @@ export async function runAgentSwarm(params: RunSwarmParams): Promise<AgentSwarmO
 
       const vis = extractVisibleAnswer(
         agentOut,
-        params.reasoningEnabled &&
-          (manifest.isReasoningModel || Boolean(manifest.supportsThinkingTokens))
+        params.reasoningEnabled && manifest.isReasoningModel
       );
       const valid = vis.complete && !agentLooped && vis.visible.trim().length > 0;
       instances.push({
@@ -723,9 +728,11 @@ export async function runAgentSwarm(params: RunSwarmParams): Promise<AgentSwarmO
   let probs: number[] = groups.map((g) => g.votes / Math.max(1, instances.length));
   let probFwd: number[] | undefined;
   let probRev: number[] | undefined;
-  let deciderName = `${manifest.displayName} (consensus)`;
+  let deciderName = temp <= 0
+    ? `${manifest.displayName} (greedy consensus)`
+    : `${manifest.displayName} (consensus)`;
 
-  if (groups.length > 1 && !params.isCancelled()) {
+  if (groups.length > 1 && manifest.supportsChatML && !params.isCancelled()) {
     try {
       const topGroups = groups.slice(0, Math.min(8, groups.length));
       const candidatesTexts = topGroups.map((g) => g.answer.slice(0, 600));

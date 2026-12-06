@@ -444,6 +444,9 @@ export function forwardStepCached(
   const scale = 1.0 / Math.sqrt(hd);
 
   const tokenId = ids[t];
+  if (!Number.isInteger(tokenId) || tokenId < 0 || tokenId >= cfg.vocabSize) {
+    throw new Error(`Token ID out of range (${tokenId}) for vocabSize ${cfg.vocabSize}`);
+  }
   const isBoundary =
     t === 0 || (cfg.eosResetsContext && ids[t - 1] === cfg.eosTokenId);
   if (isBoundary) {
@@ -618,6 +621,9 @@ export function forwardPrefillBatch(
   const hAll = new Float32Array(nTokens * H);
   for (let t = 0; t < nTokens; t++) {
     const tid = ids[t];
+    if (!Number.isInteger(tid) || tid < 0 || tid >= cfg.vocabSize) {
+      throw new Error(`Token ID out of range (${tid}) for vocabSize ${cfg.vocabSize}`);
+    }
     hAll.set(weights.embedTokens.subarray(tid * H, (tid + 1) * H), t * H);
   }
 
@@ -897,6 +903,9 @@ async function forwardPrefillBatchAsync(
   const hAll = new Float32Array(nTokens * H);
   for (let t = 0; t < nTokens; t++) {
     const tid = ids[t];
+    if (!Number.isInteger(tid) || tid < 0 || tid >= cfg.vocabSize) {
+      throw new Error(`Token ID out of range (${tid}) for vocabSize ${cfg.vocabSize}`);
+    }
     hAll.set(weights.embedTokens.subarray(tid * H, (tid + 1) * H), t * H);
   }
 

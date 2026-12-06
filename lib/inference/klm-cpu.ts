@@ -814,6 +814,9 @@ export function forwardKlmStepCached(
   const attnScale = 1.0 / Math.sqrt(hd);
 
   const tokenId = ids[t];
+  if (!Number.isInteger(tokenId) || tokenId < 0 || tokenId >= cfg.vocabSize) {
+    throw new Error(`Token ID out of range (${tokenId}) for vocabSize ${cfg.vocabSize}`);
+  }
   const isDocStart = t === 0 || (cfg.eosResetsContext && ids[t - 1] === cfg.eosTokenId);
   if (isDocStart) {
     cache.docStart = t;
@@ -1085,6 +1088,9 @@ export function forwardKlmPrefillBatch(
   // Slot 0: embeddings
   for (let t = 0; t < nTokens; t++) {
     const tid = ids[t];
+    if (!Number.isInteger(tid) || tid < 0 || tid >= cfg.vocabSize) {
+      throw new Error(`Token ID out of range (${tid}) for vocabSize ${cfg.vocabSize}`);
+    }
     allSrcValues.set(weights.embedTokens.subarray(tid * H, (tid + 1) * H), t * H);
     rmsnormUnweighted(allSrcValues, t * H, allSrcNormed, t * H, H, cfg.rmsNormEps);
   }
@@ -1491,6 +1497,9 @@ export async function forwardKlmPrefillBatchAsync(
 
   for (let t = 0; t < nTokens; t++) {
     const tid = ids[t];
+    if (!Number.isInteger(tid) || tid < 0 || tid >= cfg.vocabSize) {
+      throw new Error(`Token ID out of range (${tid}) for vocabSize ${cfg.vocabSize}`);
+    }
     allSrcValues.set(weights.embedTokens.subarray(tid * H, (tid + 1) * H), t * H);
     rmsnormUnweighted(allSrcValues, t * H, allSrcNormed, t * H, H, cfg.rmsNormEps);
   }

@@ -2,63 +2,68 @@
 
 ## 1. High-Level Topology
 ```
-Main Thread (React + Zustand + IndexedDB)
-  ├── components/ChatWorkspace.tsx     (UI, streaming display, abort/edit/branch)
-  ├── lib/chat/db.ts                   (IndexedDB schema v2, streaming->interrupted recovery)
+Main Thread (React 19 + Zustand + IndexedDB)
+  ├── components/ChatWorkspace.tsx     (Streaming chat UI, Compare, Swarm, Quick Tools, Continue)
+  ├── components/MessageItem.tsx       (Memoized tree node rendering, <think> drawer, branches, Continue)
+  ├── components/SettingsModal.tsx     (Per-model HF preset provenance, Local vs Network tools, storage wipe)
+  ├── lib/chat/db.ts                   (IndexedDB schema v3, non-destructive migrations, crash recovery)
   ├── lib/chat/tree.ts                 (Immutable branch tree, edit/regenerate siblings)
-  ├── lib/chat/prompt.ts               (Single-turn default + opt-in N-message multi-turn builder)
+  ├── lib/chat/prompt.ts               (ChatML, base Continuation / Q&A wrapper, buildContinuePrompt)
   ├── lib/chat/stream-parser.ts        (Incremental <think> / Final answer parser)
   ├── lib/chat/search.ts               (MiniSearch full-text index across titles, prompts, answers)
+  ├── lib/tools/*                      (Local Calculator/Clock + opt-in CORS Web/Weather + SSRF guard)
   └── lib/inference/client.ts          (Typed RPC wrapper over Dedicated Worker)
          │
          ▼ (postMessage / Transferable)
 Dedicated Web Worker (workers/inference.worker.ts)
   ├── navigator.locks ('null-ai-model-runtime-lock') -> multi-tab duplicate protection
-  ├── lib/inference/downloader.ts      (HTTP Range resume + hash-wasm streaming SHA-256)
+  ├── lib/inference/downloader.ts      (Strict HTTP 206 Range resume + hash-wasm SHA-256)
   ├── lib/inference/opfs-storage.ts    (OPFS random-access slice source)
-  ├── lib/inference/safetensors.ts     (Zero-overhead header parser + tensor slicing)
-  ├── lib/inference/tokenizer.ts       (ByteLevel BPE exact parity with HF AutoTokenizer)
-  ├── lib/inference/boris2-webgpu.ts   (Primary WebGPU F32 WGSL engine)
-  └── lib/inference/boris2-cpu.ts      (Fallback WASM SIMD F32 engine + batched GEMM)
+  ├── lib/inference/safetensors.ts     (Validated header parser + tensor slicing)
+  ├── lib/inference/tokenizer.ts       (ByteLevel BPE tokenizer for Boris-2 & KLM 1.6)
+  ├── lib/inference/boris2-webgpu.ts   (Boris-2 / Boris-2-Think WebGPU F32 WGSL engine)
+  ├── lib/inference/boris2-cpu.ts      (Boris-2 / Boris-2-Think WASM F32 SIMD engine)
+  ├── lib/inference/klm-webgpu.ts      (KLM 1.6 Hybrid GDN-2 + GQA + AttnRes WebGPU F32 engine)
+  └── lib/inference/klm-cpu.ts         (KLM 1.6 Hybrid GDN-2 + GQA + AttnRes WASM F32 engine)
 ```
 
-## 2. Model Manifest & Storage Layout
-- `lib/model/manifest.ts` defines `BORIS2_THINK_MANIFEST` as the single source of truth for:
-  - Repo (`opencerebral/Boris-2-Think`) & pinned commit (`4342d623a1c00fa62fbe86ced96cf384c2b4c876`)
-  - Exact byte lengths and SHA-256 hashes for all 5 model files (`580,996,179` bytes total)
-  - ChatML template (`<|im_start|>system/user/assistant`), stop strings (`["<|im_end|>"]`), `eosTokenId: 0`, and context length (`2048`)
-- Files are downloaded into OPFS under `null-ai/models/boris-2-think/<commit>/`:
-  - Partial chunks write to `<filename>.part` with HTTP `Range: bytes=<offset>-` resume.
-  - Every completed file is hashed via streaming `hash-wasm` SHA-256 and only atomically finalized (and recorded in `manifest-verified.json`) once hashes and sizes match.
-  - Note: Firefox Private Browsing disables OPFS; Null AI detects this capability before download and shows an explanatory warning.
+## 2. Model Manifests & OPFS Layout (`lib/model/manifest.ts`)
+- `MODEL_MANIFESTS` pins exactly three Apache-2.0 models:
+  - `boris-2-think`: `opencerebral/Boris-2-Think` (`4342d623a1c00fa62fbe86ced96cf384c2b4c876`, `580,996,179` B)
+  - `boris-2`: `opencerebral/Boris-2` (`118661fe24f6234eaaad7b71324cfb146de46764`, `580,995,964` B)
+  - `klm-1.6`: `MinimaLabs/KLM-1.6` (`8fabc98abe194f7450cf19ed743caa7e85a4e5b0`, `396,370,780` B)
+- Each manifest encodes `architecture`, `recommendedSettings` (with per-field `provenance`: `generation_config | model_card | app_default`), `limitations`, `isReasoningModel`, `supportsChatML`, `suppressedTokenIds`, and exact byte lengths + SHA-256 digests for all 5 HF files (`model.safetensors`, `tokenizer.json`, `config.json`, `tokenizer_config.json`, `generation_config.json`).
+- Files are stored in OPFS under `null-ai/models/<modelId>/<commit>/`:
+  - Downloads write to `<filename>.part` with HTTP `Range: bytes=<offset>-` and strict `206 Content-Range` offset validation before resuming.
+  - Completed files are hashed via streaming `hash-wasm` SHA-256 and recorded in `manifest-verified.json` (lazily invalidated on size/digest mismatch before inference load).
 
 ## 3. Inference Backends & KV Cache
-- **WebGPU Primary (`boris2-webgpu.ts`):**
-  - Pure F32 storage & accumulation for reference parity.
-  - All Boris-2-Think tensors are `<= 64 MiB` (`embed_tokens.weight` = `67,108,864` bytes), fitting under default 128 MiB `maxStorageBufferBindingSize` without splitting.
-  - Per-layer `qkvHist` (2-slot raw QKV ring buffer) maintains exact `canon` 3-tap causal conv state across KV-cached steps while respecting `eos_resets_context` document boundaries.
-  - Greedy argmax runs on-GPU (2-stage reduction) reading back only 4 bytes per step.
-- **WASM/CPU Fallback (`boris2-cpu.ts` + `wasm-gemv.ts`):**
-  - Emits a self-contained WebAssembly module using `f32x4` SIMD instructions (`gemv_f32`, L2-tiled 2-row × 4-token `gemm_f32` for batched prefill, and `argmax_f32`), with automatic scalar WebAssembly 1.0 fallback when SIMD is unavailable.
-  - Reads `int64` N-gram keys as `BigInt64Array` for exact 45-bit trigram binary search (`computeNgramResidual`).
+- **Boris-2 / Boris-2-Think (`boris2-webgpu.ts` / `boris2-cpu.ts`):**
+  - 31 dense layers, `H=512`, `head_dim=64`, `canon` 3-tap causal QKV depthwise conv (2-slot `qkvHist` ring buffer per layer), and `Boris2NGram` sorted `int64` bigram/trigram lookup before layer 2.
+  - Greedy argmax uses `argmaxLogits` (`NaN`/`Infinity` safe) on CPU/fallback and a 2-stage GPU reduction on WebGPU.
+- **KLM 1.6 (`klm-webgpu.ts` / `klm-cpu.ts`):**
+  - 24 hybrid layers (`18` Gated DeltaNet-2 linear recurrent layers with 4-tap conv1d state + `4 x 128 x 128` delta memory `S`, plus `6` GQA attention layers at `(l % 4 === 3)` with 8 Q / 4 KV heads).
+  - Attention Residuals (`AttnRes`) across layers, `4160` vocab (`[0, 1]` and `[4100..4159]` masked via `suppressedTokenIds`), and bigram/trigram memory.
+  - On-GPU buffers and `mapAsync` reads are guarded by `unloading` flags and `try/finally` unmap cleanup.
+- **WASM SIMD Kernels (`lib/inference/wasm-gemv.ts`):**
+  - Emits WebAssembly `f32x4` SIMD `gemv_f32`, batched `gemm_f32`, attention dot/accumulate helpers, and `argmax_f32`, with scalar WASM 1.0 fallback.
 
-## 4. IndexedDB Conversation Tree & Crash Recovery
-- `conversations` store: metadata, `activeNodeId`, `pinned`, `branchSelections: Record<parentKey, childId>`.
-- `nodes` store: immutable tree nodes (`id`, `parentId`, `role`, `rawContent`, `thinking`, `answer`, `status`, `metadata`).
-- Editing a user message or regenerating an assistant response appends a new sibling node and updates `branchSelections[parentKey]` + `activeNodeId`, preserving every prior branch losslessly.
-- On boot (`loadAllConversationsAndNodes`), any node left in `status === 'streaming'` (e.g., tab closed mid-generation) is automatically transitioned to `'interrupted'` and persisted.
+## 4. IndexedDB Schema v3, Branching & Crash Recovery (`lib/chat/db.ts`)
+- `conversations` store: metadata, `activeNodeId`, `pinned`, `branchSelections`.
+- `nodes` store: immutable tree nodes including optional `toolSteps`, `agentSwarm`, `compareBranches`, and `generationParams`.
+- `settings` store (`DB_VERSION = 3`): stores user preferences alongside `modelConfigs` keyed by `ModelId` (`Record<ModelId, Partial<PerModelSettings>>`) so switching between `Boris-2-Think`, `Boris-2`, and `KLM 1.6` preserves custom overrides separately from each model's HF defaults.
+- Non-destructive `v1 -> v2 -> v3` migration upgrades existing user conversations, nodes, and legacy flat settings cleanly without data loss.
+- Boot-time recovery marks any `status === 'streaming'` node as `'interrupted'`, enabling one-click **Continue** resumption (`buildContinuePrompt`).
 
 ## 5. Offline PWA & Service Worker (`public/sw.js`)
-- Precaches static HTML shell, assets, icons, and diagnostics reference fixtures (`null-ai-shell-v1`), **never** precaching or intercepting cross-origin Hugging Face weight downloads or `Range` requests.
-- Network-first for navigation (with offline cached shell fallback); cache-first for static immutable assets (`_next/static/*`, fonts, icons).
-- When a new Service Worker is waiting (`registration.waiting`), `ThemeProvider` / `useAppStore` surfaces a one-click **Update available — Reload** banner sending `SKIP_WAITING` and reloading cleanly.
+- Cache name `null-ai-shell-v8` precaches `/`, `/diagnostics/`, `/about/`, `/404.html`, `/manifest.json`, icons, and `/fixtures/*` relative to `self.location.pathname` base path (`/` or `/Nullai/`).
+- Never intercepts cross-origin requests (Hugging Face weights or opt-in tool APIs) or HTTP `Range` requests.
+- Offline navigation falls back across exact URL, trailing-slash route variant, and app root `/`.
 
 ## 6. Static Deployment Guide
-Build the static bundle with:
 ```bash
-npm run build
+npm run build           # Root deployment -> ./out
+npm run build:gh-pages  # GitHub Pages (/Nullai base path) -> ./out
+npm start               # Local verification via scripts/serve-static.mjs
 ```
-This exports static files to `out/`. Deploy `out/` to any static host:
-- **Cloudflare Pages:** Build command `npm run build`, output directory `out`. `public/_headers` is copied automatically to `out/_headers` and enforces CSP and `application/wasm` MIME type.
-- **Netlify:** Publish directory `out`; `_headers` works natively.
-- **GitHub Pages:** Upload `out/` (note: GitHub Pages ignores `_headers`, so serve behind Cloudflare or configure equivalent edge headers if strict CSP enforcement is required; `.wasm` and `.js` MIME types work natively on GitHub Pages).
+Deploy `./out` to Cloudflare Pages, Netlify (`public/_headers` enforces strict CSP and `application/wasm`), or GitHub Pages via `.github/workflows/static.yml` (Node 22 + `npm ci` + `npm run lint` + `npx tsc --noEmit` + `npm test` + `npm run build`).

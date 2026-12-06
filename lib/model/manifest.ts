@@ -66,6 +66,19 @@ export interface KlmArchitectureConfig {
 
 export type ModelArchitectureConfig = Boris2ArchitectureConfig | KlmArchitectureConfig;
 
+export type SettingProvenance = 'generation_config' | 'model_card' | 'app_default';
+
+export interface RecommendedSettingsProvenance {
+  temperature: SettingProvenance;
+  topP: SettingProvenance;
+  repetitionPenalty: SettingProvenance;
+  maxNewTokens: SettingProvenance;
+  promptMode: SettingProvenance;
+  reasoningEnabled: SettingProvenance;
+  suppressedTokenIds: SettingProvenance;
+  stopStrings: SettingProvenance;
+}
+
 export interface RecommendedGenerationSettings {
   temperature: number;
   topP: number;
@@ -75,6 +88,7 @@ export interface RecommendedGenerationSettings {
   promptMode: 'qa' | 'completion';
   doSample: boolean;
   notes: string;
+  provenance: RecommendedSettingsProvenance;
 }
 
 export interface ModelManifest {
@@ -83,6 +97,7 @@ export interface ModelManifest {
   shortName: string;
   paramLabel: string;
   description: string;
+  limitations: string[];
   isReasoningModel: boolean;
   supportsChatML: boolean;
   supportsThinkingTokens?: boolean;
@@ -222,6 +237,10 @@ export const BORIS2_THINK_MANIFEST: ModelManifest = {
   shortName: 'Boris-2-Think',
   paramLabel: '144M · Thinking',
   description: 'ChatML instruct & step-by-step reasoning model (<think>…</think>).',
+  limitations: [
+    '144M-parameter local model with a 2,048-token context window; long multi-turn history or large tool outputs can drop older messages.',
+    'Trained for ChatML reasoning; factual accuracy on live or obscure topics requires optional tools.',
+  ],
   isReasoningModel: true,
   supportsChatML: true,
   supportsThinkingTokens: true,
@@ -240,6 +259,16 @@ export const BORIS2_THINK_MANIFEST: ModelManifest = {
     promptMode: 'qa',
     doSample: true,
     notes: 'HF generation_config.json: sample at temp 0.7, top_p 0.9, rep_penalty 1.1, max 512 with ChatML <think> reasoning.',
+    provenance: {
+      temperature: 'generation_config',
+      topP: 'generation_config',
+      repetitionPenalty: 'generation_config',
+      maxNewTokens: 'generation_config',
+      promptMode: 'model_card',
+      reasoningEnabled: 'model_card',
+      suppressedTokenIds: 'app_default',
+      stopStrings: 'model_card',
+    },
   },
   stopStrings: ['<|im_end|>'],
   eosToken: '<|endoftext|>',
@@ -312,7 +341,11 @@ export const BORIS2_MANIFEST: ModelManifest = {
   displayName: 'Boris-2',
   shortName: 'Boris-2',
   paramLabel: '144M · Base',
-  description: 'Foundation pretrained language model for Q&A, completion, and comparison.',
+  description: 'Foundation pretrained base model for text continuation, Q&A framing, and comparison.',
+  limitations: [
+    'Base continuation model without instruction or chat alignment; native mode is raw text completion.',
+    'Not trained for <think> reasoning or JSON <tool_call> schemas; Q&A framing and tool use are app-side wrappers.',
+  ],
   isReasoningModel: false,
   supportsChatML: false,
   supportsThinkingTokens: false,
@@ -328,9 +361,19 @@ export const BORIS2_MANIFEST: ModelManifest = {
     repetitionPenalty: 1.0,
     maxNewTokens: 128,
     reasoningEnabled: false,
-    promptMode: 'qa',
+    promptMode: 'completion',
     doSample: true,
-    notes: 'HF generation_config.json: base continuation model (sample temp 0.8, top_p 0.95, max 128; avoid greedy temp 0).',
+    notes: 'HF generation_config.json: base continuation model (temp 0.8, top_p 0.95, max 128; avoid greedy temp 0). Q&A wrapper is an optional app preset.',
+    provenance: {
+      temperature: 'generation_config',
+      topP: 'generation_config',
+      repetitionPenalty: 'app_default',
+      maxNewTokens: 'generation_config',
+      promptMode: 'model_card',
+      reasoningEnabled: 'model_card',
+      suppressedTokenIds: 'app_default',
+      stopStrings: 'generation_config',
+    },
   },
   stopStrings: ['<|endoftext|>', '<|im_end|>'],
   eosToken: '<|endoftext|>',
@@ -410,10 +453,14 @@ export const KLM_1_6_MANIFEST: ModelManifest = {
   shortName: 'KLM 1.6',
   paramLabel: '99M · Hybrid',
   description:
-    'Hybrid Gated DeltaNet-2 + GQA foundation model with AttnRes and bigram/trigram memory.',
+    'Hybrid Gated DeltaNet-2 + GQA base continuation model with AttnRes and bigram/trigram memory.',
+  limitations: [
+    'Base text-continuation model (not instruction- or chat-tuned); ChatML/<think> tokens exist in the tokenizer only for future fine-tunes.',
+    '99M parameters and 2,048-token context window; Q&A framing and tool calling are experimental app-side wrappers.',
+  ],
   isReasoningModel: false,
   supportsChatML: false,
-  supportsThinkingTokens: true,
+  supportsThinkingTokens: false,
   repo: KLM_1_6_REPO,
   commit: KLM_1_6_COMMIT,
   license: 'Apache-2.0',
@@ -426,9 +473,19 @@ export const KLM_1_6_MANIFEST: ModelManifest = {
     repetitionPenalty: 1.0,
     maxNewTokens: 200,
     reasoningEnabled: false,
-    promptMode: 'qa',
+    promptMode: 'completion',
     doSample: true,
-    notes: 'HF generation_config.json: hybrid GDN-2 + GQA base model (sample temp 0.7, top_p 0.9, max 200; padded tokens suppressed).',
+    notes: 'HF generation_config.json: hybrid GDN-2 + GQA base model (temp 0.7, top_p 0.9, max 200, padded tokens suppressed). App also suppresses <pad>/<bos> [0, 1].',
+    provenance: {
+      temperature: 'generation_config',
+      topP: 'generation_config',
+      repetitionPenalty: 'app_default',
+      maxNewTokens: 'generation_config',
+      promptMode: 'model_card',
+      reasoningEnabled: 'model_card',
+      suppressedTokenIds: 'app_default',
+      stopStrings: 'generation_config',
+    },
   },
   stopStrings: ['<eos>', '<|im_end|>'],
   suppressedTokenIds: KLM_SUPPRESSED_TOKEN_IDS,

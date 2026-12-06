@@ -1,38 +1,49 @@
 # Null AI — Architectural & Engineering Decisions
 
 ## D-001: Keep Next.js 15 App Router with Static Export (`output: 'export'`)
-- **Context**: The workspace scaffold is pre-configured with Next.js 15.4.9, React 19, Tailwind CSS v4, TypeScript 5.9, and `eslint-config-next`, while the brief lists Vite as the default stack.
-- **Decision**: Retain Next.js 15 App Router configured with `output: 'export'` (pure static HTML/JS/CSS export in `out/`, zero server runtime, zero API routes) instead of tearing out the scaffold to install Vite.
-- **Rationale**: Keeps the container's build, lint, dev server, and verification pipeline intact with zero friction while meeting every static-deployment requirement (Cloudflare Pages, Netlify, GitHub Pages, offline PWA, no backend).
+- **Context**: The application is built with Next.js 15.4.9, React 19, Tailwind CSS v4, TypeScript 5.9, and `eslint-config-next`.
+- **Decision**: Retain Next.js 15 App Router configured with `output: 'export'` and `trailingSlash: true` (pure static HTML/JS/CSS export in `out/`, zero server runtime, zero API routes), supporting optional `NEXT_PUBLIC_BASE_PATH` (`/Nullai` for GitHub Pages via `GITHUB_PAGES=true`).
+- **Rationale**: Produces deterministic static artifacts suitable for GitHub Pages, Cloudflare Pages, and Netlify while preserving offline PWA routing (`/`, `/diagnostics/`, `/about/`).
 - **Status**: Active.
 
-## D-002: Custom F32 WebGPU (WGSL) + WASM/CPU Inference Runtime
-- **Context**: `opencerebral/Boris-2-Think` (`model_type: "boris2"`) uses a 3-tap causal `canon` depthwise convolution over fused QKV and a `Boris2NGram` exact sorted `int64` bigram/trigram lookup table injected before block 2. Neither Transformers.js, ONNX Runtime Web GenAI, nor WebLLM supports these operators, and only `model.safetensors` is published on Hugging Face.
-- **Decision**: Implement a custom dual-backend F32 runtime reading `model.safetensors` directly from OPFS:
-  1. Primary: WebGPU compute shader engine (`WGSL`) with KV cache and 2-token `canon` ring buffer.
-  2. Fallback: Bundled WebAssembly F32 matrix-vector kernel + TypeScript orchestration with KV cache.
-- **Rationale**: Preserves exact F32 parity with the Python reference, streams directly from pinned Hugging Face LFS files without third-party repackaging, and keeps every tensor under 64 MiB (fitting within WebGPU's 128 MiB default `maxStorageBufferBindingSize`).
-- **Status**: Active (detailed in `docs/INFERENCE.md`).
+## D-002: Custom F32 WebGPU (WGSL) + WASM SIMD CPU Runtimes
+- **Context**: All three supported models require custom operators not natively covered by off-the-shelf browser LLM runtimes: `Boris-2` / `Boris-2-Think` use 3-tap causal `canon` depthwise QKV conv and `Boris2NGram` `int64` `searchsorted` tables; `KLM 1.6` uses 24-layer hybrid Gated DeltaNet-2 + GQA + AttnRes + bigram/trigram memory.
+- **Decision**: Implement dedicated F32 WebGPU (`WGSL`) and WASM `f32x4` SIMD CPU runtimes (`boris2-webgpu.ts`, `boris2-cpu.ts`, `klm-webgpu.ts`, `klm-cpu.ts`) reading `model.safetensors` directly from OPFS.
+- **Rationale**: Preserves exact F32 parity with PyTorch, streams directly from pinned Hugging Face commits without third-party weight conversion, and fits within default WebGPU buffer limits (`maxStorageBufferBindingSize`).
+- **Status**: Active.
 
 ## D-003: Single-Threaded WASM + WebGPU Without Requiring COOP/COEP Headers
-- **Context**: Cross-Origin-Embedder-Policy (`require-corp`) enables `SharedArrayBuffer` for multi-threaded WASM, but Hugging Face CDN redirects (`*.cdn.hf.co`) may not send `Cross-Origin-Resource-Policy: cross-origin`, and GitHub Pages cannot set custom HTTP headers.
-- **Decision**: Avoid requiring `COOP/COEP` headers; run WebGPU (which does not need `SharedArrayBuffer`) and single-threaded WASM inside a dedicated Web Worker. Document optional COOP/COEP headers for static hosts in `docs/ARCHITECTURE.md`.
-- **Rationale**: Ensures reliable model downloads from Hugging Face CDN and full compatibility across Cloudflare Pages, Netlify, and GitHub Pages.
+- **Context**: Enabling `SharedArrayBuffer` requires `COOP/COEP`, which breaks cross-origin Hugging Face CDN range downloads lacking `CORP: cross-origin` and cannot be configured on GitHub Pages.
+- **Decision**: Run WebGPU and single-threaded WASM SIMD (`shared=false`) inside a dedicated Web Worker without requiring `COOP/COEP`.
+- **Rationale**: Ensures reliable resumable model downloads from Hugging Face CDN and full compatibility across GitHub Pages, Netlify, and Cloudflare Pages.
 - **Status**: Active.
 
 ## D-004: Template Injection Mitigation Strategy
-- **Context**: `Boris-2-Think` uses plain-text ChatML markers (`<|im_start|>`, `<|im_end|>`) tokenized as ordinary subwords (`add_special_tokens` has only `<|endoftext|>` at ID 0). User text containing `<|im_start|>` or `<|im_end|>` could prematurely terminate a turn or inject fake assistant/system turns.
-- **Decision**: Neutralize `<|im_start|>`, `<|im_end|>`, and `<|endoftext|>` inside user-provided text (and replayed prior assistant turns) by inserting a zero-width joiner / breaking the literal marker into `<|\u200Bim_start|>` / `<|\u200Bim_end|>` / `<|\u200Bendoftext|>` before applying the ChatML template.
-- **Rationale**: Prevents structural role-injection and premature stop-string triggers while preserving human-readable intent in the UI.
+- **Context**: `Boris-2-Think` parses ChatML delimiters (`<|im_start|>`, `<|im_end|>`, `<|endoftext|>`), and base models also respect `<|im_end|>` / `<eos>` stop strings. User text containing delimiter strings could spoof turns or terminate generation prematurely.
+- **Decision**: Neutralize `<|im_start|>`, `<|im_end|>`, `<|endoftext|>`, and `<eos>` markers inside user-supplied text and replayed history using a zero-width joiner break (`<|\u200B...>`) in `lib/chat/prompt.ts`.
+- **Rationale**: Prevents structural role-injection and false stop triggers while keeping text visually legible.
 - **Status**: Active.
 
-## D-005: Prior Assistant Turn Replay Format in Experimental Multi-Turn
-- **Context**: Section 9 specifies replaying prior assistant turns in experimental multi-turn as `<think>\n</think>\n\nFinal answer: {answer}` by default unless Python reference testing shows final-answer-only is strictly better.
-- **Decision**: Follow the specified `<think>\n</think>\n\nFinal answer: {answer}` replay format, verified against the Python reference in `scripts/generate-reference.py` / `docs/INFERENCE.md`.
-- **Status**: Active (verified against Python FP32 reference in `docs/INFERENCE.md`).
+## D-005: Separate Reasoning Capability vs Base Model Prompting
+- **Context**: Only `opencerebral/Boris-2-Think` is a ChatML reasoning model; `opencerebral/Boris-2` and `MinimaLabs/KLM-1.6` are pretrained base continuation models. Early iterations injected synthetic `<think>` chains or Q&A defaults globally and allowed enabling `<think>` on base models.
+- **Decision**: Default base models to HF `promptMode: 'completion'` (raw continuation), keep Q&A wrapping opt-in, clamp `reasoningEnabled = false` whenever `!manifest.isReasoningModel`, never inject synthetic `"Assistant: Let me think step by step."` text, and skip ChatML-dependent LLM Swarm router/judge calls for non-ChatML models.
+- **Rationale**: Aligns browser output with each model's actual training distribution and Hugging Face `generation_config.json`, while making app-side wrappers (`Q&A`, `Continue`, `Local Tools`) explicit to the user.
+- **Status**: Active.
 
-## D-006: Client-Side Incremental SHA-256 Verification
-- **Context**: Web Crypto `crypto.subtle.digest` buffers the entire payload in memory, which would force 578.67 MB into the JS heap.
-- **Decision**: Use `hash-wasm` (`createSHA256()`) inside the download worker to incrementally hash streamed chunks as they are written to OPFS `FileSystemSyncAccessHandle`.
-- **Rationale**: Constant low memory footprint during download and strict atomic verification against pinned SHA-256 digests before marking a model file complete.
+## D-006: Per-Model Settings Inheritance & IndexedDB v3 Migration
+- **Context**: Flat global generation settings caused one model's temperature, `maxNewTokens`, or `promptMode` (e.g., `Boris-2-Think` `max=512`, `temp=0.7`) to leak onto other models (`Boris-2` `max=128`, `temp=0.8`; `KLM 1.6` `max=200`).
+- **Decision**: Bump IndexedDB to `DB_VERSION = 3` (`lib/chat/db.ts`), store per-model overrides in `settings.modelConfigs[modelId]`, migrate `v1/v2` records cleanly, track setting provenance (`generation_config | model_card | app_default`), and provide one-click reset to each model's HF preset.
+- **Rationale**: Preserves user data across upgrades while guaranteeing accurate HF defaults per model.
+- **Status**: Active.
+
+## D-007: Privacy-Preserving Default for Local vs Network Tools
+- **Context**: Null AI promises local-first privacy (`Your AI. Your device. Your data.`). Enabling web/weather APIs by default could issue unexpected outbound requests from model-triggered `<tool_call>` tags.
+- **Decision**: Enable offline-only tools (`Calculator`, `Clock / timezone`) locally without network requests, keep all network-dependent tools (`Web search`, `Read web pages`, `Weather forecast`) **OFF by default** behind explicit Settings toggles + SSRF URL validation (`lib/tools/ssrf-guard.ts`), and avoid any server-side proxy routes.
+- **Rationale**: Guarantees zero silent network traffic after model download while transparently documenting browser-direct CORS behavior for opt-in web tools.
+- **Status**: Active.
+
+## D-008: Client-Side Incremental SHA-256 & Strict HTTP 206 Resume
+- **Context**: `crypto.subtle.digest` buffers full 396–578 MB payloads in JS memory, and naive `Range` resume can corrupt files if a server ignores `Range` with HTTP `200` or returns a misaligned `Content-Range`.
+- **Decision**: Stream into OPFS `FileSystemSyncAccessHandle`, hash incrementally via `hash-wasm`, enforce strict `parseContentRange` checks on HTTP `206` resumes (restarting on `200` or mismatched offsets), and lazily invalidate stale verification markers before load (`lib/inference/downloader.ts`).
+- **Rationale**: Constant low memory footprint and zero silent weight corruption on interrupted/resumed downloads.
 - **Status**: Active.

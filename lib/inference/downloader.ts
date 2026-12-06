@@ -15,6 +15,30 @@ import type { LoadProgress } from './types';
 const CHUNK_HASH_BYTES = 4 * 1024 * 1024;
 const MAX_RETRIES = 4;
 
+export interface ParsedContentRange {
+  start: number;
+  end: number;
+  total: number | null;
+}
+
+export function parseContentRange(headerValue: string | null): ParsedContentRange | null {
+  if (!headerValue) return null;
+  const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(headerValue.trim());
+  if (!match) return null;
+  const start = Number(match[1]);
+  const end = Number(match[2]);
+  const total = match[3] === '*' ? null : Number(match[3]);
+  if (
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(end) ||
+    end < start ||
+    (total !== null && (!Number.isSafeInteger(total) || total <= end))
+  ) {
+    return null;
+  }
+  return { start, end, total };
+}
+
 async function hashOpfsFile(
   handle: FileSystemSyncAccessHandle,
   signal: AbortSignal
@@ -70,8 +94,9 @@ async function downloadSingleFileWithResume(
   baseCompletedBytes: number,
   totalManifestBytes: number,
   onProgress: (p: LoadProgress) => void,
-  signal: AbortSignal
-): Promise<void> {
+  signal: AbortSignal,
+  onWillModifyCache?: () => Promise<void>
+): Promise<boolean> {
   try {
     const existingFh = await dir.getFileHandle(spec.path, { create: false });
     const access = await existingFh.createSyncAccessHandle();
@@ -86,16 +111,20 @@ async function downloadSingleFileWithResume(
         });
         const digest = await hashOpfsFile(access, signal);
         if (digest === spec.sha256) {
-          return;
+          return false;
         }
       }
     } finally {
       access.close();
     }
+    await onWillModifyCache?.();
     await dir.removeEntry(spec.path);
-  } catch {
+  } catch (err) {
+    if (signal.aborted) throw err;
     // Does not exist yet
   }
+
+  await onWillModifyCache?.();
 
   const partialName = `${spec.path}.partial`;
   const partialFh = await dir.getFileHandle(partialName, { create: true });
@@ -153,6 +182,28 @@ async function downloadSingleFileWithResume(
           access.flush();
           downloaded = 0;
           lastSampleBytes = 0;
+        } else if (resp.status === 206) {
+          const parsedRange = parseContentRange(resp.headers.get('content-range'));
+          if (
+            !parsedRange ||
+            (parsedRange.total !== null && parsedRange.total !== spec.sizeBytes) ||
+            (parsedRange.start !== downloaded && parsedRange.start !== 0)
+          ) {
+            await resp.body?.cancel().catch(() => {});
+            access.truncate(0);
+            access.flush();
+            downloaded = 0;
+            lastSampleBytes = 0;
+            throw new Error(
+              `Invalid or unexpected Content-Range header (${resp.headers.get('content-range') ?? 'missing'}) for ${spec.path}`
+            );
+          }
+          if (parsedRange.start === 0 && downloaded > 0) {
+            access.truncate(0);
+            access.flush();
+            downloaded = 0;
+            lastSampleBytes = 0;
+          }
         }
 
         const reader = resp.body?.getReader();
@@ -304,6 +355,7 @@ async function downloadSingleFileWithResume(
     }
     await dir.removeEntry(partialName);
   }
+  return true;
 }
 
 export async function ensureModelDownloadedAndVerified(
@@ -318,23 +370,31 @@ export async function ensureModelDownloadedAndVerified(
   const totalBytes = manifest.totalDownloadBytes;
   let completedBytes = 0;
   const verifiedFiles: VerifiedStateRecord['files'] = {};
+  let invalidatedMarker = false;
+  let modifiedAnyFile = false;
 
-  try {
-    await dir.removeEntry('manifest-verified.json');
-  } catch {
-    // ignore
-  }
+  const invalidateVerifiedMarker = async () => {
+    if (invalidatedMarker) return;
+    invalidatedMarker = true;
+    try {
+      await dir.removeEntry('manifest-verified.json');
+    } catch {
+      // ignore if not present
+    }
+  };
 
   for (const spec of manifest.files) {
-    await downloadSingleFileWithResume(
+    const changed = await downloadSingleFileWithResume(
       dir,
       manifest.displayName,
       spec,
       completedBytes,
       totalBytes,
       onProgress,
-      signal
+      signal,
+      invalidateVerifiedMarker
     );
+    if (changed) modifiedAnyFile = true;
     completedBytes += spec.sizeBytes;
     verifiedFiles[spec.path] = {
       sizeBytes: spec.sizeBytes,
@@ -342,20 +402,41 @@ export async function ensureModelDownloadedAndVerified(
     };
   }
 
-  const record: VerifiedStateRecord = {
-    repo: manifest.repo,
-    commit: manifest.commit,
-    verifiedAt: Date.now(),
-    files: verifiedFiles,
-  };
-  const fh = await dir.getFileHandle('manifest-verified.json', { create: true });
-  const access = await fh.createSyncAccessHandle();
-  try {
-    const bytes = new TextEncoder().encode(JSON.stringify(record, null, 2));
-    access.truncate(0);
-    access.write(bytes, { at: 0 });
-    access.flush();
-  } finally {
-    access.close();
+  let hasCurrentMarker = false;
+  if (!modifiedAnyFile) {
+    try {
+      const existingMarker = await dir.getFileHandle('manifest-verified.json', { create: false });
+      const file = await existingMarker.getFile();
+      const parsed = JSON.parse(await file.text()) as VerifiedStateRecord;
+      hasCurrentMarker =
+        parsed.repo === manifest.repo &&
+        parsed.commit === manifest.commit &&
+        manifest.files.every(
+          (f) =>
+            parsed.files?.[f.path]?.sizeBytes === f.sizeBytes &&
+            parsed.files?.[f.path]?.sha256 === f.sha256
+        );
+    } catch {
+      hasCurrentMarker = false;
+    }
+  }
+
+  if (modifiedAnyFile || !hasCurrentMarker) {
+    const record: VerifiedStateRecord = {
+      repo: manifest.repo,
+      commit: manifest.commit,
+      verifiedAt: Date.now(),
+      files: verifiedFiles,
+    };
+    const fh = await dir.getFileHandle('manifest-verified.json', { create: true });
+    const access = await fh.createSyncAccessHandle();
+    try {
+      const bytes = new TextEncoder().encode(JSON.stringify(record, null, 2));
+      access.truncate(0);
+      access.write(bytes, { at: 0 });
+      access.flush();
+    } finally {
+      access.close();
+    }
   }
 }

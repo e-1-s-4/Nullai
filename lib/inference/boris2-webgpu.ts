@@ -18,7 +18,7 @@ import {
 import type { SafetensorsFile } from './safetensors';
 import { Boris2Tokenizer } from './tokenizer';
 import { StopStringMatcher } from './stop-matcher';
-import { applySuppressedTokensInPlace, sampleFromLogits } from './sampling';
+import { applySuppressedTokensInPlace, argmaxLogits, sampleFromLogits } from './sampling';
 import type {
   AdapterDetails,
   EngineStatus,
@@ -1025,6 +1025,9 @@ export class Boris2WebGpuEngine implements InferenceEngine {
     const qkvDim = qd + 2 * kd;
     const inter = cfg.intermediateSize;
     const tokenId = ids[t];
+    if (!Number.isInteger(tokenId) || tokenId < 0 || tokenId >= cfg.vocabSize) {
+      throw new Error(`Token ID out of range (${tokenId}) for vocabSize ${cfg.vocabSize}`);
+    }
     const pos = t - docStart;
 
     // Upload embedding vector (2 KB), step uniforms (48 B), and optional N-gram residual (2 KB)
@@ -1081,36 +1084,58 @@ export class Boris2WebGpuEngine implements InferenceEngine {
 
   public async readArgmaxTokenId(): Promise<number> {
     const dev = this.device;
-    if (!dev || !this.bgArgmax1 || !this.bgArgmax2 || !this.argmaxOutBuf || !this.argmaxReadBuf) {
+    const readBuf = this.argmaxReadBuf;
+    if (this.unloading || !dev || !this.bgArgmax1 || !this.bgArgmax2 || !this.argmaxOutBuf || !readBuf) {
       throw new Error('WebGPU engine not loaded');
     }
     const enc = dev.createCommandEncoder();
     this.encodeOp(enc, this.pArgmax1, this.bgArgmax1, 128);
     this.encodeOp(enc, this.pArgmax2, this.bgArgmax2, 1);
-    enc.copyBufferToBuffer(this.argmaxOutBuf, 0, this.argmaxReadBuf, 0, 4);
+    enc.copyBufferToBuffer(this.argmaxOutBuf, 0, readBuf, 0, 4);
     dev.queue.submit([enc.finish()]);
 
-    await this.argmaxReadBuf.mapAsync(GPUMapMode.READ);
-    const val = new Uint32Array(this.argmaxReadBuf.getMappedRange())[0];
-    this.argmaxReadBuf.unmap();
-    return val;
+    await readBuf.mapAsync(GPUMapMode.READ);
+    try {
+      if (this.unloading || this.argmaxReadBuf !== readBuf) {
+        throw new Error('WebGPU engine unloaded during readback');
+      }
+      const val = new Uint32Array(readBuf.getMappedRange())[0];
+      return val;
+    } finally {
+      try {
+        readBuf.unmap();
+      } catch {
+        // Buffer may have been destroyed during unload
+      }
+    }
   }
 
   public async readLastLogits(): Promise<Float32Array> {
     const dev = this.device;
-    if (!dev || !this.logitsBuf || !this.logitsReadBuf) {
+    const readBuf = this.logitsReadBuf;
+    if (this.unloading || !dev || !this.logitsBuf || !readBuf) {
       throw new Error('WebGPU engine not loaded');
     }
     const bytes = this.cfg.vocabSize * 4;
     const enc = dev.createCommandEncoder();
-    enc.copyBufferToBuffer(this.logitsBuf, 0, this.logitsReadBuf, 0, bytes);
+    enc.copyBufferToBuffer(this.logitsBuf, 0, readBuf, 0, bytes);
     dev.queue.submit([enc.finish()]);
 
-    await this.logitsReadBuf.mapAsync(GPUMapMode.READ);
-    const out = new Float32Array(this.cfg.vocabSize);
-    out.set(new Float32Array(this.logitsReadBuf.getMappedRange()));
-    this.logitsReadBuf.unmap();
-    return out;
+    await readBuf.mapAsync(GPUMapMode.READ);
+    try {
+      if (this.unloading || this.logitsReadBuf !== readBuf) {
+        throw new Error('WebGPU engine unloaded during readback');
+      }
+      const out = new Float32Array(this.cfg.vocabSize);
+      out.set(new Float32Array(readBuf.getMappedRange()));
+      return out;
+    } finally {
+      try {
+        readBuf.unmap();
+      } catch {
+        // Buffer may have been destroyed during unload
+      }
+    }
   }
 
   public async generate(
@@ -1176,11 +1201,7 @@ export class Boris2WebGpuEngine implements InferenceEngine {
         } else if (req.temperature <= 0 && !hasRepPenalty) {
           const logits = await this.readLastLogits();
           applySuppressedTokensInPlace(logits, suppressIds);
-          let best = 0;
-          for (let i = 1; i < logits.length; i++) {
-            if (logits[i] > logits[best]) best = i;
-          }
-          nextId = best;
+          nextId = argmaxLogits(logits);
         } else {
           const logits = await this.readLastLogits();
           nextId = sampleFromLogits(logits, {

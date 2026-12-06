@@ -8,6 +8,7 @@ import {
   OpfsSyncRandomAccessSource,
 } from '../lib/inference/opfs-storage';
 import { SafetensorsFile } from '../lib/inference/safetensors';
+import { argmaxLogits } from '../lib/inference/sampling';
 import { Boris2Tokenizer, type TokenizerJson } from '../lib/inference/tokenizer';
 import {
   Boris2CpuEngine,
@@ -251,18 +252,11 @@ function topKDiff(logits: Float32Array, refTop20: Array<[number, number]>): {
     if (d > maxDiff) maxDiff = d;
     sumDiff += d;
   }
-  let bestId = 0;
-  let bestVal = logits[0];
-  for (let i = 1; i < logits.length; i++) {
-    if (logits[i] > bestVal) {
-      bestVal = logits[i];
-      bestId = i;
-    }
-  }
+  const bestId = argmaxLogits(logits);
   return {
     maxAbsDiff: maxDiff,
     meanAbsDiff: refTop20.length ? sumDiff / refTop20.length : 0,
-    top1Match: bestId === refTop20[0][0],
+    top1Match: refTop20.length > 0 && bestId === refTop20[0][0],
   };
 }
 
@@ -329,31 +323,23 @@ async function runNativeSelfDiagnostics(
       const cachedAll = forwardKlmTeacherForcedAll(ctx, ids);
       const uncachedLast = forwardKlmUncachedLastLogits(ctx, ids);
       const cachedLast = cachedAll[ids.length - 1];
-      let bestUncached = 0;
-      let bestCached = 0;
       for (let v = 0; v < uncachedLast.length; v++) {
         const diff = Math.abs(uncachedLast[v] - cachedLast[v]);
         if (diff > maxAbsDiff) maxAbsDiff = diff;
-        if (uncachedLast[v] > uncachedLast[bestUncached]) bestUncached = v;
-        if (cachedLast[v] > cachedLast[bestCached]) bestCached = v;
       }
       kvCacheExact = maxAbsDiff < 1e-4;
-      top1Match = bestUncached === bestCached;
+      top1Match = argmaxLogits(uncachedLast) === argmaxLogits(cachedLast);
     } else if (activeEngine instanceof Boris2CpuEngine) {
       const ctx = activeEngine.getContext();
       const cachedAll = forwardTeacherForcedAll(ctx, ids);
       const uncachedLast = forwardUncachedLastLogits(ctx, ids);
       const cachedLast = cachedAll[ids.length - 1];
-      let bestUncached = 0;
-      let bestCached = 0;
       for (let v = 0; v < uncachedLast.length; v++) {
         const diff = Math.abs(uncachedLast[v] - cachedLast[v]);
         if (diff > maxAbsDiff) maxAbsDiff = diff;
-        if (uncachedLast[v] > uncachedLast[bestUncached]) bestUncached = v;
-        if (cachedLast[v] > cachedLast[bestCached]) bestCached = v;
       }
       kvCacheExact = maxAbsDiff < 1e-4;
-      top1Match = bestUncached === bestCached;
+      top1Match = argmaxLogits(uncachedLast) === argmaxLogits(cachedLast);
     } else if (activeEngine instanceof KlmWebGpuEngine || activeEngine instanceof Boris2WebGpuEngine) {
       let docStart = 0;
       for (let t = 0; t < ids.length; t++) {
@@ -372,16 +358,12 @@ async function runNativeSelfDiagnostics(
         await activeEngine.stepForward(ids, t, docStart, t === ids.length - 1);
       }
       const logitsB = await activeEngine.readLastLogits();
-      let bestA = 0;
-      let bestB = 0;
       for (let v = 0; v < logitsA.length; v++) {
         const diff = Math.abs(logitsA[v] - logitsB[v]);
         if (diff > maxAbsDiff) maxAbsDiff = diff;
-        if (logitsA[v] > logitsA[bestA]) bestA = v;
-        if (logitsB[v] > logitsB[bestB]) bestB = v;
       }
       kvCacheExact = maxAbsDiff < 1e-4;
-      top1Match = bestA === bestB;
+      top1Match = argmaxLogits(logitsA) === argmaxLogits(logitsB);
     }
 
     const genA = await activeEngine.generate(

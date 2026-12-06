@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { ArrayBufferSource, SafetensorsFile } from '../lib/inference/safetensors';
 import { Boris2Tokenizer, type TokenizerJson } from '../lib/inference/tokenizer';
+import { parseContentRange } from '../lib/inference/downloader';
 import { applySuppressedTokensInPlace, sampleFromLogits } from '../lib/inference/sampling';
 import {
   createKlmCpuCache,
@@ -353,4 +356,23 @@ test('KLM 1.6 Safetensors I32/I64/F32 loading and CPU forward-pass cached == unc
   assert.equal(maskedCopy[0], -Infinity);
   assert.equal(maskedCopy[60], -Infinity);
   assert.equal(maskedCopy[12], 2);
+
+  // Verify out-of-range token IDs are rejected explicitly
+  assert.throws(() => forwardKlmUncachedLastLogits(ctx, [-1]), /Token ID out of range/);
+  assert.throws(() => forwardKlmUncachedLastLogits(ctx, [cfg.vocabSize]), /Token ID out of range/);
+});
+
+test('KLM WebGPU WGSL_GDN_ONORM shader indexes g1Bias across all heads via idx', () => {
+  const src = fs.readFileSync(path.join(process.cwd(), 'lib/inference/klm-webgpu.ts'), 'utf8');
+  assert.ok(src.includes('let gVal = gGate[idx] + g1Bias[idx];'));
+  assert.ok(!src.includes('g1Bias[d]'));
+});
+
+test('parseContentRange strictly validates HTTP 206 byte ranges', () => {
+  assert.deepEqual(parseContentRange('bytes 100-999/1000'), { start: 100, end: 999, total: 1000 });
+  assert.deepEqual(parseContentRange('bytes 0-511/*'), { start: 0, end: 511, total: null });
+  assert.equal(parseContentRange(null), null);
+  assert.equal(parseContentRange('items 0-10/20'), null);
+  assert.equal(parseContentRange('bytes 500-400/1000'), null);
+  assert.equal(parseContentRange('bytes 0-1000/1000'), null);
 });

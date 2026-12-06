@@ -3,6 +3,7 @@
 import React, { useState } from 'react';
 import Link from 'next/link';
 import { ArrowLeft, Check, Copy, Play } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { ThemeProvider } from '../../components/ThemeProvider';
 import { NullMark } from '../../components/NullMark';
 import { useAppStore } from '../../lib/store/app-store';
@@ -26,7 +27,18 @@ export default function DiagnosticsPage() {
     isDownloadingOrLoading,
     downloadAndStart,
     loadCachedModel,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      hydrated: s.hydrated,
+      cachedModels: s.cachedModels,
+      engineStatus: s.engineStatus,
+      capabilities: s.capabilities,
+      loadProgress: s.loadProgress,
+      isDownloadingOrLoading: s.isDownloadingOrLoading,
+      downloadAndStart: s.downloadAndStart,
+      loadCachedModel: s.loadCachedModel,
+    }))
+  );
 
   const [running, setRunning] = useState(false);
   const [progressMsg, setProgressMsg] = useState<string | null>(null);
@@ -152,10 +164,12 @@ export default function DiagnosticsPage() {
           <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-6">
             <h1 className="text-lg font-semibold">Browser Parity &amp; Hardware Verification</h1>
             <p className="mt-1.5 text-sm text-[var(--text-secondary)]">
-              Runs pinned PyTorch FP32 reference fixtures (220 tokenizer strings, teacher-forced
-              logits, full-vocab logits, KV-cache equivalence, greedy generation) on Boris-2-Think,
-              or native self-diagnostics (tokenizer round-trip, recurrent/KV cache equivalence, stop,
-              abort, and context-limit checks) on Boris-2 and KLM 1.6.
+              <strong>Boris-2-Think</strong> runs the pinned PyTorch FP32 reference fixture suite
+              (220 tokenizer strings, teacher-forced logits, full-vocab logits, KV-cache
+              equivalence, and greedy generation). <strong>Boris-2</strong> and{' '}
+              <strong>KLM 1.6</strong> run native in-browser self-checks (tokenizer round-trip,
+              cached vs. uncached equivalence across EOS resets, stop, abort, and context limits)
+              because no PyTorch reference binaries are bundled for them in static hosting.
             </p>
 
             <div className="mt-4 grid gap-4 border-t border-[var(--border-subtle)] pt-4 text-xs sm:grid-cols-3">
@@ -291,7 +305,10 @@ export default function DiagnosticsPage() {
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-4">
                 <div>
                   <h2 className="text-base font-semibold">
-                    Result: {report.overallPassed ? 'PASSED' : 'CHECK DETAILS'}
+                    {report.modelId === 'boris-2-think'
+                      ? 'PyTorch Fixture Parity'
+                      : 'Native Browser Self-Check'}
+                    : {report.overallPassed ? 'PASSED' : 'CHECK DETAILS'}
                   </h2>
                   <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
                     Model: {report.modelId} · Backend: {report.backend} · Precision:{' '}

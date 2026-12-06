@@ -3,12 +3,25 @@ Null AI — Third-Party Model & Software Notices
 
 Model Attribution
 -----------------
-Null AI uses OpenCerebral / Boris-2-Think:
-- Repository: https://huggingface.co/opencerebral/Boris-2-Think
-- Pinned commit: 4342d623a1c00fa62fbe86ced96cf384c2b4c876
-- License: Apache License, Version 2.0 (Apache-2.0)
-- Built from Boris-2 (opencerebral/Boris-2) fine-tuned on OpenThink short reasoning traces.
-- Reference weights, tokenizer, and architecture files remain covered by their original Apache-2.0 license.
+1. OpenCerebral / Boris-2-Think
+   - Repository: https://huggingface.co/opencerebral/Boris-2-Think
+   - Pinned commit: 4342d623a1c00fa62fbe86ced96cf384c2b4c876
+   - License: Apache License, Version 2.0 (Apache-2.0)
+   - 144M-parameter ChatML instruct & reasoning model fine-tuned from Boris-2.
+
+2. OpenCerebral / Boris-2
+   - Repository: https://huggingface.co/opencerebral/Boris-2
+   - Pinned commit: 118661fe24f6234eaaad7b71324cfb146de46764
+   - License: Apache License, Version 2.0 (Apache-2.0)
+   - 144M-parameter foundation language model (`boris2` architecture).
+
+3. MinimaLabs / KLM-1.6
+   - Repository: https://huggingface.co/MinimaLabs/KLM-1.6
+   - Pinned commit: 8fabc98abe194f7450cf19ed743caa7e85a4e5b0
+   - License: Apache License, Version 2.0 (Apache-2.0)
+   - 99M-parameter Hybrid Gated DeltaNet-2 + GQA + AttnRes + bigram/trigram model.
+
+All model weights, tokenizers, and configurations remain subject to their original Apache-2.0 licenses.
 
 Bundled Runtime Software Dependencies
 -------------------------------------

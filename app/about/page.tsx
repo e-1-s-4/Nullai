@@ -76,19 +76,26 @@ export default function AboutPage() {
                 return (
                   <div
                     key={m.id}
-                    className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5 text-xs"
+                    className="flex flex-col rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5 text-xs"
                   >
-                    <div className="font-semibold text-[var(--text-primary)]">{m.displayName}</div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-[var(--text-primary)]">{m.displayName}</span>
+                      <span className="font-mono text-[10px] text-[var(--text-muted)]">{m.paramLabel}</span>
+                    </div>
                     <div className="mt-1 truncate font-mono text-[var(--text-secondary)]">{m.repo}</div>
+                    <p className="mt-2 flex-1 leading-relaxed text-[var(--text-secondary)]">
+                      {m.description}
+                    </p>
                     <div className="mt-2 flex items-center justify-between text-[var(--text-muted)]">
                       <span className="font-mono">commit {m.commit.slice(0, 10)}</span>
                       <span className="font-mono tabular-nums">{formatBytes(m.totalDownloadBytes)}</span>
                     </div>
-                    <div className="mt-2 flex flex-wrap gap-x-2.5 gap-y-0.5 border-t border-[var(--border-subtle)] pt-1.5 font-mono text-[10px] text-[var(--text-muted)]">
-                      <span>HF: t={rec.temperature}</span>
-                      <span>p={rec.topP}</span>
+                    <div className="mt-2 flex flex-wrap gap-x-2.5 gap-y-0.5 border-t border-[var(--border-subtle)] pt-1.5 font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
+                      <span>HF: temp={rec.temperature}</span>
+                      <span>top_p={rec.topP}</span>
                       <span>rep={rec.repetitionPenalty}</span>
                       <span>max={rec.maxNewTokens}</span>
+                      <span>{m.supportsChatML ? 'ChatML' : 'Continue'}</span>
                     </div>
                   </div>
                 );

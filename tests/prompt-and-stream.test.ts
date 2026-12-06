@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import { Boris2Tokenizer, type TokenizerJson } from '../lib/inference/tokenizer';
 import { StopStringMatcher } from '../lib/inference/stop-matcher';
 import {
+  buildContinuePrompt,
   buildPrompt,
   containsTemplateMarkers,
   neutralizeTemplateMarkers,
@@ -253,5 +254,88 @@ test('finalizePlainAnswer strips empty think prefix, Final answer prefix, and tr
     'Checking now.'
   );
   assert.equal(finalizePlainAnswer('Direct base model reply'), 'Direct base model reply');
+});
+
+test('buildContinuePrompt appends partial assistant output cleanly for ChatML, base completion, and Q&A within budget', () => {
+  const tok = loadTok();
+  const countTokens = (s: string) => tok.countTokens(s);
+
+  // ChatML reasoning continuation
+  const chatCont = buildContinuePrompt({
+    currentUserMessage: 'Explain gravity briefly.',
+    historyOnActiveBranch: [],
+    modelId: 'boris-2-think',
+    reasoningEnabled: true,
+    multiTurnEnabled: false,
+    multiTurnCount: 4,
+    maxNewTokens: 256,
+    existingRawContent: '<think>\nGravity is a force',
+    countTokens,
+  });
+  assert.ok(chatCont.serialized.endsWith('<|im_start|>assistant\n<think>\nGravity is a force'));
+
+  // ChatML non-reasoning strips duplicate EMPTY_THINK_PREFIX cleanly
+  const noThinkCont = buildContinuePrompt({
+    currentUserMessage: '2+2?',
+    historyOnActiveBranch: [],
+    modelId: 'boris-2-think',
+    reasoningEnabled: false,
+    multiTurnEnabled: false,
+    multiTurnCount: 4,
+    maxNewTokens: 128,
+    existingRawContent: '<think>\n\n</think>\n\nThe answer is',
+    countTokens,
+  });
+  assert.equal(
+    noThinkCont.serialized.match(/<think>\n\n<\/think>\n\n/g)?.length ?? 0,
+    1
+  );
+  assert.ok(noThinkCont.serialized.endsWith('The answer is'));
+
+  // Base Q&A continuation inserts separating space after Assistant:
+  const baseQaCont = buildContinuePrompt({
+    currentUserMessage: 'Capital of France?',
+    historyOnActiveBranch: [],
+    modelId: 'boris-2',
+    boris2PromptMode: 'qa',
+    multiTurnEnabled: false,
+    multiTurnCount: 4,
+    maxNewTokens: 128,
+    existingRawContent: 'The capital is',
+    countTokens,
+  });
+  assert.ok(baseQaCont.serialized.endsWith('Assistant: The capital is'));
+
+  // Base completion continuation keeps raw flow without extra prompt chrome
+  const klmCont = buildContinuePrompt({
+    currentUserMessage: 'Once upon a time',
+    historyOnActiveBranch: [],
+    modelId: 'klm-1.6',
+    boris2PromptMode: 'completion',
+    multiTurnEnabled: false,
+    multiTurnCount: 4,
+    maxNewTokens: 128,
+    existingRawContent: ' there lived a',
+    countTokens,
+  });
+  assert.equal(klmCont.serialized, 'Once upon a time there lived a');
+
+  // Tight context window clamps trailing assistant seed while keeping prompt within budget
+  const clamped = buildContinuePrompt({
+    currentUserMessage: 'Summarize:',
+    historyOnActiveBranch: [],
+    modelId: 'boris-2',
+    boris2PromptMode: 'completion',
+    multiTurnEnabled: false,
+    multiTurnCount: 4,
+    maxNewTokens: 64,
+    contextLength: 100,
+    existingRawContent: 'word '.repeat(200),
+    countTokens,
+    encode: (s) => tok.encode(s),
+    decode: (ids) => tok.decode(ids),
+  });
+  assert.ok(clamped.promptTokens <= 84, `Expected promptTokens <= 84, got ${clamped.promptTokens}`);
+  assert.ok(clamped.effectiveMaxNewTokens >= 16);
 });
 

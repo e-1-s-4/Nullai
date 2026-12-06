@@ -105,7 +105,7 @@ export function serializeChatML(
 export function serializeBoris2Base(
   messages: ChatTurnMessage[],
   mode: Boris2PromptMode,
-  reasoningEnabled: boolean
+  _reasoningEnabled = false
 ): string {
   if (mode === 'completion') {
     const parts: string[] = [];
@@ -121,7 +121,7 @@ export function serializeBoris2Base(
     return parts.join('\n\n');
   }
 
-  // Q&A structured mode for base foundation models
+  // Q&A structured mode for base foundation models (no fabricated CoT prefix)
   const lines: string[] = [];
   for (const m of messages) {
     if (m.role === 'system') {
@@ -134,11 +134,7 @@ export function serializeBoris2Base(
       lines.push(`Tool Output: ${m.content.trim()}`);
     }
   }
-  if (reasoningEnabled) {
-    lines.push('Assistant: Let me think step by step.');
-  } else {
-    lines.push('Assistant:');
-  }
+  lines.push('Assistant:');
   return lines.join('\n\n');
 }
 
@@ -149,8 +145,9 @@ export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
   const ctxLen = opts.contextLength ?? manifest.contextLength;
   const requestedMaxNew = Math.max(1, Math.floor(opts.maxNewTokens));
   const isChatML = manifest.supportsChatML;
-  const boris2Mode = opts.boris2PromptMode ?? 'qa';
-  const reasoningEnabled = opts.reasoningEnabled ?? true;
+  const boris2Mode = opts.boris2PromptMode ?? manifest.recommendedSettings.promptMode;
+  const reasoningEnabled =
+    manifest.isReasoningModel && (opts.reasoningEnabled ?? manifest.recommendedSettings.reasoningEnabled);
   const keepReasoning = opts.keepReasoning ?? true;
 
   let templateMarkersNeutralized = false;
@@ -398,5 +395,88 @@ export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
     droppedHistoryMessages,
     currentMessageTruncated,
     templateMarkersNeutralized,
+  };
+}
+
+export interface ContinuePromptOptions extends Omit<BuildPromptOptions, 'intermediateToolMessages'> {
+  existingRawContent: string;
+  existingAnswer?: string;
+}
+
+export interface BuiltContinuePromptResult {
+  serialized: string;
+  stopStrings: string[];
+  promptTokens: number;
+  effectiveMaxNewTokens: number;
+  existingPrefixUsed: string;
+}
+
+/**
+ * Build a continuation prompt appending the already-generated assistant output
+ * cleanly onto the serialized prompt while staying within the context window.
+ */
+export function buildContinuePrompt(opts: ContinuePromptOptions): BuiltContinuePromptResult {
+  const manifest = getModelManifest(opts.modelId);
+  const ctxLen = opts.contextLength ?? manifest.contextLength;
+  const requestedMaxNew = Math.max(1, Math.floor(opts.maxNewTokens));
+
+  const base = buildPrompt({
+    ...opts,
+    maxNewTokens: Math.min(requestedMaxNew, Math.max(32, Math.floor(ctxLen / 3))),
+  });
+
+  // Neutralize any stray control tokens inside the partial prefix so it cannot terminate early
+  const rawSeed = opts.existingRawContent || opts.existingAnswer || '';
+  const sanitizedSeed = neutralizeTemplateMarkers(rawSeed, manifest.eosToken).text;
+
+  // Strip assistantOpeningPrefix if buildPrompt already appended it and sanitizedSeed also starts with it
+  let seedToAppend = sanitizedSeed;
+  if (
+    base.assistantOpeningPrefix &&
+    seedToAppend.startsWith(base.assistantOpeningPrefix)
+  ) {
+    seedToAppend = seedToAppend.slice(base.assistantOpeningPrefix.length);
+  } else if (
+    !manifest.supportsChatML &&
+    opts.boris2PromptMode !== 'completion' &&
+    seedToAppend.length > 0 &&
+    !seedToAppend.startsWith(' ') &&
+    !seedToAppend.startsWith('\n')
+  ) {
+    // In Q&A mode base serialized ends with "Assistant:"
+    seedToAppend = ` ${seedToAppend}`;
+  }
+
+  let serialized = base.serialized + seedToAppend;
+  let promptTokens = opts.countTokens(serialized);
+  const hardPromptLimit = Math.max(16, ctxLen - 16);
+
+  if (promptTokens > hardPromptLimit) {
+    // Keep as much trailing assistant context as fits after the base user prompt
+    const baseTokens = opts.countTokens(base.serialized);
+    const maxSeedBudget = Math.max(1, hardPromptLimit - baseTokens);
+    if (opts.encode && opts.decode) {
+      const seedIds = opts.encode(seedToAppend);
+      const sliced = seedIds.slice(-maxSeedBudget);
+      seedToAppend = opts.decode(sliced);
+      serialized = base.serialized + seedToAppend;
+      promptTokens = opts.countTokens(serialized);
+    } else {
+      const ratio = maxSeedBudget / Math.max(1, promptTokens - baseTokens);
+      const keepChars = Math.max(16, Math.floor(seedToAppend.length * ratio));
+      seedToAppend = seedToAppend.slice(-keepChars);
+      serialized = base.serialized + seedToAppend;
+      promptTokens = opts.countTokens(serialized);
+    }
+  }
+
+  const effectiveMaxNewTokens = Math.max(1, Math.min(requestedMaxNew, ctxLen - promptTokens));
+
+  return {
+    serialized,
+    stopStrings: base.stopStrings,
+    promptTokens,
+    effectiveMaxNewTokens,
+    existingPrefixUsed: seedToAppend,
   };
 }
