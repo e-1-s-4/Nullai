@@ -9,7 +9,7 @@
 
 ## 2. Honest Network Boundary Disclosure
 1. **Static Host Access:** When visiting the site online, your static host (e.g., GitHub Pages, Cloudflare Pages, Netlify) observes standard HTTP headers.
-2. **User-Initiated Model Downloads:** Downloading any pinned model (`Boris-2-Think`, `Boris-2`, or `KLM 1.6`) fetches weights directly from Hugging Face (`https://huggingface.co`, `https://*.huggingface.co`, and `https://*.hf.co`) into OPFS and verifies SHA-256 checksums locally.
+2. **User-Initiated Model Downloads:** Downloading any pinned model (`Boris-2-Think`, `Boris-2`, `KLM 1.6`, or `KLM 1.6 Chat`) fetches weights directly from Hugging Face (`https://huggingface.co`, `https://*.huggingface.co`, and `https://*.hf.co`) into OPFS and verifies SHA-256 checksums locally.
 3. **Optional Internet Tools (OFF by default):**
    - `Calculator` and `Clock / timezone` run 100% locally with zero network requests.
    - `Web search` (`en.wikipedia.org`, `api.duckduckgo.com`), `Read web pages` (`en.wikipedia.org` / browser direct fetch validated by `lib/tools/ssrf-guard.ts`), and `Weather forecast` (`geocoding-api.open-meteo.com`, `api.open-meteo.com`) are **disabled by default**. When explicitly enabled in Settings, requests go directly from your browser to those APIs (subject to browser CORS).

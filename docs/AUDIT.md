@@ -1,19 +1,18 @@
 # Null AI Repository Audit
 
-**Branch:** `fix/nullai-overhaul` (branched from `7b6f562`)  
-**Previous Pass:** `overhaul/nullai` (`b6cd276` -> `7b6f562`)  
-**Supported Models (Fixed):**
-1. `MinimaLabs/KLM-1.6` (99M hybrid Gated DeltaNet-2 + GQA + Block AttnRes; commit `8fabc98abe194f7450cf19ed743caa7e85a4e5b0`)
-2. `opencerebral/Boris-2-Think` (144M reasoning ChatML LM; commit `4342d623a1c00fa62fbe86ced96cf384c2b4c876`)
-3. `opencerebral/Boris-2` (144M base language model; commit `118661fe24f6234eaaad7b71324cfb146de46764`)
+**Current Pass:** Null AI Enhancement & Inference Optimization Pass  
+**Previous Passes:** `fix/nullai-overhaul` (branched from `7b6f562`) & `overhaul/nullai` (`b6cd276` -> `7b6f562`)  
+**Supported Models (Pinned):**
+1. `opencerebral/Boris-2-Think` (144M reasoning ChatML LM; commit `4342d623a1c00fa62fbe86ced96cf384c2b4c876`)
+2. `opencerebral/Boris-2` (144M base language model; commit `118661fe24f6234eaaad7b71324cfb146de46764`)
+3. `MinimaLabs/KLM-1.6` (99M hybrid Gated DeltaNet-2 + GQA + Block AttnRes; commit `8fabc98abe194f7450cf19ed743caa7e85a4e5b0`)
+4. `MinimaLabs/KLM-1.6-Chat` (99M hybrid Gated DeltaNet-2 + GQA + Block AttnRes ChatML model with YaRN 32K context; commit `8fb7672abf4334913d92627c1bd2b568e0c7e5c1`)
 
 ---
 
 ## Executive Summary
 
-Null AI has a strong local-first foundation (clean TypeScript WebGPU/WASM FP32 backends, full byte-level BPE tokenizer, IndexedDB persistence, OPFS model storage, and offline-first KaTeX/highlight.js/font bundling). Pass 1 (`C1–C3`, `H1–H4`, `M1–M2`, `L1`) resolved WebGPU shader indexing (`g1Bias[idx]`), HTTP `206 Content-Range` validation, out-of-range token guards, Compare mode timing isolation, Zustand selector storms, and base-model continuation mode.
-
-The deep-pass audit (`fix/nullai-overhaul`) uncovered and resolved **six additional high-impact areas (`C4–C5`, `H5–H6`, `M3–M4`, `L2`)** plus four runtime/deployment issues surfaced during live Chromium Playwright E2E and GitHub Pages offline testing (`M5–M8`):
+Null AI has a local-first architecture combining TypeScript WebGPU/WASM FP32 backends, ByteLevel and KLM regex/special BPE tokenizers, IndexedDB persistence (`DB_VERSION = 4`), OPFS model storage, and offline-first KaTeX/highlight.js/font bundling. Across the `overhaul/nullai` (`C1–C3`, `H1–H4`, `M1–M2`, `L1`), `fix/nullai-overhaul` (`C4–C5`, `H5–H6`, `M3–M8`, `L2`), and current enhancement (`C6`, `H7–H8`, `M9–M10`, `L3`) passes, the codebase expanded to four pinned Hugging Face models, gained a live `Auto | WebGPU | CPU / WASM` backend switch, fixed multi-`</think>` tool-call parsing and WebGPU buffer typing, and underwent extensive CPU/WASM SIMD and WebGPU WGSL decode and Swarm batch optimizations.
 
 All findings below are tracked by unique ID and severity.
 
@@ -45,6 +44,12 @@ All findings below are tracked by unique ID and severity.
   - Generated real PyTorch FP32 reference fixtures and full logits binaries for all 3 models (`boris-2-think` 12 prompts, `boris-2` 6 prompts, `klm-1.6` 6 prompts, including `<eos>` boundary reset and near-context-limit prompts).
   - Updated `workers/inference.worker.ts` and `app/diagnostics/page.tsx` to execute PyTorch FP32 parity against all 3 models (fixing `referenceStoppedEarly` token-cap overshoot when PyTorch stopped cleanly at `max_new_tokens`).
 
+#### C6. `KLM 1.6 Chat` Integration, YaRN 32K RoPE Scaling & `/think`/`/no_think` Support *(Resolved in Enhancement Pass)*
+- **Files:** `lib/model/manifest.ts`, `lib/chat/prompt.ts`, `lib/inference/klm-cpu.ts`, `lib/inference/klm-webgpu.ts`, `workers/inference.worker.ts`, `app/diagnostics/page.tsx`, `NOTICE`
+- **Fix Applied:**
+  - Pinned `MinimaLabs/KLM-1.6-Chat` (`klm-1.6-chat`, commit `8fb7672abf4334913d92627c1bd2b568e0c7e5c1`) with YaRN `factor = 16.0` (`2048 -> 32768` context), ChatML `/think` and `/no_think` directive toggles, XML `<tool_call>` parsing, `stopTokenIds: [4097, 2]`, and `suppressedTokenIds: [0, 1, 4100..4159]`.
+  - Added native browser ChatML/GDN/KV cache equivalence and determinism checks on `/diagnostics/` when a model does not ship bundled PyTorch logits fixtures.
+
 ---
 
 ### HIGH
@@ -63,6 +68,18 @@ All findings below are tracked by unique ID and severity.
 - **Fix Applied:**
   - Upgraded IndexedDB to `DB_VERSION = 4` (`modelConfigs: Record<ModelId, ModelGenerationConfig>`), with clean `v1/v2/v3 -> v4` migration and clamping.
   - Adjusted `maxNewTokens` sliders to `min={16} step={8}`, exposed `Greedy / Sampling`, `Top-k`, and `Seed` controls, and extended strict `MetadataSchema` in `export-import.ts`.
+
+#### H7. Multi-`</think>` Tool-Call Truncation & `GPUBufferBinding` Type Safety *(Resolved in Enhancement Pass)*
+- **Files:** `lib/tools/tool-parser.ts`, `types/webgpu.d.ts`
+- **Fix Applied:**
+  - Switched `extractToolCalls()` to locate the final closing tag via `lastIndexOf('</think>')` (`withoutExtraThinking`) so tool calls emitted after repeated or nested `</think>` tags are preserved cleanly.
+  - Corrected `GPUBufferBinding` TypeScript interfaces in `types/webgpu.d.ts` to support explicit byte `offset` and `size` sub-range bindings for concatenated WebGPU buffers.
+
+#### H8. CPU/WASM SIMD & WebGPU WGSL Decode + Swarm Throughput Bottlenecks *(Resolved in Enhancement Pass)*
+- **Files:** `lib/inference/wasm-gemv.ts`, `lib/inference/boris2-cpu.ts`, `lib/inference/klm-cpu.ts`, `lib/inference/boris2-webgpu.ts`, `lib/inference/klm-webgpu.ts`, `lib/inference/agent-swarm.ts`
+- **Fix Applied:**
+  - Expanded bundled WASM SIMD kernels to 13 exported functions (14 exports incl. `memory`): 4-row/2x-K `gemv_f32`, 64-token tiled `gemm_f32`, `headDim=64` attention fast paths, `rmsnorm_f32`, `vec_add_f32`, `vec_add3_f32`, `swiglu_f32`, `mul_sigmoid_f32`, `softmax_f32`, `gdn_recurrence_f32`, `attn_res_mix_f32`, zero-copy `argmax_f32`, WASM-resident decode buffers, and concatenated weights (`gate_up`, `qkv_gate`, `gdnInput`).
+  - Upgraded WebGPU kernels to 4-row/WG `vec4<f32>` `WGSL_MATVEC`, 4-step unrolled attention/GDN (`kk`)/AttnRes loops, fused `swiglu_packed`, `GPUBufferBinding` sub-range bindings, pre-created `attnStepFirstUniformBuf`/`attnStepOtherUniformBuf`, pre-allocated host buffers, single-`beginComputePass()` decode/argmax passes, and Swarm batch decoding (`forwardSwarmStepBatchBoris2` / `forwardSwarmStepBatchKlm`).
 
 ---
 
@@ -98,6 +115,14 @@ All findings below are tracked by unique ID and severity.
 - **Files:** `components/ChatWorkspace.tsx`, `components/SearchModal.tsx`, `components/SettingsModal.tsx`
 - **Fix Applied:** Added distinct React `key`s (`stop-generation-btn`, `send-message-btn`) to eliminate the 150ms red-to-slate `transition-colors` flash when generation finishes, strengthened modal backdrop/shadow contrast, and changed `SearchModal` input `type="text"` to remove the duplicate native Chromium search clear icon.
 
+#### M9. User-Selectable Compute Backend Switch (`Auto | WebGPU | CPU / WASM`) *(Resolved in Enhancement Pass)*
+- **Files:** `components/SettingsModal.tsx`, `lib/store/app-store.ts`, `lib/chat/db.ts`, `app/diagnostics/page.tsx`
+- **Fix Applied:** Exposed a live **Compute Backend** selector (`Auto`, `WebGPU`, `CPU / WASM`) in Settings backed by `preferredBackend` in IndexedDB `v4` (`switchBackend()` reloads cached models onto the requested backend, and disables WebGPU clearly when no adapter or `< 64 MiB` storage limit prevents GPU execution).
+
+#### M10. Documentation Sync Across `README.md` & `/docs/*.md` *(Resolved in Enhancement Pass)*
+- **Files:** `README.md`, `NOTICE`, `walkthrough.md`, `docs/*.md`
+- **Fix Applied:** Updated project documentation to match all 4 pinned models, YaRN 32K context, `/think`/`/no_think` prompts, backend switcher, WASM SIMD / WebGPU WGSL decode optimizations, and the `51`-test verification matrix.
+
 ---
 
 ### LOW
@@ -107,5 +132,9 @@ All findings below are tracked by unique ID and severity.
 
 #### L2. `package-lock.json` Synced with `npm ci` *(Resolved in `fix/nullai-overhaul`)*
 - **Files:** `package-lock.json`, `.github/workflows/static.yml`
+
+#### L3. Test Suite Expanded to 10 Suites / 51 Tests *(Resolved in Enhancement Pass)*
+- **Files:** `tests/webgpu-and-optimizations.test.ts`, `tests/*.test.ts`, `package.json`
+- **Fix Applied:** Added unit regression tests covering `KLM 1.6 Chat`, YaRN 32K scaling, multi-`</think>` tool extraction, Swarm batch forward passes, 13 WASM SIMD kernels, and WebGPU optimization paths (`50` passing offline, `1` optional `.cache/boris2` HF tokenizer test skipped when cache absent).
 
 

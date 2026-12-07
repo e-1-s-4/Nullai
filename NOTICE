@@ -21,6 +21,12 @@ Model Attribution
    - License: Apache License, Version 2.0 (Apache-2.0)
    - 99M-parameter Hybrid Gated DeltaNet-2 + GQA + AttnRes + bigram/trigram model.
 
+4. MinimaLabs / KLM-1.6-Chat
+   - Repository: https://huggingface.co/MinimaLabs/KLM-1.6-Chat
+   - Pinned commit: 8fb7672abf4334913d92627c1bd2b568e0c7e5c1
+   - License: Apache License, Version 2.0 (Apache-2.0)
+   - 99M-parameter Hybrid Gated DeltaNet-2 + GQA + AttnRes ChatML reasoning model with YaRN 32K context.
+
 All model weights, tokenizers, and configurations remain subject to their original Apache-2.0 licenses.
 
 Bundled Runtime Software Dependencies
