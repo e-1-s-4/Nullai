@@ -561,7 +561,7 @@ struct BatchSlotInfo {
   t: u32,
   docStart: u32,
   pos: u32,
-  active: u32,
+  isActive: u32,
 };
 
 struct BatchStepUniforms {
