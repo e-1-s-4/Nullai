@@ -395,11 +395,12 @@ test('Boris-2 Swarm batched decode matches single-stream forwardStepCached acros
     canonKernel: 3,
     ngramInsertAfter: 1,
     ngramRank: 4,
-    ngramVocabSize: 16,
+    ngramRows: 16,
     ngramOovRow: 0,
-    bosTokenId: 1,
-    eosTokenId: 2,
+    ngramBigramEntries: 4,
+    ngramTrigramEntries: 2,
     eosResetsContext: true,
+    eosTokenId: 2,
     padTokenId: 0,
     tieWordEmbeddings: true,
   };
@@ -426,7 +427,7 @@ test('Boris-2 Swarm batched decode matches single-stream forwardStepCached acros
   addI64('model.ngram.bigram_rows', [1n, 2n, 3n, 4n]);
   addI64('model.ngram.trigram_keys', [100n, 200n]);
   addI64('model.ngram.trigram_rows', [5n, 6n]);
-  addF32('model.ngram.table', [cfg.ngramVocabSize, cfg.ngramRank]);
+  addF32('model.ngram.table', [cfg.ngramRows, cfg.ngramRank]);
   addF32('model.ngram.proj', [cfg.hiddenSize, cfg.ngramRank]);
 
   const qd = cfg.numAttentionHeads * cfg.headDim;
