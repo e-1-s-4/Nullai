@@ -28,16 +28,22 @@ import { StopStringMatcher } from './stop-matcher';
 import {
   applySuppressedTokensInPlace,
   createSeededRandom,
+  isLoopedTokenSequence,
   sampleFromLogits,
 } from './sampling';
 import { createWasmGemvRuntime, type WasmGemvRuntime } from './wasm-gemv';
 import type {
   EngineStatus,
+  FinishReason,
   GenerateRequest,
   GenerationResult,
   InferenceEngine,
   LoadProgress,
   ScoreOptionsRequest,
+  SwarmBatchCandidateResult,
+  SwarmBatchProgressEvent,
+  SwarmBatchRequest,
+  SwarmBatchResult,
   TokenEvent,
 } from './types';
 
@@ -208,6 +214,57 @@ export function createKlmCpuCache(cfg: KlmArchitectureConfig, maxLen = cfg.maxPo
     maxLen,
     length: 0,
     docStart: 0,
+    attnK,
+    attnV,
+    gdnState,
+    gdnWinQ,
+    gdnWinK,
+    gdnWinV,
+  };
+}
+
+export function cloneKlmCpuCache(
+  src: KlmCpuCache,
+  cfg: KlmArchitectureConfig,
+  maxLen = src.maxLen
+): KlmCpuCache {
+  const kd = cfg.numKeyValueHeads * cfg.headDim;
+  const copyKv = Math.min(src.length, maxLen) * kd;
+  const attnK: Array<Float32Array | null> = [];
+  const attnV: Array<Float32Array | null> = [];
+  const gdnState: Array<Float32Array | null> = [];
+  const gdnWinQ: Array<Float32Array | null> = [];
+  const gdnWinK: Array<Float32Array | null> = [];
+  const gdnWinV: Array<Float32Array | null> = [];
+
+  for (let i = 0; i < cfg.numHiddenLayers; i++) {
+    if (src.attnK[i] && src.attnV[i]) {
+      const dk = new Float32Array(maxLen * kd);
+      const dv = new Float32Array(maxLen * kd);
+      if (copyKv > 0) {
+        dk.set(src.attnK[i]!.subarray(0, copyKv));
+        dv.set(src.attnV[i]!.subarray(0, copyKv));
+      }
+      attnK.push(dk);
+      attnV.push(dv);
+      gdnState.push(null);
+      gdnWinQ.push(null);
+      gdnWinK.push(null);
+      gdnWinV.push(null);
+    } else {
+      attnK.push(null);
+      attnV.push(null);
+      gdnState.push(new Float32Array(src.gdnState[i]!));
+      gdnWinQ.push(new Float32Array(src.gdnWinQ[i]!));
+      gdnWinK.push(new Float32Array(src.gdnWinK[i]!));
+      gdnWinV.push(new Float32Array(src.gdnWinV[i]!));
+    }
+  }
+
+  return {
+    maxLen,
+    length: src.length,
+    docStart: src.docStart,
     attnK,
     attnV,
     gdnState,
@@ -733,26 +790,21 @@ function gdnRecurrenceStep(
     const qScale = (1.0 / Math.sqrt(qss + 1e-6)) * invSqrtD;
     const kScale = 1.0 / Math.sqrt(kss + 1e-6);
 
+    eraseBuf.fill(0);
     if (isDocStart) {
       state.fill(0, sBase, sBase + headStride);
     } else {
       for (let kk = 0; kk < headDim; kk++) {
+        const kv = k[hOff + kk] * kScale;
+        const bv = 1.0 / (1.0 + Math.exp(-b[bOff + hOff + kk]));
+        const bk = bv * kv;
         const decay = Math.exp(g[hOff + kk]);
         const rowOff = sBase + kk * headDim;
         for (let vv = 0; vv < headDim; vv++) {
-          state[rowOff + vv] *= decay;
+          const sDec = state[rowOff + vv] * decay;
+          state[rowOff + vv] = sDec;
+          eraseBuf[vv] += bk * sDec;
         }
-      }
-    }
-
-    eraseBuf.fill(0);
-    for (let kk = 0; kk < headDim; kk++) {
-      const kv = k[hOff + kk] * kScale;
-      const bv = 1.0 / (1.0 + Math.exp(-b[bOff + hOff + kk]));
-      const bk = bv * kv;
-      const rowOff = sBase + kk * headDim;
-      for (let vv = 0; vv < headDim; vv++) {
-        eraseBuf[vv] += bk * state[rowOff + vv];
       }
     }
 
@@ -761,20 +813,15 @@ function gdnRecurrenceStep(
       eraseBuf[vv] = wv * v[vOff + hOff + vv] - eraseBuf[vv];
     }
 
-    for (let kk = 0; kk < headDim; kk++) {
-      const kv = k[hOff + kk] * kScale;
-      const rowOff = sBase + kk * headDim;
-      for (let vv = 0; vv < headDim; vv++) {
-        state[rowOff + vv] += kv * eraseBuf[vv];
-      }
-    }
-
     out.fill(0, hOff, hOff + headDim);
     for (let kk = 0; kk < headDim; kk++) {
+      const kv = k[hOff + kk] * kScale;
       const qv = q[hOff + kk] * qScale;
       const rowOff = sBase + kk * headDim;
       for (let vv = 0; vv < headDim; vv++) {
-        out[hOff + vv] += qv * state[rowOff + vv];
+        const sNew = state[rowOff + vv] + kv * eraseBuf[vv];
+        state[rowOff + vv] = sNew;
+        out[hOff + vv] += qv * sNew;
       }
     }
   }
@@ -2002,11 +2049,11 @@ export class KlmCpuEngine implements InferenceEngine {
     const ids = [...req.promptIds];
     const generatedIds: number[] = [];
     const matcher = new StopStringMatcher(req.stopStrings);
+    const streamDec = this.tokenizer.createStreamingDecoder({ skipSpecialTokens: false });
     const cache = createKlmCpuCache(cfg, maxTotal);
 
     let finishReason: GenerationResult['finishReason'] = 'length';
     let rawText = '';
-    let emittedRaw = '';
     let emittedClean = '';
 
     try {
@@ -2030,6 +2077,7 @@ export class KlmCpuEngine implements InferenceEngine {
       }
 
       const decodeStart = performance.now();
+      let lastYieldMs = decodeStart;
       const randomFn =
         req.seed != null && Number.isFinite(req.seed)
           ? createSeededRandom(req.seed)
@@ -2041,12 +2089,11 @@ export class KlmCpuEngine implements InferenceEngine {
         const isGreedy =
           req.doSample === false || req.temperature <= 0 || !Number.isFinite(req.temperature);
         if (isGreedy && !hasRepPenalty) {
+          const yBase = this.ctx.yPtr >>> 2;
+          const f32 = this.ctx.wasm.f32View();
+          f32.set(lastLogits, yBase);
           if (suppressIds && suppressIds.length > 0) {
-            const masked = new Float32Array(lastLogits);
-            applySuppressedTokensInPlace(masked, suppressIds);
-            this.ctx.wasm.f32View().set(masked, this.ctx.yPtr >>> 2);
-          } else {
-            this.ctx.wasm.f32View().set(lastLogits, this.ctx.yPtr >>> 2);
+            applySuppressedTokensInPlace(f32.subarray(yBase, yBase + cfg.vocabSize), suppressIds);
           }
           nextId = this.ctx.wasm.argmax(this.ctx.yPtr, cfg.vocabSize);
         } else {
@@ -2074,21 +2121,19 @@ export class KlmCpuEngine implements InferenceEngine {
           nextId === req.eosTokenId ||
           (req.stopTokenIds && req.stopTokenIds.includes(nextId))
         ) {
-          rawText = this.tokenizer.decode(generatedIds, { skipSpecialTokens: false });
+          rawText += streamDec.pushToken(nextId) + streamDec.flush();
           finishReason = 'stop';
           break;
         }
 
-        rawText = this.tokenizer.decode(generatedIds, { skipSpecialTokens: false });
-        const safeText = rawText.endsWith('\uFFFD') ? rawText.replace(/\uFFFD+$/, '') : rawText;
-        const delta = safeText.length > emittedRaw.length ? safeText.slice(emittedRaw.length) : '';
-        if (delta) emittedRaw = safeText;
+        const delta = streamDec.pushToken(nextId);
+        if (delta) rawText += delta;
 
         const matchRes = matcher.push(delta);
         if (matchRes.emit) emittedClean += matchRes.emit;
 
         const elapsedSec = Math.max(0.001, (performance.now() - decodeStart) / 1000);
-        const tps = generatedIds.length / elapsedSec;
+        const tps = step > 0 ? generatedIds.length / elapsedSec : 0;
 
         if (matchRes.emit || matchRes.matched) {
           onToken({
@@ -2100,6 +2145,7 @@ export class KlmCpuEngine implements InferenceEngine {
         }
 
         if (matchRes.matched) {
+          rawText += streamDec.flush();
           finishReason = 'stop';
           break;
         }
@@ -2108,10 +2154,14 @@ export class KlmCpuEngine implements InferenceEngine {
           break;
         }
 
-        await new Promise((r) => setTimeout(r, 0));
-        if (this.aborted) {
-          finishReason = 'abort';
-          break;
+        const now = performance.now();
+        if (now - lastYieldMs >= 16) {
+          lastYieldMs = now;
+          await new Promise((r) => setTimeout(r, 0));
+          if (this.aborted) {
+            finishReason = 'abort';
+            break;
+          }
         }
 
         lastLogits = forwardKlmStepCached(this.ctx, cache, ids, ids.length - 1, true);
@@ -2119,17 +2169,21 @@ export class KlmCpuEngine implements InferenceEngine {
 
       if (this.aborted) finishReason = 'abort';
 
-      if (rawText.length > emittedRaw.length && finishReason !== 'stop') {
-        const tailMatch = matcher.push(rawText.slice(emittedRaw.length));
-        if (tailMatch.emit) {
-          emittedClean += tailMatch.emit;
-          onToken({
-            tokenId: -1,
-            textDelta: tailMatch.emit,
-            generatedCount: generatedIds.length,
-            tokensPerSec:
-              generatedIds.length / Math.max(0.001, (performance.now() - decodeStart) / 1000),
-          });
+      if (finishReason !== 'stop') {
+        const tailBytes = streamDec.flush();
+        if (tailBytes) {
+          rawText += tailBytes;
+          const tailMatch = matcher.push(tailBytes);
+          if (tailMatch.emit) {
+            emittedClean += tailMatch.emit;
+            onToken({
+              tokenId: -1,
+              textDelta: tailMatch.emit,
+              generatedCount: generatedIds.length,
+              tokensPerSec:
+                generatedIds.length / Math.max(0.001, (performance.now() - decodeStart) / 1000),
+            });
+          }
         }
       }
 
@@ -2145,10 +2199,10 @@ export class KlmCpuEngine implements InferenceEngine {
         });
       }
 
+      const decodeMs = Math.max(1, performance.now() - decodeStart);
       const totalMs = performance.now() - tStart;
       const tps =
-        generatedIds.length /
-        Math.max(0.001, (totalMs - Math.max(0, ttftMs)) / 1000 || totalMs / 1000);
+        generatedIds.length > 0 ? generatedIds.length / Math.max(0.001, decodeMs / 1000) : 0;
 
       this.status = { ...this.status, state: 'ready', error: undefined };
 
@@ -2160,11 +2214,275 @@ export class KlmCpuEngine implements InferenceEngine {
         promptTokens: req.promptIds.length,
         generatedTokens: generatedIds.length,
         ttftMs,
+        decodeMs,
         totalMs,
         tokensPerSec: tps,
         backend: 'wasm-cpu',
         precision: 'float32',
         modelId: this.manifest.id,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (this.ctx && this.tokenizer) {
+        this.status = { ...this.status, state: 'ready', error: undefined };
+      } else {
+        this.status = { ...this.status, state: 'error', error: msg };
+      }
+      throw err;
+    }
+  }
+
+  public async generateSwarmBatch(
+    req: SwarmBatchRequest,
+    onProgress: (ev: SwarmBatchProgressEvent) => void
+  ): Promise<SwarmBatchResult> {
+    if (!this.ctx || !this.tokenizer) {
+      throw new Error('Engine not loaded');
+    }
+    if (req.candidates.length === 0) {
+      return { results: [], backend: 'wasm-cpu', decodeMs: 0, totalMs: 0, tokensPerSec: 0 };
+    }
+
+    this.aborted = false;
+    this.status = { ...this.status, state: 'generating', error: undefined };
+    const tStart = performance.now();
+    const cfg = this.ctx.cfg;
+    const defaultSuppress =
+      req.suppressTokenIds && req.suppressTokenIds.length > 0
+        ? req.suppressTokenIds
+        : this.manifest.suppressedTokenIds;
+
+    try {
+      const groups = new Map<
+        string,
+        { promptIds: number[]; maxTotal: number; indices: number[] }
+      >();
+      req.candidates.forEach((c, idx) => {
+        const key = c.promptIds.join(',');
+        const maxTotal = Math.min(cfg.maxPositionEmbeddings, c.promptIds.length + c.maxNewTokens);
+        const g = groups.get(key);
+        if (g) {
+          g.maxTotal = Math.max(g.maxTotal, maxTotal);
+          g.indices.push(idx);
+        } else {
+          groups.set(key, { promptIds: c.promptIds, maxTotal, indices: [idx] });
+        }
+      });
+
+      interface KlmSwarmSlot {
+        id: number;
+        specIdx: number;
+        ids: number[];
+        generatedIds: number[];
+        maxNew: number;
+        matcher: StopStringMatcher;
+        streamDec: ReturnType<Boris2Tokenizer['createStreamingDecoder']>;
+        rawText: string;
+        emittedClean: string;
+        finishReason: FinishReason;
+        looped: boolean;
+        done: boolean;
+        promptTokens: number;
+        cache: KlmCpuCache;
+        lastLogits: Float32Array;
+        randomFn: () => number;
+      }
+
+      const slots: KlmSwarmSlot[] = new Array(req.candidates.length);
+      for (const grp of groups.values()) {
+        if (this.aborted) break;
+        const baseCache = createKlmCpuCache(cfg, grp.maxTotal);
+        const prefill = await forwardKlmPrefillBatchAsync(
+          this.ctx,
+          baseCache,
+          grp.promptIds,
+          grp.promptIds.length,
+          () => this.aborted
+        );
+        if (prefill.aborted || this.aborted) break;
+
+        for (let k = 0; k < grp.indices.length; k++) {
+          const specIdx = grp.indices[k];
+          const spec = req.candidates[specIdx];
+          const maxTotal = Math.min(
+            cfg.maxPositionEmbeddings,
+            spec.promptIds.length + spec.maxNewTokens
+          );
+          const maxNew = Math.max(0, maxTotal - spec.promptIds.length);
+          const cache =
+            k === grp.indices.length - 1
+              ? baseCache
+              : cloneKlmCpuCache(baseCache, cfg, grp.maxTotal);
+          slots[specIdx] = {
+            id: spec.id,
+            specIdx,
+            ids: [...spec.promptIds],
+            generatedIds: [],
+            maxNew,
+            matcher: new StopStringMatcher(spec.stopStrings),
+            streamDec: this.tokenizer.createStreamingDecoder({ skipSpecialTokens: false }),
+            rawText: '',
+            emittedClean: '',
+            finishReason: 'length',
+            looped: false,
+            done: maxNew === 0,
+            promptTokens: spec.promptIds.length,
+            cache,
+            lastLogits: new Float32Array(prefill.lastLogits),
+            randomFn:
+              spec.seed != null && Number.isFinite(spec.seed)
+                ? createSeededRandom(spec.seed)
+                : Math.random,
+          };
+        }
+      }
+
+      const decodeStart = performance.now();
+      let lastYieldMs = decodeStart;
+      let totalTokens = 0;
+
+      for (let step = 0; !this.aborted; step++) {
+        let activeCount = 0;
+        for (const slot of slots) {
+          if (!slot || slot.done) continue;
+          activeCount++;
+          const spec = req.candidates[slot.specIdx];
+          const nextId = sampleFromLogits(
+            slot.lastLogits,
+            {
+              doSample: spec.doSample,
+              temperature: spec.temperature,
+              topP: spec.topP,
+              topK: spec.topK,
+              repetitionPenalty: spec.repetitionPenalty,
+              recentTokenIds: slot.ids,
+              suppressTokenIds: defaultSuppress,
+            },
+            slot.randomFn
+          );
+
+          slot.generatedIds.push(nextId);
+          slot.ids.push(nextId);
+          totalTokens++;
+
+          if (
+            nextId === req.eosTokenId ||
+            (req.stopTokenIds && req.stopTokenIds.includes(nextId))
+          ) {
+            slot.rawText += slot.streamDec.pushToken(nextId) + slot.streamDec.flush();
+            slot.finishReason = 'stop';
+            slot.done = true;
+          } else {
+            const delta = slot.streamDec.pushToken(nextId);
+            if (delta) slot.rawText += delta;
+            const matchRes = slot.matcher.push(delta);
+            if (matchRes.emit) slot.emittedClean += matchRes.emit;
+            if (matchRes.matched) {
+              slot.rawText += slot.streamDec.flush();
+              slot.finishReason = 'stop';
+              slot.done = true;
+            } else if (slot.generatedIds.length >= slot.maxNew) {
+              slot.finishReason = 'length';
+              slot.done = true;
+            } else if (
+              req.checkLooped !== false &&
+              slot.generatedIds.length >= 96 &&
+              (slot.generatedIds.length & 7) === 0 &&
+              isLoopedTokenSequence(slot.generatedIds)
+            ) {
+              slot.looped = true;
+              slot.finishReason = 'stop';
+              slot.done = true;
+            }
+          }
+
+          if (!slot.done) {
+            slot.lastLogits = forwardKlmStepCached(
+              this.ctx,
+              slot.cache,
+              slot.ids,
+              slot.ids.length - 1,
+              true
+            );
+          } else {
+            if (slot.finishReason !== 'stop') {
+              const tail = slot.streamDec.flush();
+              if (tail) {
+                slot.rawText += tail;
+                slot.emittedClean += slot.matcher.push(tail).emit;
+              }
+            }
+            slot.emittedClean += slot.matcher.flush();
+          }
+        }
+
+        if (activeCount === 0) break;
+
+        const now = performance.now();
+        if (now - lastYieldMs >= 16) {
+          lastYieldMs = now;
+          const elapsedSec = Math.max(0.001, (now - decodeStart) / 1000);
+          onProgress({
+            activeIds: slots.filter((s) => s && !s.done).map((s) => s.id),
+            completedIds: slots.filter((s) => s && s.done).map((s) => s.id),
+            totalTokens,
+            tokensPerSec: step > 0 ? totalTokens / elapsedSec : 0,
+          });
+          await new Promise((r) => setTimeout(r, 0));
+        }
+      }
+
+      const decodeMs = Math.max(1, performance.now() - decodeStart);
+      const totalMs = Math.max(1, performance.now() - tStart);
+      const results: SwarmBatchCandidateResult[] = req.candidates.map((spec, idx) => {
+        const slot = slots[idx];
+        if (!slot) {
+          return {
+            id: spec.id,
+            generatedIds: [],
+            rawText: '',
+            cleanText: '',
+            finishReason: this.aborted ? 'abort' : 'error',
+            promptTokens: spec.promptIds.length,
+            generatedTokens: 0,
+            looped: false,
+          };
+        }
+        if (!slot.done) {
+          const tail = slot.streamDec.flush();
+          if (tail) {
+            slot.rawText += tail;
+            slot.emittedClean += slot.matcher.push(tail).emit;
+          }
+          slot.emittedClean += slot.matcher.flush();
+        }
+        return {
+          id: slot.id,
+          generatedIds: slot.generatedIds,
+          rawText: slot.rawText,
+          cleanText: slot.emittedClean,
+          finishReason: this.aborted && !slot.done ? 'abort' : slot.finishReason,
+          promptTokens: slot.promptTokens,
+          generatedTokens: slot.generatedIds.length,
+          looped: slot.looped || isLoopedTokenSequence(slot.generatedIds),
+        };
+      });
+
+      this.status = { ...this.status, state: 'ready', error: undefined };
+      const tps = totalTokens / Math.max(0.001, decodeMs / 1000);
+      onProgress({
+        activeIds: [],
+        completedIds: results.map((r) => r.id),
+        totalTokens,
+        tokensPerSec: tps,
+      });
+
+      return {
+        results,
+        backend: 'wasm-cpu',
+        decodeMs,
+        totalMs,
+        tokensPerSec: tps,
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

@@ -173,3 +173,26 @@ export function sampleFromLogits(
   }
   return indexed[0].id;
 }
+
+export function isLoopedTokenSequence(ids: number[]): boolean {
+  if (ids.length < 96) return false;
+  const tail = ids.slice(-192);
+  const n = tail.length;
+  const last = tail[n - 1];
+  const limit = Math.min(64, Math.floor(n / 4));
+  for (let p = 1; p <= limit; p++) {
+    if (tail[n - 1 - p] !== last) continue;
+    const run = Math.max(4 * p, 64);
+    if (run <= n) {
+      let same = true;
+      for (let k = 0; k < run - p; k++) {
+        if (tail[n - run + p + k] !== tail[n - run + k]) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return true;
+    }
+  }
+  return false;
+}

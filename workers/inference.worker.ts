@@ -8,7 +8,7 @@ import {
   OpfsSyncRandomAccessSource,
 } from '../lib/inference/opfs-storage';
 import { SafetensorsFile } from '../lib/inference/safetensors';
-import { argmaxLogits } from '../lib/inference/sampling';
+import { argmaxLogits, isLoopedTokenSequence } from '../lib/inference/sampling';
 import { Boris2Tokenizer, type TokenizerJson } from '../lib/inference/tokenizer';
 import {
   Boris2CpuEngine,
@@ -28,7 +28,12 @@ import {
   forwardKlmUncachedLastLogits,
 } from '../lib/inference/klm-cpu';
 import { KlmWebGpuEngine } from '../lib/inference/klm-webgpu';
-import type { BackendKind, EngineStatus, InferenceEngine } from '../lib/inference/types';
+import type {
+  BackendKind,
+  EngineStatus,
+  InferenceEngine,
+  SwarmBatchCandidateResult,
+} from '../lib/inference/types';
 import type {
   DiagnosticsBundle,
   DiagnosticsPromptResult,
@@ -1041,6 +1046,105 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
             post({ id: msg.id, type: 'token', event: ev });
           });
           post({ id: msg.id, type: 'result', payload: res });
+        });
+        return;
+      }
+
+      case 'generateSwarmBatch': {
+        await enqueueExclusive(async () => {
+          if (!activeEngine || activeEngine.getStatus().state !== 'ready') {
+            if (wasWebGpuLost || currentBackend !== null) {
+              await initializeEngine(msg.id, loadedModelId, preferredBackendSetting);
+            } else {
+              throw new Error('Model is not loaded.');
+            }
+          }
+          const engine = activeEngine!;
+          if (engine.generateSwarmBatch) {
+            const res = await engine.generateSwarmBatch(msg.request, (ev) => {
+              post({ id: msg.id, type: 'swarmBatchProgress', event: ev });
+            });
+            post({ id: msg.id, type: 'result', payload: res });
+            return;
+          }
+
+          // Sequential fallback if an engine implementation omits generateSwarmBatch
+          const t0 = performance.now();
+          let decodeMs = 0;
+          let totalTokens = 0;
+          const completedIds: number[] = [];
+          const results: SwarmBatchCandidateResult[] = [];
+          let backend: BackendKind = currentBackend ?? 'wasm-cpu';
+
+          for (const cand of msg.request.candidates) {
+            post({
+              id: msg.id,
+              type: 'swarmBatchProgress',
+              event: {
+                activeIds: [cand.id],
+                completedIds: [...completedIds],
+                totalTokens,
+                tokensPerSec:
+                  decodeMs > 0 ? totalTokens / Math.max(0.001, decodeMs / 1000) : 0,
+              },
+            });
+            const genRes = await engine.generate(
+              {
+                promptIds: cand.promptIds,
+                maxNewTokens: cand.maxNewTokens,
+                doSample: cand.doSample,
+                temperature: cand.temperature,
+                topP: cand.topP,
+                topK: cand.topK,
+                seed: cand.seed,
+                repetitionPenalty: cand.repetitionPenalty,
+                stopStrings: cand.stopStrings,
+                eosTokenId: msg.request.eosTokenId,
+                stopTokenIds: msg.request.stopTokenIds,
+                suppressTokenIds: msg.request.suppressTokenIds,
+              },
+              () => {}
+            );
+            backend = genRes.backend;
+            totalTokens += genRes.generatedTokens;
+            decodeMs +=
+              genRes.decodeMs ?? Math.max(1, genRes.totalMs - Math.max(0, genRes.ttftMs));
+            completedIds.push(cand.id);
+            results.push({
+              id: cand.id,
+              generatedIds: genRes.generatedIds,
+              rawText: genRes.rawText,
+              cleanText: genRes.cleanText,
+              finishReason: genRes.finishReason,
+              promptTokens: genRes.promptTokens,
+              generatedTokens: genRes.generatedTokens,
+              looped: msg.request.checkLooped ? isLoopedTokenSequence(genRes.generatedIds) : false,
+            });
+          }
+
+          const totalMs = Math.max(1, Math.round(performance.now() - t0));
+          const finalDecodeMs = Math.max(1, Math.round(decodeMs));
+          post({
+            id: msg.id,
+            type: 'swarmBatchProgress',
+            event: {
+              activeIds: [],
+              completedIds,
+              totalTokens,
+              tokensPerSec: totalTokens / Math.max(0.001, finalDecodeMs / 1000),
+            },
+          });
+          post({
+            id: msg.id,
+            type: 'result',
+            payload: {
+              results,
+              backend,
+              decodeMs: finalDecodeMs,
+              totalMs,
+              tokensPerSec: totalTokens / Math.max(0.001, finalDecodeMs / 1000),
+            },
+          });
         });
         return;
       }

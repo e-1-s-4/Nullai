@@ -19,7 +19,7 @@ import {
   type ToolStep,
 } from '../tools/tool-parser';
 import { inferenceClient } from './client';
-import type { BackendKind } from './types';
+import type { BackendKind, SwarmBatchCandidateSpec } from './types';
 
 export const MIN_AGENT_INSTANCES = 2;
 export const MAX_AGENT_INSTANCES = 20;
@@ -164,28 +164,7 @@ export function extractVisibleAnswer(
   };
 }
 
-export function isLoopedOutput(ids: number[]): boolean {
-  if (ids.length < 96) return false;
-  const tail = ids.slice(-192);
-  const n = tail.length;
-  const last = tail[n - 1];
-  const limit = Math.min(64, Math.floor(n / 4));
-  for (let p = 1; p <= limit; p++) {
-    if (tail[n - 1 - p] !== last) continue;
-    const run = Math.max(4 * p, 64);
-    if (run <= n) {
-      let same = true;
-      for (let k = 0; k < run - p; k++) {
-        if (tail[n - run + p + k] !== tail[n - run + k]) {
-          same = false;
-          break;
-        }
-      }
-      if (same) return true;
-    }
-  }
-  return false;
-}
+export { isLoopedTokenSequence as isLoopedOutput } from './sampling';
 
 export interface DeduplicatedGroup {
   normKey: string;
@@ -447,236 +426,89 @@ export async function runAgentSwarm(params: RunSwarmParams): Promise<AgentSwarmO
     return ids.length;
   };
 
-  // 2. Generation phase across N agent trajectories
+  // 2. Generation phase across N agent trajectories (wave-batched with shared prefix prefill + concurrent tool calls)
   const tGenStart = performance.now();
   const instances: SwarmCandidateInstance[] = [];
   let totalToolsUsed = 0;
   let totalGeneratedTokens = 0;
+  let totalDecodeMs = 0;
   let sharedPromptTokens = 0;
   let lastBackend: BackendKind = 'wasm-cpu';
 
   const half = Math.floor(n / 2);
 
-  for (let i = 0; i < n; i++) {
-    if (params.isCancelled()) break;
-    if (i > 0 && performance.now() - tStart >= timeBudgetMs) break;
+  interface AgentContext {
+    id: number;
+    hasTools: boolean;
+    agentTools: ToolDefinition[];
+    toolsSysPrompt: string;
+    steps: ToolStep[];
+    intermediateToolMessages: Array<{ role: 'assistant' | 'tool'; content: string }>;
+    agentOut: string;
+    agentGenTokens: number;
+    agentLooped: boolean;
+    agentPromptTokens: number;
+    done: boolean;
+    errored: boolean;
+  }
 
+  const contexts: AgentContext[] = Array.from({ length: n }, (_, i) => {
     const useTools =
       toolRoute.mode === 'on' || (toolRoute.mode === 'hybrid' && i < half);
     const agentTools = useTools ? params.enabledTools : [];
-    const toolsSysPrompt = agentTools.length > 0 ? buildToolsSystemPrompt(agentTools) : '';
+    return {
+      id: i,
+      hasTools: useTools,
+      agentTools,
+      toolsSysPrompt: agentTools.length > 0 ? buildToolsSystemPrompt(agentTools) : '',
+      steps: [],
+      intermediateToolMessages: [],
+      agentOut: '',
+      agentGenTokens: 0,
+      agentLooped: false,
+      agentPromptTokens: 0,
+      done: false,
+      errored: false,
+    };
+  });
 
-    agentStates[i] = 'running';
-    params.onProgress({
-      phase: 'generating',
-      total: n,
-      done: instances.length,
-      active: 1,
-      tools: totalToolsUsed,
-      toolMode: toolRoute.mode,
-      toolProb: toolRoute.prob,
-      agentStates: [...agentStates],
+  const finalizeContext = (ctx: AgentContext) => {
+    if (ctx.done || ctx.errored) return;
+    ctx.done = true;
+    const vis = extractVisibleAnswer(
+      ctx.agentOut,
+      params.reasoningEnabled && manifest.isReasoningModel
+    );
+    const valid = vis.complete && !ctx.agentLooped && vis.visible.trim().length > 0;
+    instances.push({
+      id: ctx.id,
+      hasTools: ctx.hasTools,
+      output: ctx.agentOut,
+      visible: vis.visible,
+      thinking: vis.thinking,
+      answer: vis.answer,
+      valid,
+      looped: ctx.agentLooped,
+      steps: ctx.steps,
+      tokens: ctx.agentGenTokens,
+      promptTokens: ctx.agentPromptTokens,
     });
+    agentStates[ctx.id] = 'done';
+  };
 
-    try {
-      const steps: ToolStep[] = [];
-      const intermediateToolMessages: Array<{ role: 'assistant' | 'tool'; content: string }> = [];
-      let agentOut = '';
-      let agentGenTokens = 0;
-      let agentLooped = false;
-      let agentPromptTokens = 0;
+  interface BuiltPromptEntry {
+    serialized: string;
+    stopStrings: string[];
+    assistantOpeningPrefix: string;
+    promptIds: number[];
+  }
 
-      for (let round = 0; round < MAX_AGENT_TOOL_ROUNDS; round++) {
-        if (params.isCancelled()) break;
-        const remainingBudget = Math.max(32, params.maxNewTokens - agentGenTokens);
-        if (remainingBudget <= 0) break;
+  const encodedPromptCache = new Map<string, number[]>();
+  const inflightToolExecs = new Map<string, Promise<ToolExecutionOutcome>>();
 
-        let built = buildPrompt({
-          currentUserMessage: params.userMessage,
-          historyOnActiveBranch: params.history,
-          systemPrompt: params.systemPrompt,
-          toolsSystemPrompt: toolsSysPrompt,
-          modelId: params.modelId,
-          boris2PromptMode: params.boris2PromptMode,
-          reasoningEnabled: params.reasoningEnabled,
-          keepReasoning: params.keepReasoning,
-          intermediateToolMessages,
-          multiTurnEnabled: params.multiTurnEnabled,
-          multiTurnCount: params.multiTurnCount,
-          maxNewTokens: remainingBudget,
-          countTokens: countTokensSync,
-        });
-        for (let iter = 0; iter < 16; iter++) {
-          const missing = new Set<string>();
-          built = buildPrompt({
-            currentUserMessage: params.userMessage,
-            historyOnActiveBranch: params.history,
-            systemPrompt: params.systemPrompt,
-            toolsSystemPrompt: toolsSysPrompt,
-            modelId: params.modelId,
-            boris2PromptMode: params.boris2PromptMode,
-            reasoningEnabled: params.reasoningEnabled,
-            keepReasoning: params.keepReasoning,
-            intermediateToolMessages,
-            multiTurnEnabled: params.multiTurnEnabled,
-            multiTurnCount: params.multiTurnCount,
-            maxNewTokens: remainingBudget,
-            countTokens: (s) => {
-              const v = tokCache.get(s);
-              if (v === undefined) missing.add(s);
-              return v ?? Math.ceil(s.length / 3) + 16;
-            },
-          });
-          if (missing.size === 0) break;
-          await Promise.all(Array.from(missing, (s) => warmTokenCount(s)));
-        }
-
-        const promptIds = await inferenceClient.encodeText(built.serialized, params.modelId);
-        if (round === 0) {
-          agentPromptTokens = promptIds.length;
-          if (sharedPromptTokens === 0) sharedPromptTokens = promptIds.length;
-        }
-        const effectiveMaxNew = Math.max(
-          16,
-          Math.min(remainingBudget, manifest.contextLength - promptIds.length)
-        );
-        if (promptIds.length >= manifest.contextLength - 24) break;
-
-        const genRes = await inferenceClient.generate(
-          {
-            promptIds,
-            maxNewTokens: effectiveMaxNew,
-            doSample: params.doSample,
-            temperature: temp,
-            topP: params.topP,
-            topK: params.topK,
-            seed:
-              params.seed != null && Number.isFinite(params.seed)
-                ? params.seed + i * 101 + round
-                : null,
-            repetitionPenalty: params.repetitionPenalty,
-            stopStrings: built.stopStrings,
-            stopTokenIds: manifest.stopTokenIds,
-            eosTokenId: manifest.architecture.eosTokenId,
-            suppressTokenIds: manifest.suppressedTokenIds,
-          },
-          () => {}
-        );
-        lastBackend = genRes.backend;
-        agentGenTokens += genRes.generatedTokens;
-        totalGeneratedTokens += genRes.generatedTokens;
-        if (isLoopedOutput(genRes.generatedIds)) agentLooped = true;
-
-        const rawRoundText =
-          (built.assistantOpeningPrefix || '') +
-          (genRes.cleanText ?? genRes.rawText);
-        agentOut = !params.reasoningEnabled && manifest.supportsChatML
-          ? EMPTY_THINK_PREFIX + withoutExtraThinking(rawRoundText)
-          : rawRoundText;
-
-        if (agentTools.length === 0 || params.isCancelled()) break;
-
-        const calls = parseToolCalls(agentOut);
-        if (calls.length === 0) break;
-
-        const roundToolResults: string[] = [];
-        let limitHit = false;
-        for (let k = 0; k < calls.length; k++) {
-          if (params.isCancelled() || params.abortSignal?.aborted) break;
-          const call = calls[k];
-          const thinkBody = k === 0 ? extractThinkingBody(agentOut) : '';
-          if (
-            call.name === 'calculator' &&
-            steps.filter((s) => s.tool === 'calculator').length >= MAX_TOOL_CALCS
-          ) {
-            limitHit = true;
-            break;
-          }
-          if (
-            call.name === 'web_search' &&
-            steps.filter((s) => s.tool === 'search').length >= MAX_TOOL_SEARCHES
-          ) {
-            limitHit = true;
-            break;
-          }
-          if (
-            call.name !== 'calculator' &&
-            call.name !== 'web_search' &&
-            steps.filter((s) => s.tool !== 'calculator' && s.tool !== 'search').length >=
-              MAX_OTHER_TOOL_CALLS
-          ) {
-            limitHit = true;
-            break;
-          }
-
-          const cacheKey = `${call.name}:${JSON.stringify(call.arguments)}`;
-          let outcome = toolCache.get(cacheKey);
-          if (outcome) {
-            outcome = {
-              modelText: outcome.modelText,
-              step: { ...outcome.step, think: thinkBody },
-            };
-          } else {
-            outcome = await executeToolCall(
-              call.name,
-              call.arguments,
-              agentTools,
-              thinkBody,
-              params.abortSignal
-            );
-            if (params.isCancelled() || params.abortSignal?.aborted) {
-              break;
-            }
-            toolCache.set(cacheKey, outcome);
-          }
-
-          steps.push(outcome.step);
-          roundToolResults.push(outcome.modelText);
-          totalToolsUsed++;
-        }
-        if (limitHit || roundToolResults.length === 0 || params.isCancelled()) break;
-        intermediateToolMessages.push({
-          role: 'assistant',
-          content: ensureClosedToolCallMarkup(agentOut),
-        });
-        for (const r of roundToolResults) {
-          intermediateToolMessages.push({ role: 'tool', content: r });
-        }
-      }
-
-      const vis = extractVisibleAnswer(
-        agentOut,
-        params.reasoningEnabled && manifest.isReasoningModel
-      );
-      const valid = vis.complete && !agentLooped && vis.visible.trim().length > 0;
-      instances.push({
-        id: i,
-        hasTools: useTools,
-        output: agentOut,
-        visible: vis.visible,
-        thinking: vis.thinking,
-        answer: vis.answer,
-        valid,
-        looped: agentLooped,
-        steps,
-        tokens: agentGenTokens,
-        promptTokens: agentPromptTokens,
-      });
-      agentStates[i] = 'done';
-    } catch {
-      agentStates[i] = 'error';
-    }
-
-    params.onProgress({
-      phase: 'generating',
-      total: n,
-      done: instances.length,
-      active: 0,
-      tools: totalToolsUsed,
-      toolMode: toolRoute.mode,
-      toolProb: toolRoute.prob,
-      agentStates: [...agentStates],
-    });
+  for (let round = 0; round < MAX_AGENT_TOOL_ROUNDS; round++) {
+    if (params.isCancelled()) break;
+    if (round > 0 && performance.now() - tStart >= timeBudgetMs) break;
 
     // Early unanimous consensus termination once >= 80% (min 4) of large swarms strongly agree
     if (n >= 5 && instances.length >= Math.max(4, Math.ceil(n * 0.8))) {
@@ -690,7 +522,340 @@ export async function runAgentSwarm(params: RunSwarmParams): Promise<AgentSwarmO
         }
       }
     }
+
+    const pending = contexts.filter((ctx) => !ctx.done && !ctx.errored);
+    if (pending.length === 0) break;
+
+    const promptGroupCache = new Map<string, BuiltPromptEntry>();
+    const waveCandidates: SwarmBatchCandidateSpec[] = [];
+    const waveContextById = new Map<number, { ctx: AgentContext; built: BuiltPromptEntry }>();
+
+    for (const ctx of pending) {
+      if (params.isCancelled()) break;
+      if (round > 0 && ctx.agentGenTokens >= params.maxNewTokens) {
+        finalizeContext(ctx);
+        continue;
+      }
+      const remainingBudget = Math.max(32, params.maxNewTokens - ctx.agentGenTokens);
+      const groupKey = `${ctx.hasTools ? '1' : '0'}:${remainingBudget}:${JSON.stringify(
+        ctx.intermediateToolMessages
+      )}`;
+
+      let entry = promptGroupCache.get(groupKey);
+      if (!entry) {
+        let built = buildPrompt({
+          currentUserMessage: params.userMessage,
+          historyOnActiveBranch: params.history,
+          systemPrompt: params.systemPrompt,
+          toolsSystemPrompt: ctx.toolsSysPrompt,
+          modelId: params.modelId,
+          boris2PromptMode: params.boris2PromptMode,
+          reasoningEnabled: params.reasoningEnabled,
+          keepReasoning: params.keepReasoning,
+          intermediateToolMessages: ctx.intermediateToolMessages,
+          multiTurnEnabled: params.multiTurnEnabled,
+          multiTurnCount: params.multiTurnCount,
+          maxNewTokens: remainingBudget,
+          countTokens: countTokensSync,
+        });
+        for (let iter = 0; iter < 16; iter++) {
+          const missing = new Set<string>();
+          built = buildPrompt({
+            currentUserMessage: params.userMessage,
+            historyOnActiveBranch: params.history,
+            systemPrompt: params.systemPrompt,
+            toolsSystemPrompt: ctx.toolsSysPrompt,
+            modelId: params.modelId,
+            boris2PromptMode: params.boris2PromptMode,
+            reasoningEnabled: params.reasoningEnabled,
+            keepReasoning: params.keepReasoning,
+            intermediateToolMessages: ctx.intermediateToolMessages,
+            multiTurnEnabled: params.multiTurnEnabled,
+            multiTurnCount: params.multiTurnCount,
+            maxNewTokens: remainingBudget,
+            countTokens: (s) => {
+              const v = tokCache.get(s);
+              if (v === undefined) missing.add(s);
+              return v ?? Math.ceil(s.length / 3) + 16;
+            },
+          });
+          if (missing.size === 0) break;
+          await Promise.all(Array.from(missing, (s) => warmTokenCount(s)));
+        }
+
+        let promptIds = encodedPromptCache.get(built.serialized);
+        if (!promptIds) {
+          promptIds = await inferenceClient.encodeText(built.serialized, params.modelId);
+          encodedPromptCache.set(built.serialized, promptIds);
+        }
+        entry = {
+          serialized: built.serialized,
+          stopStrings: built.stopStrings,
+          assistantOpeningPrefix: built.assistantOpeningPrefix || '',
+          promptIds,
+        };
+        promptGroupCache.set(groupKey, entry);
+      }
+
+      if (round === 0) {
+        ctx.agentPromptTokens = entry.promptIds.length;
+        if (sharedPromptTokens === 0) sharedPromptTokens = entry.promptIds.length;
+      }
+
+      if (entry.promptIds.length >= manifest.contextLength - 24) {
+        finalizeContext(ctx);
+        continue;
+      }
+
+      const effectiveMaxNew = Math.max(
+        16,
+        Math.min(remainingBudget, manifest.contextLength - entry.promptIds.length)
+      );
+
+      waveContextById.set(ctx.id, { ctx, built: entry });
+      waveCandidates.push({
+        id: ctx.id,
+        promptIds: entry.promptIds,
+        maxNewTokens: effectiveMaxNew,
+        doSample: params.doSample,
+        temperature: temp,
+        topP: params.topP,
+        topK: params.topK,
+        seed:
+          params.seed != null && Number.isFinite(params.seed)
+            ? params.seed + ctx.id * 101 + round
+            : null,
+        repetitionPenalty: params.repetitionPenalty,
+        stopStrings: entry.stopStrings,
+      });
+    }
+
+    if (waveCandidates.length === 0 || params.isCancelled()) break;
+
+    for (const c of waveCandidates) {
+      agentStates[c.id] = 'running';
+    }
+    params.onProgress({
+      phase: 'generating',
+      total: n,
+      done: instances.length,
+      active: waveCandidates.length,
+      tools: totalToolsUsed,
+      toolMode: toolRoute.mode,
+      toolProb: toolRoute.prob,
+      agentStates: [...agentStates],
+    });
+
+    try {
+      const batchRes = await inferenceClient.generateSwarmBatch(
+        {
+          candidates: waveCandidates,
+          eosTokenId: manifest.architecture.eosTokenId,
+          stopTokenIds: manifest.stopTokenIds,
+          suppressTokenIds: manifest.suppressedTokenIds,
+          checkLooped: true,
+        },
+        (ev) => {
+          const activeSet = new Set(ev.activeIds);
+          const completedSet = new Set(ev.completedIds);
+          let uiDoneCount = instances.length;
+          for (const c of waveCandidates) {
+            const ctx = waveContextById.get(c.id)?.ctx;
+            if (!ctx || ctx.done || ctx.errored) continue;
+            if (activeSet.has(c.id)) {
+              agentStates[c.id] = 'running';
+            } else if (completedSet.has(c.id)) {
+              const noMoreRounds =
+                ctx.agentTools.length === 0 || round + 1 >= MAX_AGENT_TOOL_ROUNDS;
+              agentStates[c.id] = noMoreRounds ? 'done' : 'running';
+              if (noMoreRounds) uiDoneCount++;
+            }
+          }
+          params.onProgress({
+            phase: 'generating',
+            total: n,
+            done: uiDoneCount,
+            active: ev.activeIds.length,
+            tools: totalToolsUsed,
+            toolMode: toolRoute.mode,
+            toolProb: toolRoute.prob,
+            agentStates: [...agentStates],
+          });
+        }
+      );
+
+      lastBackend = batchRes.backend;
+      totalDecodeMs += batchRes.decodeMs;
+      const resultById = new Map(batchRes.results.map((r) => [r.id, r]));
+
+      interface PendingToolAgent {
+        ctx: AgentContext;
+        calls: Array<{ name: string; arguments: Record<string, unknown> }>;
+      }
+      const waveToolAgents: PendingToolAgent[] = [];
+      const uniqueToolKeys = new Map<
+        string,
+        { name: string; arguments: Record<string, unknown>; tools: ToolDefinition[] }
+      >();
+
+      for (const spec of waveCandidates) {
+        const entry = waveContextById.get(spec.id);
+        if (!entry) continue;
+        const { ctx, built } = entry;
+        const candRes = resultById.get(spec.id);
+        if (!candRes || candRes.finishReason === 'error') {
+          ctx.errored = true;
+          agentStates[ctx.id] = 'error';
+          continue;
+        }
+
+        ctx.agentGenTokens += candRes.generatedTokens;
+        totalGeneratedTokens += candRes.generatedTokens;
+        if (candRes.looped) ctx.agentLooped = true;
+
+        const rawRoundText =
+          built.assistantOpeningPrefix + (candRes.cleanText ?? candRes.rawText);
+        ctx.agentOut =
+          !params.reasoningEnabled && manifest.supportsChatML
+            ? EMPTY_THINK_PREFIX + withoutExtraThinking(rawRoundText)
+            : rawRoundText;
+
+        if (
+          ctx.agentTools.length === 0 ||
+          params.isCancelled() ||
+          ctx.agentLooped ||
+          round + 1 >= MAX_AGENT_TOOL_ROUNDS
+        ) {
+          finalizeContext(ctx);
+          continue;
+        }
+
+        const parsedCalls = parseToolCalls(ctx.agentOut);
+        if (parsedCalls.length === 0) {
+          finalizeContext(ctx);
+          continue;
+        }
+
+        let calcCount = ctx.steps.filter((s) => s.tool === 'calculator').length;
+        let searchCount = ctx.steps.filter((s) => s.tool === 'search').length;
+        let otherCount = ctx.steps.filter(
+          (s) => s.tool !== 'calculator' && s.tool !== 'search'
+        ).length;
+        const allowedCalls: Array<{ name: string; arguments: Record<string, unknown> }> = [];
+        for (const call of parsedCalls) {
+          if (call.name === 'calculator') {
+            if (calcCount >= MAX_TOOL_CALCS) break;
+            calcCount++;
+          } else if (call.name === 'web_search') {
+            if (searchCount >= MAX_TOOL_SEARCHES) break;
+            searchCount++;
+          } else {
+            if (otherCount >= MAX_OTHER_TOOL_CALLS) break;
+            otherCount++;
+          }
+          allowedCalls.push(call);
+          const cacheKey = `${call.name}:${JSON.stringify(call.arguments)}`;
+          if (!toolCache.has(cacheKey) && !uniqueToolKeys.has(cacheKey)) {
+            uniqueToolKeys.set(cacheKey, {
+              name: call.name,
+              arguments: call.arguments,
+              tools: ctx.agentTools,
+            });
+          }
+        }
+
+        if (allowedCalls.length === 0) {
+          finalizeContext(ctx);
+          continue;
+        }
+        waveToolAgents.push({ ctx, calls: allowedCalls });
+      }
+
+      if (uniqueToolKeys.size > 0 && !params.isCancelled() && !params.abortSignal?.aborted) {
+        await Promise.all(
+          Array.from(uniqueToolKeys.entries()).map(async ([cacheKey, item]) => {
+            if (toolCache.has(cacheKey)) return;
+            let p = inflightToolExecs.get(cacheKey);
+            if (!p) {
+              p = executeToolCall(
+                item.name,
+                item.arguments,
+                item.tools,
+                '',
+                params.abortSignal
+              ).then((outcome) => {
+                inflightToolExecs.delete(cacheKey);
+                if (!params.isCancelled() && !params.abortSignal?.aborted) {
+                  toolCache.set(cacheKey, outcome);
+                }
+                return outcome;
+              });
+              inflightToolExecs.set(cacheKey, p);
+            }
+            await p;
+          })
+        );
+      }
+
+      for (const { ctx, calls } of waveToolAgents) {
+        if (params.isCancelled() || params.abortSignal?.aborted) {
+          finalizeContext(ctx);
+          continue;
+        }
+        const roundToolResults: string[] = [];
+        for (let k = 0; k < calls.length; k++) {
+          const call = calls[k];
+          const thinkBody = k === 0 ? extractThinkingBody(ctx.agentOut) : '';
+          const cacheKey = `${call.name}:${JSON.stringify(call.arguments)}`;
+          const cached = toolCache.get(cacheKey);
+          if (!cached) {
+            break;
+          }
+          ctx.steps.push({ ...cached.step, think: thinkBody });
+          roundToolResults.push(cached.modelText);
+          totalToolsUsed++;
+        }
+        if (roundToolResults.length === 0) {
+          finalizeContext(ctx);
+          continue;
+        }
+        ctx.intermediateToolMessages.push({
+          role: 'assistant',
+          content: ensureClosedToolCallMarkup(ctx.agentOut),
+        });
+        for (const r of roundToolResults) {
+          ctx.intermediateToolMessages.push({ role: 'tool', content: r });
+        }
+      }
+    } catch {
+      for (const c of waveCandidates) {
+        const ctx = waveContextById.get(c.id)?.ctx;
+        if (ctx && !ctx.done) {
+          ctx.errored = true;
+          agentStates[ctx.id] = 'error';
+        }
+      }
+    }
+
+    params.onProgress({
+      phase: 'generating',
+      total: n,
+      done: instances.length,
+      active: 0,
+      tools: totalToolsUsed,
+      toolMode: toolRoute.mode,
+      toolProb: toolRoute.prob,
+      agentStates: [...agentStates],
+    });
   }
+
+  // Finalize any agents still holding an unfinalized round output when max-rounds or budget ends
+  for (const ctx of contexts) {
+    if (!ctx.done && !ctx.errored && ctx.agentOut) {
+      finalizeContext(ctx);
+    }
+  }
+  instances.sort((a, b) => a.id - b.id);
 
   const genMs = Math.max(1, Math.round(performance.now() - tGenStart));
 
@@ -904,7 +1069,10 @@ export async function runAgentSwarm(params: RunSwarmParams): Promise<AgentSwarmO
     promptTokens: winner.promptTokens || sharedPromptTokens,
     totalGeneratedTokens,
     latencyMs: totalMs,
-    tokensPerSec: totalGeneratedTokens / Math.max(0.001, genMs / 1000),
+    tokensPerSec:
+      totalDecodeMs > 0 && totalGeneratedTokens > 0
+        ? totalGeneratedTokens / Math.max(0.001, totalDecodeMs / 1000)
+        : totalGeneratedTokens / Math.max(0.001, genMs / 1000),
     backend: lastBackend,
     agentMeta,
   };

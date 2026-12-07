@@ -52,11 +52,59 @@ export interface GenerationResult {
   promptTokens: number;
   generatedTokens: number;
   ttftMs: number;
+  decodeMs?: number;
   totalMs: number;
   tokensPerSec: number;
   backend: BackendKind;
   precision: PrecisionKind;
   modelId?: ModelId;
+}
+
+export interface SwarmBatchCandidateSpec {
+  id: number;
+  promptIds: number[];
+  maxNewTokens: number;
+  doSample?: boolean;
+  temperature: number;
+  topP: number;
+  topK?: number;
+  seed?: number | null;
+  repetitionPenalty?: number;
+  stopStrings: string[];
+}
+
+export interface SwarmBatchRequest {
+  candidates: SwarmBatchCandidateSpec[];
+  eosTokenId: number;
+  stopTokenIds?: number[];
+  suppressTokenIds?: number[];
+  checkLooped?: boolean;
+}
+
+export interface SwarmBatchCandidateResult {
+  id: number;
+  generatedIds: number[];
+  rawText: string;
+  cleanText: string;
+  finishReason: FinishReason;
+  promptTokens: number;
+  generatedTokens: number;
+  looped: boolean;
+}
+
+export interface SwarmBatchProgressEvent {
+  activeIds: number[];
+  completedIds: number[];
+  totalTokens: number;
+  tokensPerSec: number;
+}
+
+export interface SwarmBatchResult {
+  results: SwarmBatchCandidateResult[];
+  backend: BackendKind;
+  decodeMs: number;
+  totalMs: number;
+  tokensPerSec: number;
 }
 
 export interface AdapterDetails {
@@ -83,6 +131,10 @@ export interface EngineStatus {
 export interface InferenceEngine {
   load(onProgress: (p: LoadProgress) => void, signal?: AbortSignal): Promise<void>;
   generate(req: GenerateRequest, onToken: (t: TokenEvent) => void): Promise<GenerationResult>;
+  generateSwarmBatch?(
+    req: SwarmBatchRequest,
+    onProgress: (ev: SwarmBatchProgressEvent) => void
+  ): Promise<SwarmBatchResult>;
   scoreOptions?(req: ScoreOptionsRequest): Promise<number[]>;
   abort(): void;
   unload(): Promise<void>;

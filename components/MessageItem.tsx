@@ -421,6 +421,7 @@ function AssistantColumn({
   metadata,
   isThisStreaming,
   thinkingStartTimeMs,
+  thinkingAccumMs,
   expandThinkingByDefault,
   isGenerating,
   onRetry,
@@ -436,6 +437,7 @@ function AssistantColumn({
   metadata?: AssistantMetadata;
   isThisStreaming: boolean;
   thinkingStartTimeMs: number | null;
+  thinkingAccumMs: number;
   expandThinkingByDefault: boolean;
   isGenerating: boolean;
   onRetry?: () => void;
@@ -455,7 +457,10 @@ function AssistantColumn({
     thinkingOverride && thinkingOverride.forStreaming === isThisStreaming
       ? thinkingOverride.open
       : defaultThinkingOpen;
-  const [elapsedSec, setElapsedSec] = useState<number>(0);
+  const [liveThinkSample, setLiveThinkSample] = useState<{
+    startMs: number;
+    elapsedMs: number;
+  } | null>(null);
   const [thinkingCopied, setThinkingCopied] = useState(false);
   const thinkCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -466,21 +471,40 @@ function AssistantColumn({
   }, []);
 
   useEffect(() => {
-    if (!isThisStreaming || !thinkingStartTimeMs) return;
+    if (!isThisStreaming || thinkingStartTimeMs === null) return;
+    const startMs = thinkingStartTimeMs;
     const tick = () => {
-      setElapsedSec(Math.max(1, Math.round((Date.now() - thinkingStartTimeMs) / 1000)));
+      setLiveThinkSample({
+        startMs,
+        elapsedMs: Math.max(0, Date.now() - startMs),
+      });
     };
-    tick();
-    const id = setInterval(tick, 500);
-    return () => clearInterval(id);
+    const initTimer = setTimeout(tick, 0);
+    const id = setInterval(tick, 250);
+    return () => {
+      clearTimeout(initTimer);
+      clearInterval(id);
+    };
   }, [isThisStreaming, thinkingStartTimeMs]);
 
-  const recordedThinkMs = metadata?.thinkingDurationMs ?? metadata?.totalMs;
+  const liveThinkMs =
+    isThisStreaming && thinkingStartTimeMs !== null
+      ? thinkingAccumMs +
+        (liveThinkSample && liveThinkSample.startMs === thinkingStartTimeMs
+          ? liveThinkSample.elapsedMs
+          : 0)
+      : thinkingAccumMs;
+
+  const recordedThinkMs = metadata?.thinkingDurationMs;
   const durationLabel = isThisStreaming
-    ? elapsedSec > 0
-      ? `Thinking · ${elapsedSec}s`
-      : 'Thinking…'
-    : recordedThinkMs
+    ? thinkingStartTimeMs !== null
+      ? liveThinkMs >= 500
+        ? `Thinking · ${Math.max(1, Math.round(liveThinkMs / 1000))}s`
+        : 'Thinking…'
+      : thinkingAccumMs > 0
+        ? `Thought for ${Math.max(1, Math.round(thinkingAccumMs / 1000))}s`
+        : 'Thinking…'
+    : recordedThinkMs && recordedThinkMs > 0
       ? `Thought for ${Math.max(1, Math.round(recordedThinkMs / 1000))}s`
       : 'Reasoning';
 
@@ -656,8 +680,10 @@ export const MessageItem = React.memo(function MessageItem({
     isGenerating,
     isPrimaryStreaming,
     isCompareStreaming,
-    primaryStartTimeMs,
-    compareStartTimeMs,
+    primaryThinkStartMs,
+    primaryThinkAccumMs,
+    compareThinkStartMs,
+    compareThinkAccumMs,
     branchSiblingsCount,
     branchIndex,
   } = useAppStore(
@@ -677,8 +703,10 @@ export const MessageItem = React.memo(function MessageItem({
         isGenerating: s.isGenerating,
         isPrimaryStreaming: primaryStreaming,
         isCompareStreaming: compareStreaming,
-        primaryStartTimeMs: primaryStreaming ? s.primaryStartTimeMs : null,
-        compareStartTimeMs: compareStreaming ? s.compareStartTimeMs : null,
+        primaryThinkStartMs: primaryStreaming ? s.primaryThinkStartMs : null,
+        primaryThinkAccumMs: primaryStreaming ? s.primaryThinkAccumMs : 0,
+        compareThinkStartMs: compareStreaming ? s.compareThinkStartMs : null,
+        compareThinkAccumMs: compareStreaming ? s.compareThinkAccumMs : 0,
         branchSiblingsCount: bi.siblings.length,
         branchIndex: bi.index,
       };
@@ -811,7 +839,7 @@ export const MessageItem = React.memo(function MessageItem({
                 type="button"
                 onClick={handleCopy}
                 aria-label="Copy message"
-                className="inline-flex min-h-9 items-center gap-1 rounded-md px-2 py-1 opacity-100 transition-opacity hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100"
+                className="inline-flex min-h-9 items-center gap-1 rounded-md px-2 py-1 hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
               >
                 {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
                 <span>{copied ? 'Copied' : 'Copy'}</span>
@@ -824,7 +852,7 @@ export const MessageItem = React.memo(function MessageItem({
                   setIsEditing(true);
                 }}
                 aria-label="Edit message"
-                className="inline-flex min-h-9 items-center gap-1 rounded-md px-2 py-1 opacity-100 transition-opacity hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] disabled:opacity-30 focus-visible:outline-2 focus-visible:outline-[var(--accent)] md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100"
+                className="inline-flex min-h-9 items-center gap-1 rounded-md px-2 py-1 hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] disabled:opacity-30 focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
               >
                 <Pencil className="h-3.5 w-3.5" />
                 <span>Edit</span>
@@ -868,7 +896,8 @@ export const MessageItem = React.memo(function MessageItem({
               agent={node.agent}
               metadata={node.metadata}
               isThisStreaming={isPrimaryStreaming}
-              thinkingStartTimeMs={primaryStartTimeMs}
+              thinkingStartTimeMs={primaryThinkStartMs}
+              thinkingAccumMs={primaryThinkAccumMs}
               expandThinkingByDefault={expandThinkingByDefault}
               isGenerating={isGenerating}
               onRetry={() => void regenerateAssistantNode(node.id)}
@@ -886,7 +915,8 @@ export const MessageItem = React.memo(function MessageItem({
               agent={node.compareResult.agent}
               metadata={node.compareResult.metadata}
               isThisStreaming={isCompareStreaming}
-              thinkingStartTimeMs={compareStartTimeMs}
+              thinkingStartTimeMs={compareThinkStartMs}
+              thinkingAccumMs={compareThinkAccumMs}
               expandThinkingByDefault={expandThinkingByDefault}
               isGenerating={isGenerating}
               onRetry={() => void retryCompareSlot(node.id)}
@@ -905,7 +935,8 @@ export const MessageItem = React.memo(function MessageItem({
             agent={node.agent}
             metadata={node.metadata}
             isThisStreaming={isPrimaryStreaming}
-            thinkingStartTimeMs={primaryStartTimeMs}
+            thinkingStartTimeMs={primaryThinkStartMs}
+            thinkingAccumMs={primaryThinkAccumMs}
             expandThinkingByDefault={expandThinkingByDefault}
             isGenerating={isGenerating}
             onRetry={() => void regenerateAssistantNode(node.id)}

@@ -6,6 +6,9 @@ import type {
   GenerationResult,
   LoadProgress,
   ScoreOptionsRequest,
+  SwarmBatchProgressEvent,
+  SwarmBatchRequest,
+  SwarmBatchResult,
   TokenEvent,
 } from './types';
 import type {
@@ -20,6 +23,7 @@ interface PendingCall {
   reject: (err: Error & { code?: string }) => void;
   onProgress?: (p: LoadProgress) => void;
   onToken?: (t: TokenEvent) => void;
+  onSwarmProgress?: (ev: SwarmBatchProgressEvent) => void;
   onDiagProgress?: (msg: string, completed: number, total: number) => void;
 }
 
@@ -51,6 +55,8 @@ class InferenceWorkerClient {
           call.onProgress?.(msg.progress);
         } else if (msg.type === 'token') {
           call.onToken?.(msg.event);
+        } else if (msg.type === 'swarmBatchProgress') {
+          call.onSwarmProgress?.(msg.event);
         } else if (msg.type === 'diagProgress') {
           call.onDiagProgress?.(msg.message, msg.completed, msg.total);
         } else if (msg.type === 'result') {
@@ -100,6 +106,7 @@ class InferenceWorkerClient {
     callbacks?: {
       onProgress?: (p: LoadProgress) => void;
       onToken?: (t: TokenEvent) => void;
+      onSwarmProgress?: (ev: SwarmBatchProgressEvent) => void;
       onDiagProgress?: (msg: string, completed: number, total: number) => void;
     },
     transfer?: Transferable[]
@@ -152,6 +159,16 @@ class InferenceWorkerClient {
     onToken: (t: TokenEvent) => void
   ): Promise<GenerationResult> {
     return this.call<GenerationResult>({ type: 'generate', request }, { onToken });
+  }
+
+  public generateSwarmBatch(
+    request: SwarmBatchRequest,
+    onSwarmProgress: (ev: SwarmBatchProgressEvent) => void
+  ): Promise<SwarmBatchResult> {
+    return this.call<SwarmBatchResult>(
+      { type: 'generateSwarmBatch', request },
+      { onSwarmProgress }
+    );
   }
 
   public scoreOptions(request: ScoreOptionsRequest): Promise<number[]> {

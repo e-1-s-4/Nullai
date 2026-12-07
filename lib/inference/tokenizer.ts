@@ -357,6 +357,51 @@ export class Boris2Tokenizer {
     return parts.join('');
   }
 
+  public createStreamingDecoder(options?: { skipSpecialTokens?: boolean }): {
+    pushToken: (id: number) => string;
+    flush: () => string;
+  } {
+    const skipSpecial = options?.skipSpecialTokens ?? false;
+    let streamDecoder = new TextDecoder('utf-8', { fatal: false });
+    const resetStream = () => {
+      const tail = streamDecoder.decode(new Uint8Array(0), { stream: false });
+      streamDecoder = new TextDecoder('utf-8', { fatal: false });
+      return tail;
+    };
+    const byteScratch: number[] = [];
+
+    return {
+      pushToken: (id: number): string => {
+        if (id < 0 || id >= this.idToToken.length) return '';
+        if (this.specialTokenIds.has(id)) {
+          if (skipSpecial) return '';
+          return resetStream() + this.idToToken[id];
+        }
+        const tok = this.idToToken[id];
+        let out = '';
+        byteScratch.length = 0;
+        for (let j = 0; j < tok.length; j++) {
+          const b = CHAR_TO_BYTE.get(tok[j]);
+          if (b !== undefined) {
+            byteScratch.push(b);
+          } else {
+            if (byteScratch.length > 0) {
+              out += streamDecoder.decode(new Uint8Array(byteScratch), { stream: true });
+              byteScratch.length = 0;
+            }
+            out += resetStream();
+            out += tok[j];
+          }
+        }
+        if (byteScratch.length > 0) {
+          out += streamDecoder.decode(new Uint8Array(byteScratch), { stream: true });
+        }
+        return out;
+      },
+      flush: (): string => resetStream(),
+    };
+  }
+
   public countTokens(text: string): number {
     return this.encode(text).length;
   }

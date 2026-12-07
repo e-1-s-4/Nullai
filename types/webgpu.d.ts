@@ -83,6 +83,12 @@ interface GPUQueue {
   ): void;
 }
 
+type GPUErrorFilter = 'validation' | 'out-of-memory' | 'internal';
+
+interface GPUError {
+  readonly message: string;
+}
+
 interface GPUDevice {
   readonly queue: GPUQueue;
   readonly lost: Promise<GPUDeviceLostInfo>;
@@ -101,6 +107,8 @@ interface GPUDevice {
     entries: Array<{ binding: number; resource: { buffer: GPUBuffer } }>;
   }): GPUBindGroup;
   createCommandEncoder(): GPUCommandEncoder;
+  pushErrorScope(filter: GPUErrorFilter): void;
+  popErrorScope(): Promise<GPUError | null>;
   destroy(): void;
 }
 

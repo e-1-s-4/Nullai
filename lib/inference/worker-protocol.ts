@@ -6,6 +6,8 @@ import type {
   GenerationResult,
   LoadProgress,
   ScoreOptionsRequest,
+  SwarmBatchProgressEvent,
+  SwarmBatchRequest,
   TokenEvent,
 } from './types';
 
@@ -87,6 +89,7 @@ export type WorkerInboundMessage =
       preferredBackend?: 'auto' | BackendKind;
     }
   | { id: string; type: 'generate'; request: GenerateRequest }
+  | { id: string; type: 'generateSwarmBatch'; request: SwarmBatchRequest }
   | { id: string; type: 'scoreOptions'; request: ScoreOptionsRequest }
   | { id: string; type: 'abort' }
   | { id: string; type: 'unload' }
@@ -108,6 +111,7 @@ export type WorkerInboundMessage =
 export type WorkerOutboundMessage =
   | { id: string; type: 'progress'; progress: LoadProgress }
   | { id: string; type: 'token'; event: TokenEvent }
+  | { id: string; type: 'swarmBatchProgress'; event: SwarmBatchProgressEvent }
   | { id: string; type: 'result'; payload: unknown }
   | {
       id: string;

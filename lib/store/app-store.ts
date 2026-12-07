@@ -152,6 +152,10 @@ export interface AppState {
   activeCompareStreamingNodeId: string | null;
   primaryStartTimeMs: number | null;
   compareStartTimeMs: number | null;
+  primaryThinkStartMs: number | null;
+  primaryThinkAccumMs: number;
+  compareThinkStartMs: number | null;
+  compareThinkAccumMs: number;
   liveTokensPerSec: number;
   liveWarning: string | null;
   liveContextUsed: number;
@@ -326,6 +330,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   activeCompareStreamingNodeId: null,
   primaryStartTimeMs: null,
   compareStartTimeMs: null,
+  primaryThinkStartMs: null,
+  primaryThinkAccumMs: 0,
+  compareThinkStartMs: null,
+  compareThinkAccumMs: 0,
   liveTokensPerSec: 0,
   liveWarning: null,
   liveContextUsed: 0,
@@ -725,6 +733,10 @@ export const useAppStore = create<AppState>((set, get) => ({
             activeCompareStreamingNodeId: null,
             primaryStartTimeMs: null,
             compareStartTimeMs: null,
+            primaryThinkStartMs: null,
+            primaryThinkAccumMs: 0,
+            compareThinkStartMs: null,
+            compareThinkAccumMs: 0,
             swarmProgress: null,
           }
         : {}),
@@ -1387,12 +1399,16 @@ async function executeSlotTrajectory({
   if (slot === 'compare') {
     set({
       compareStartTimeMs: slotStartMs,
+      compareThinkStartMs: null,
+      compareThinkAccumMs: 0,
       liveTokensPerSec: 0,
       activeCompareStreamingNodeId: asstNodeId,
     });
   } else {
     set({
       primaryStartTimeMs: slotStartMs,
+      primaryThinkStartMs: null,
+      primaryThinkAccumMs: 0,
       liveTokensPerSec: 0,
     });
   }
@@ -1501,6 +1517,36 @@ async function executeSlotTrajectory({
 
   // 2. Single-trajectory generation + optional Tool Call Loop
   let checkpointTimer: ReturnType<typeof setInterval> | null = null;
+  let thinkSpanStartMs: number | null = null;
+  let thinkAccumMs = 0;
+
+  const syncThinkTimer = () => {
+    if (slot === 'compare') {
+      set({
+        compareThinkStartMs: thinkSpanStartMs,
+        compareThinkAccumMs: thinkAccumMs,
+      });
+    } else {
+      set({
+        primaryThinkStartMs: thinkSpanStartMs,
+        primaryThinkAccumMs: thinkAccumMs,
+      });
+    }
+  };
+  const startOrResumeThinking = () => {
+    if (thinkSpanStartMs === null) {
+      thinkSpanStartMs = Date.now();
+      syncThinkTimer();
+    }
+  };
+  const pauseThinking = () => {
+    if (thinkSpanStartMs !== null) {
+      thinkAccumMs += Math.max(0, Date.now() - thinkSpanStartMs);
+      thinkSpanStartMs = null;
+      syncThinkTimer();
+    }
+  };
+
   try {
     const tokenCache = new Map<string, number>();
     const encodeAsync = (s: string) => inferenceClient.encodeText(s, targetModelId);
@@ -1520,6 +1566,7 @@ async function executeSlotTrajectory({
 
     let totalGeneratedTokens = 0;
     let totalMs = 0;
+    let totalDecodeMs = 0;
     let firstRoundPromptTokens = 0;
     let firstRoundTtftMs = 0;
     let lastTps = 0;
@@ -1529,7 +1576,6 @@ async function executeSlotTrajectory({
     let accumulatedThinking = '';
     let finalThinking = '';
     let finalAnswer = '';
-    let thinkingEndedMs: number | null = null;
     let effectiveBudgetForMetadata = resolved.maxNewTokens;
     let previousMessagesIncluded = 0;
 
@@ -1616,15 +1662,12 @@ async function executeSlotTrajectory({
       let rafPendingLocal = false;
 
       const flushStreamUi = (tps: number) => {
-        lastTps = tps;
+        if (tps > 0) lastTps = tps;
         if (roundParser) {
           const parsed = roundParser.current();
           const combinedThinking = [accumulatedThinking, parsed.thinking]
             .filter(Boolean)
             .join('\n\n');
-          if (thinkingEndedMs === null && parsed.answer.length > 0 && combinedThinking.length > 0) {
-            thinkingEndedMs = Date.now();
-          }
           const transientSteps = parsed.pendingToolCall
             ? [
                 ...steps,
@@ -1660,7 +1703,7 @@ async function executeSlotTrajectory({
           });
         }
         set({
-          liveTokensPerSec: tps,
+          liveTokensPerSec: tps > 0 ? tps : lastTps,
           liveContextUsed: promptIds.length + roundGenCount,
           liveContextWindow: manifest.contextLength,
         });
@@ -1686,11 +1729,19 @@ async function executeSlotTrajectory({
           suppressTokenIds: manifest.suppressedTokenIds,
         },
         (ev) => {
-          lastTps = ev.tokensPerSec;
+          if (ev.tokensPerSec > 0) lastTps = ev.tokensPerSec;
           roundGenCount += 1;
           if (ev.textDelta) {
             if (roundParser) roundParser.push(ev.textDelta);
             else roundPlainBuffer += ev.textDelta;
+          }
+          if (roundParser) {
+            const parsed = roundParser.current();
+            if (parsed.phase === 'thinking') {
+              startOrResumeThinking();
+            } else {
+              pauseThinking();
+            }
           }
           if (!rafPendingLocal) {
             rafPendingLocal = true;
@@ -1703,6 +1754,7 @@ async function executeSlotTrajectory({
         }
       );
 
+      pauseThinking();
       if (checkpointTimer) {
         clearInterval(checkpointTimer);
         checkpointTimer = null;
@@ -1711,6 +1763,7 @@ async function executeSlotTrajectory({
 
       totalGeneratedTokens += genResult.generatedTokens;
       totalMs += genResult.totalMs;
+      totalDecodeMs += genResult.decodeMs ?? Math.max(1, genResult.totalMs - Math.max(0, genResult.ttftMs));
       if (round === 0) firstRoundTtftMs = genResult.ttftMs;
       lastBackend = genResult.backend;
       lastFinishReason = genResult.finishReason;
@@ -1824,6 +1877,7 @@ async function executeSlotTrajectory({
       }
     }
 
+    pauseThinking();
     const finalStatus: ChatNode['status'] =
       lastFinishReason === 'abort' || userAbortedGeneration
         ? 'interrupted'
@@ -1832,13 +1886,12 @@ async function executeSlotTrajectory({
           : 'complete';
 
     const thinkingDurationMs =
-      thinkingEndedMs !== null
-        ? Math.max(0, thinkingEndedMs - slotStartMs)
-        : finalThinking.trim()
-          ? totalMs
-          : undefined;
+      thinkAccumMs > 0 && finalThinking.trim() ? thinkAccumMs : undefined;
 
-    const avgTps = totalGeneratedTokens / Math.max(0.001, totalMs / 1000);
+    const avgTps =
+      totalDecodeMs > 0 && totalGeneratedTokens > 0
+        ? totalGeneratedTokens / Math.max(0.001, totalDecodeMs / 1000)
+        : lastTps;
     const metadata: AssistantMetadata = {
       modelId: targetModelId,
       modelName: manifest.displayName,
@@ -1884,6 +1937,7 @@ async function executeSlotTrajectory({
       liveContextWindow: manifest.contextLength,
     });
   } catch (err) {
+    pauseThinking();
     if (checkpointTimer) {
       clearInterval(checkpointTimer);
       checkpointTimer = null;
@@ -1966,6 +2020,10 @@ async function runGenerationBeneathUserNode(
     activeCompareStreamingNodeId: null,
     primaryStartTimeMs: Date.now(),
     compareStartTimeMs: null,
+    primaryThinkStartMs: null,
+    primaryThinkAccumMs: 0,
+    compareThinkStartMs: null,
+    compareThinkAccumMs: 0,
     liveTokensPerSec: 0,
     liveWarning: null,
     runtimeError: null,
@@ -2070,6 +2128,10 @@ async function runGenerationBeneathUserNode(
       activeCompareStreamingNodeId: null,
       primaryStartTimeMs: null,
       compareStartTimeMs: null,
+      primaryThinkStartMs: null,
+      primaryThinkAccumMs: 0,
+      compareThinkStartMs: null,
+      compareThinkAccumMs: 0,
       swarmProgress: null,
       loadProgress: null,
     });
@@ -2174,6 +2236,10 @@ async function retryCompareSlotOnExistingNode(
       activeCompareStreamingNodeId: null,
       primaryStartTimeMs: null,
       compareStartTimeMs: null,
+      primaryThinkStartMs: null,
+      primaryThinkAccumMs: 0,
+      compareThinkStartMs: null,
+      compareThinkAccumMs: 0,
       swarmProgress: null,
       loadProgress: null,
     });
@@ -2227,6 +2293,10 @@ async function continueExistingAssistantNode(
     activeCompareStreamingNodeId: null,
     primaryStartTimeMs: startMs,
     compareStartTimeMs: null,
+    primaryThinkStartMs: null,
+    primaryThinkAccumMs: asstNode.metadata?.thinkingDurationMs ?? 0,
+    compareThinkStartMs: null,
+    compareThinkAccumMs: 0,
     liveTokensPerSec: 0,
     liveWarning: null,
     runtimeError: null,
@@ -2355,9 +2425,19 @@ async function continueExistingAssistantNode(
     let genCount = 0;
     let lastTps = 0;
     let rafPendingLocal = false;
+    let thinkAccumMs = asstNode.metadata?.thinkingDurationMs ?? 0;
+    let thinkSpanStartMs: number | null = null;
+
+    const pauseContinueThinking = () => {
+      if (thinkSpanStartMs !== null) {
+        thinkAccumMs += Math.max(0, Date.now() - thinkSpanStartMs);
+        thinkSpanStartMs = null;
+        set({ primaryThinkStartMs: null, primaryThinkAccumMs: thinkAccumMs });
+      }
+    };
 
     const flushContinueUi = (tps: number) => {
-      lastTps = tps;
+      if (tps > 0) lastTps = tps;
       const combinedRaw = baseRaw + appendedDelta;
       if (parser) {
         const parsed = parser.current();
@@ -2374,7 +2454,7 @@ async function continueExistingAssistantNode(
         });
       }
       set({
-        liveTokensPerSec: tps,
+        liveTokensPerSec: tps > 0 ? tps : lastTps,
         liveContextUsed: promptIds.length + genCount,
         liveContextWindow: manifest.contextLength,
       });
@@ -2399,11 +2479,22 @@ async function continueExistingAssistantNode(
         suppressTokenIds: manifest.suppressedTokenIds,
       },
       (ev) => {
-        lastTps = ev.tokensPerSec;
+        if (ev.tokensPerSec > 0) lastTps = ev.tokensPerSec;
         genCount += 1;
         if (ev.textDelta) {
           appendedDelta += ev.textDelta;
           if (parser) parser.push(ev.textDelta);
+        }
+        if (parser) {
+          const parsed = parser.current();
+          if (parsed.phase === 'thinking') {
+            if (thinkSpanStartMs === null) {
+              thinkSpanStartMs = Date.now();
+              set({ primaryThinkStartMs: thinkSpanStartMs, primaryThinkAccumMs: thinkAccumMs });
+            }
+          } else {
+            pauseContinueThinking();
+          }
         }
         if (!rafPendingLocal) {
           rafPendingLocal = true;
@@ -2416,6 +2507,7 @@ async function continueExistingAssistantNode(
       }
     );
 
+    pauseContinueThinking();
     if (checkpointTimer) {
       clearInterval(checkpointTimer);
       checkpointTimer = null;
@@ -2478,6 +2570,7 @@ async function continueExistingAssistantNode(
         tokensPerSec: Number.isFinite(avgTps) ? avgTps : genResult.tokensPerSec,
         ttftMs: asstNode.metadata?.ttftMs ?? genResult.ttftMs,
         totalMs: combinedTotalMs,
+        ...(thinkAccumMs > 0 && finalThinking.trim() ? { thinkingDurationMs: thinkAccumMs } : {}),
         finishReason: genResult.finishReason,
         multiTurnUsed: settings.multiTurnEnabled,
         previousMessagesIncluded: asstNode.metadata?.previousMessagesIncluded,
@@ -2513,6 +2606,10 @@ async function continueExistingAssistantNode(
       activeCompareStreamingNodeId: null,
       primaryStartTimeMs: null,
       compareStartTimeMs: null,
+      primaryThinkStartMs: null,
+      primaryThinkAccumMs: 0,
+      compareThinkStartMs: null,
+      compareThinkAccumMs: 0,
       swarmProgress: null,
       loadProgress: null,
     });
