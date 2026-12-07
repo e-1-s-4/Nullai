@@ -91,6 +91,59 @@ export function buildToolsSystemPrompt(tools: ToolDefinition[]): string {
 const FULL_CALL_RE = /<tool_call>\s*(\{[\s\S]*?\})\s*<\/tool_call>/g;
 const OPEN_ONLY_CALL_RE = /<tool_call>\s*(\{[\s\S]*\})\s*$/;
 
+export interface PendingToolHint {
+  kind: 'calculator' | 'search' | 'read_web_page' | 'current_time' | 'get_weather' | 'tool';
+  tool: string;
+}
+
+export function detectPendingToolCallHint(tail: string): PendingToolHint {
+  if (tail.includes('"calculator"')) {
+    return { kind: 'calculator', tool: 'calculator' };
+  }
+  if (tail.includes('"web_search"')) {
+    return { kind: 'search', tool: 'search' };
+  }
+  if (tail.includes('"read_web_page"')) {
+    return { kind: 'read_web_page', tool: 'read_web_page' };
+  }
+  if (tail.includes('"current_time"')) {
+    return { kind: 'current_time', tool: 'current_time' };
+  }
+  if (tail.includes('"get_weather"')) {
+    return { kind: 'get_weather', tool: 'get_weather' };
+  }
+  return { kind: 'tool', tool: 'tool' };
+}
+
+export function ensureClosedToolCallMarkup(rawReply: string): string {
+  const lastOpen = rawReply.lastIndexOf('<tool_call>');
+  if (lastOpen === -1) return rawReply;
+  const lastClose = rawReply.lastIndexOf('</tool_call>');
+  if (lastClose > lastOpen) return rawReply;
+  return `${rawReply.trimEnd()}</tool_call>`;
+}
+
+function parseJsonToolObject(rawJson: string): ParsedToolCall | null {
+  const candidates = [rawJson, rawJson.replace(/,\s*([}\]])/g, '$1')];
+  for (const candidate of candidates) {
+    try {
+      const obj = JSON.parse(candidate) as { name?: unknown; arguments?: unknown };
+      if (!obj || typeof obj !== 'object' || typeof obj.name !== 'string') continue;
+      const name = obj.name.trim();
+      if (!name) continue;
+      if (obj.arguments === undefined || obj.arguments === null) {
+        return { name, arguments: {} };
+      }
+      if (typeof obj.arguments === 'object' && !Array.isArray(obj.arguments)) {
+        return { name, arguments: obj.arguments as Record<string, unknown> };
+      }
+    } catch {
+      // try lenient pass
+    }
+  }
+  return null;
+}
+
 export function withoutExtraThinking(text: string): string {
   const idx = text.indexOf('</think>');
   if (idx !== -1) return text.slice(idx + '</think>'.length).trimStart();
@@ -120,50 +173,21 @@ export function parseToolCalls(rawReply: string): ParsedToolCall[] {
 
   const calls: ParsedToolCall[] = [];
   FULL_CALL_RE.lastIndex = 0;
+  let lastFullEnd = 0;
   let match: RegExpExecArray | null;
   while ((match = FULL_CALL_RE.exec(visible)) !== null) {
-    try {
-      const obj = JSON.parse(match[1]) as { name?: unknown; arguments?: unknown };
-      if (
-        obj &&
-        typeof obj === 'object' &&
-        typeof obj.name === 'string' &&
-        obj.arguments &&
-        typeof obj.arguments === 'object' &&
-        !Array.isArray(obj.arguments)
-      ) {
-        calls.push({
-          name: obj.name,
-          arguments: obj.arguments as Record<string, unknown>,
-        });
-      }
-    } catch {
-      // ignore malformed JSON call
-    }
+    lastFullEnd = FULL_CALL_RE.lastIndex;
+    const parsed = parseJsonToolObject(match[1]);
+    if (parsed) calls.push(parsed);
   }
 
-  // Handle case where stop string '</tool_call>' truncated closing tag
-  if (calls.length === 0) {
-    const openMatch = OPEN_ONLY_CALL_RE.exec(visible);
+  // Handle case where stop string '</tool_call>' truncated a trailing call's closing tag
+  const trailing = visible.slice(lastFullEnd);
+  if (trailing.includes('<tool_call>')) {
+    const openMatch = OPEN_ONLY_CALL_RE.exec(trailing);
     if (openMatch) {
-      try {
-        const obj = JSON.parse(openMatch[1]) as { name?: unknown; arguments?: unknown };
-        if (
-          obj &&
-          typeof obj === 'object' &&
-          typeof obj.name === 'string' &&
-          obj.arguments &&
-          typeof obj.arguments === 'object' &&
-          !Array.isArray(obj.arguments)
-        ) {
-          calls.push({
-            name: obj.name,
-            arguments: obj.arguments as Record<string, unknown>,
-          });
-        }
-      } catch {
-        // ignore
-      }
+      const parsed = parseJsonToolObject(openMatch[1]);
+      if (parsed) calls.push(parsed);
     }
   }
 
@@ -183,6 +207,7 @@ export function runCurrentTimeTool(timezone = 'UTC'): string {
       minute: '2-digit',
       second: '2-digit',
       hour12: false,
+      hourCycle: 'h23',
     });
     const parts = Object.fromEntries(fmt.formatToParts(now).map((p) => [p.type, p.value]));
     const isoLocal = `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}`;

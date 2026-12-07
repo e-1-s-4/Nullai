@@ -165,7 +165,9 @@ export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
         ? EMPTY_THINK_PREFIX
         : '';
 
-  const stopStrings = isChatML
+  const userSys = opts.systemPrompt?.trim() ?? '';
+  const toolSys = opts.toolsSystemPrompt?.trim() ?? '';
+  const baseStops = isChatML
     ? [...manifest.stopStrings]
     : boris2Mode === 'completion'
       ? [...manifest.stopStrings]
@@ -178,6 +180,10 @@ export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
           '\nQuestion:',
           '\n\nQuestion:',
         ];
+  const stopStrings =
+    toolSys && !baseStops.includes('</tool_call>')
+      ? [...baseStops, '</tool_call>']
+      : baseStops;
 
   const serializeMessages = (msgs: ChatTurnMessage[], withPrompt: boolean): string => {
     if (isChatML) {
@@ -186,9 +192,7 @@ export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
     return serializeBoris2Base(msgs, boris2Mode, reasoningEnabled);
   };
 
-  const userSys = opts.systemPrompt?.trim() ?? '';
-  const toolSys = opts.toolsSystemPrompt?.trim() ?? '';
-  const rawCombinedSystem = [toolSys, userSys].filter(Boolean).join('\n\n');
+  const rawCombinedSystem = [userSys, toolSys].filter(Boolean).join('\n\n');
   const combinedSystem = isKlmChat
     ? rawCombinedSystem
       ? `${rawCombinedSystem}\n\n${thinkingDirective}`

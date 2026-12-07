@@ -118,6 +118,7 @@ export interface KlmCpuContext {
   vMatPtr: number;
   attnMatPtr: number;
   scoresPtr: number;
+  attnScratchBasePtr: number;
   attnCap: number;
   ropeCos: Float32Array;
   ropeSin: Float32Array;
@@ -361,6 +362,7 @@ function ensureKlmCpuPrefillScratch(ctx: KlmCpuContext, neededTokens: number): v
   );
   const qd = ctx.cfg.numAttentionHeads * ctx.cfg.headDim;
   const kd = ctx.cfg.numKeyValueHeads * ctx.cfg.headDim;
+  ctx.wasm.setHeapTop(ctx.attnScratchBasePtr);
   ctx.qMatPtr = ctx.wasm.allocBytes(nextCap * qd * 4, 16);
   ctx.kMatPtr = ctx.wasm.allocBytes(nextCap * kd * 4, 16);
   ctx.vMatPtr = ctx.wasm.allocBytes(nextCap * kd * 4, 16);
@@ -488,6 +490,7 @@ export async function loadKlmCpuContext(
     Math.max(PREFILL_CHUNK * Math.max(cfg.intermediateSize, inner), LM_CHUNK * cfg.vocabSize) * 4;
   const yMatPtr = wasm.allocBytes(yMatBytes, 16);
   const initialAttnCap = Math.min(cfg.maxPositionEmbeddings, 2048);
+  const attnScratchBasePtr = wasm.getHeapTop();
   const qMatPtr = wasm.allocBytes(initialAttnCap * qd * 4, 16);
   const kMatPtr = wasm.allocBytes(initialAttnCap * kd * 4, 16);
   const vMatPtr = wasm.allocBytes(initialAttnCap * kd * 4, 16);
@@ -519,6 +522,7 @@ export async function loadKlmCpuContext(
     vMatPtr,
     attnMatPtr,
     scoresPtr,
+    attnScratchBasePtr,
     attnCap: initialAttnCap,
     ropeCos,
     ropeSin,

@@ -26,16 +26,25 @@ const WMO_CODES: Record<number, string> = {
   51: 'Light drizzle',
   53: 'Moderate drizzle',
   55: 'Dense drizzle',
+  56: 'Light freezing drizzle',
+  57: 'Dense freezing drizzle',
   61: 'Slight rain',
   63: 'Moderate rain',
   65: 'Heavy rain',
+  66: 'Light freezing rain',
+  67: 'Heavy freezing rain',
   71: 'Slight snow',
   73: 'Moderate snow',
   75: 'Heavy snow',
+  77: 'Snow grains',
   80: 'Slight rain showers',
   81: 'Moderate rain showers',
   82: 'Violent rain showers',
+  85: 'Slight snow showers',
+  86: 'Heavy snow showers',
   95: 'Thunderstorm',
+  96: 'Thunderstorm with slight hail',
+  99: 'Thunderstorm with heavy hail',
 };
 
 export interface ToolExecutionOutcome {
@@ -196,7 +205,7 @@ async function readPageStaticBrowser(
     const lang = parsed.hostname.split('.')[0] || 'en';
     const pageTitle = decodeURIComponent(parsed.pathname.slice('/wiki/'.length)).replace(/_/g, ' ');
     if (pageTitle) {
-      const apiUrl = `https://${lang}.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&titles=${encodeURIComponent(
+      const apiUrl = `https://${lang}.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&redirects=1&titles=${encodeURIComponent(
         pageTitle
       )}&format=json&origin=*`;
       const resp = await fetch(apiUrl, { signal });
@@ -205,7 +214,7 @@ async function readPageStaticBrowser(
           query?: { pages?: Record<string, { title?: string; extract?: string }> };
         };
         const firstPage = Object.values(json.query?.pages ?? {})[0];
-        if (firstPage?.extract) {
+        if (firstPage?.extract && firstPage.extract.trim().length > 0) {
           const words = firstPage.extract.split(/\s+/).filter(Boolean);
           return paginateWords(words, rawPage, parsed.toString(), firstPage.title || pageTitle);
         }
@@ -278,26 +287,43 @@ async function readPageStaticBrowser(
   return paginateWords(words, rawPage, parsed.toString(), title);
 }
 
-async function fetchWeatherStaticBrowser(location: string, signal: AbortSignal): Promise<string> {
-  const geoResp = await fetch(
+interface GeoResultHit {
+  name: string;
+  country?: string;
+  admin1?: string;
+  latitude: number;
+  longitude: number;
+}
+
+async function queryGeocoding(query: string, signal: AbortSignal): Promise<{ ok: boolean; status: number; hit?: GeoResultHit }> {
+  const resp = await fetch(
     `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(
-      location
+      query
     )}&count=1&language=en&format=json`,
     { signal }
   );
-  if (!geoResp.ok) {
-    return `Error: no weather for '${location}' (HTTP ${geoResp.status})`;
+  if (!resp.ok) {
+    return { ok: false, status: resp.status };
   }
-  const geo = (await geoResp.json()) as {
-    results?: Array<{
-      name: string;
-      country?: string;
-      admin1?: string;
-      latitude: number;
-      longitude: number;
-    }>;
-  };
-  const hit = geo.results?.[0];
+  const geo = (await resp.json()) as { results?: GeoResultHit[] };
+  return { ok: true, status: resp.status, hit: geo.results?.[0] };
+}
+
+async function fetchWeatherStaticBrowser(location: string, signal: AbortSignal): Promise<string> {
+  let geoLookup = await queryGeocoding(location, signal);
+  if (!geoLookup.ok) {
+    return `Error: no weather for '${location}' (HTTP ${geoLookup.status})`;
+  }
+  if (!geoLookup.hit && location.includes(',')) {
+    const cityOnly = location.split(',')[0].trim();
+    if (cityOnly && cityOnly !== location) {
+      const fallback = await queryGeocoding(cityOnly, signal);
+      if (fallback.ok && fallback.hit) {
+        geoLookup = fallback;
+      }
+    }
+  }
+  const hit = geoLookup.hit;
   if (!hit) {
     return `Error: no weather for '${location}'`;
   }
@@ -459,7 +485,7 @@ export async function executeToolCall(
 
   if (name === 'read_web_page') {
     const url = String(args.url ?? '').trim();
-    const page = String(args.page ?? '1');
+    const page = String(args.page ?? '1').trim() || '1';
     if (signal?.aborted) {
       return {
         modelText: 'Cancelled.',

@@ -167,4 +167,13 @@ test('WASM SIMD gemv_f32, gemm_f32, and argmax_f32 match exact JS F32 reference'
       );
     }
   }
+
+  // Verify getHeapTop / setHeapTop allows zero-leak scratch arena resets
+  const baseTop = rt.getHeapTop();
+  const s1 = rt.allocBytes(256, 16);
+  assert.ok(rt.getHeapTop() > baseTop);
+  rt.setHeapTop(baseTop);
+  assert.equal(rt.getHeapTop(), baseTop);
+  const s2 = rt.allocBytes(256, 16);
+  assert.equal(s2, s1);
 });

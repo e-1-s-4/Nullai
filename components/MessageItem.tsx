@@ -92,7 +92,13 @@ function ToolStepCard({ step }: { step: ToolStep }) {
         ? `Searching web: "${step.query || ''}"`
         : step.tool === 'calculator'
           ? `Computing: ${step.expression || ''}`
-          : `Running ${step.tool}…`;
+          : step.tool === 'read_web_page'
+            ? 'Reading web page…'
+            : step.tool === 'current_time'
+              ? 'Checking current time…'
+              : step.tool === 'get_weather'
+                ? 'Fetching weather forecast…'
+                : `Running ${step.tool}…`;
     return (
       <div className="flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-secondary)]">
         <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
@@ -125,8 +131,15 @@ function ToolStepCard({ step }: { step: ToolStep }) {
 
   if (step.tool === 'search') {
     const results = step.results ?? [];
+    const isErr = step.status === 'error';
     return (
-      <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs">
+      <div
+        className={`rounded-lg border text-xs ${
+          isErr
+            ? 'border-red-300 bg-red-50/70 dark:border-red-900/50 dark:bg-red-950/30'
+            : 'border-[var(--border-subtle)] bg-[var(--bg-surface)]'
+        }`}
+      >
         <button
           type="button"
           onClick={() => setOpen((o) => !o)}
@@ -174,7 +187,9 @@ function ToolStepCard({ step }: { step: ToolStep }) {
         {open && (
           <div className="divide-y divide-[var(--border-subtle)] border-t border-[var(--border-subtle)] px-3 py-1">
             {results.length === 0 ? (
-              <p className="py-2 text-[var(--text-muted)]">No results returned.</p>
+              <p className="py-2 text-[var(--text-muted)]">
+                {step.result || 'No results returned.'}
+              </p>
             ) : (
               results.map((r, idx) => (
                 <div key={`${r.url}_${idx}`} className="py-2">
@@ -220,8 +235,15 @@ function ToolStepCard({ step }: { step: ToolStep }) {
           ? `App tool · Local time (${String(step.arguments?.timezone ?? 'UTC')})`
           : `App tool · ${step.tool}`;
 
+  const isErr = step.status === 'error';
   return (
-    <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs">
+    <div
+      className={`rounded-lg border text-xs ${
+        isErr
+          ? 'border-red-300 bg-red-50/70 text-red-900 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-200'
+          : 'border-[var(--border-subtle)] bg-[var(--bg-surface)]'
+      }`}
+    >
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}

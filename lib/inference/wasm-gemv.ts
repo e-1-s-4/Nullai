@@ -927,6 +927,8 @@ export interface WasmGemvRuntime {
   readonly simdEnabled: boolean;
   f32View(): Float32Array;
   allocBytes(byteLen: number, align?: number): number;
+  getHeapTop(): number;
+  setHeapTop(ptr: number): void;
   gemv(wPtr: number, xPtr: number, yPtr: number, rows: number, cols: number): void;
   gemm(wPtr: number, xMatPtr: number, yMatPtr: number, rows: number, cols: number, nTokens: number): void;
   argmax(xPtr: number, len: number): number;
@@ -1013,6 +1015,12 @@ export async function createWasmGemvRuntime(initialBytes = 64 * 1024 * 1024): Pr
       ensureBytes(end);
       heapTop = end;
       return aligned;
+    },
+    getHeapTop() {
+      return heapTop;
+    },
+    setHeapTop(ptr: number) {
+      heapTop = Math.max(16, ptr | 0);
     },
     gemv(wPtr: number, xPtr: number, yPtr: number, rows: number, cols: number) {
       exports.gemv_f32(wPtr, xPtr, yPtr, rows, cols);

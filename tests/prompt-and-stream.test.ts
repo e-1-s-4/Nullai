@@ -10,7 +10,8 @@ import {
   neutralizeTemplateMarkers,
   serializeChatML,
 } from '../lib/chat/prompt';
-import { finalizePlainAnswer, ThinkingStreamParser } from '../lib/chat/stream-parser';
+import { finalizePlainAnswer, parsePlainStreamState, ThinkingStreamParser } from '../lib/chat/stream-parser';
+import { preprocessMathMarkdown } from '../lib/chat/markdown';
 import { createSyntheticTokenizer } from './helpers/synthetic-tokenizer';
 
 function loadTok(): Boris2Tokenizer {
@@ -408,5 +409,93 @@ test('KLM 1.6 Chat prompt serialization emits /think vs /no_think directives, <t
   assert.equal(klmChatCont.serialized.match(/<think>\n/g)?.length ?? 0, 1);
   assert.ok(klmChatCont.serialized.endsWith('<|im_start|>assistant\n<think>\n9 * 9 ='));
 });
+
+test('Prompt builder orders [userSystem, toolsSystem] before /think directive and adds </tool_call> stop string', () => {
+  const tok = loadTok();
+  const countTokens = (s: string) => tok.countTokens(s);
+
+  const withTools = buildPrompt({
+    currentUserMessage: 'What is the weather in Tokyo?',
+    historyOnActiveBranch: [],
+    modelId: 'klm-1.6-chat',
+    reasoningEnabled: true,
+    systemPrompt: 'Respond concisely.',
+    toolsSystemPrompt: 'Available tools:\n- get_weather',
+    multiTurnEnabled: false,
+    multiTurnCount: 4,
+    maxNewTokens: 512,
+    countTokens,
+  });
+  assert.equal(
+    withTools.messages[0].content,
+    'Respond concisely.\n\nAvailable tools:\n- get_weather\n\n/think'
+  );
+  assert.ok(withTools.stopStrings.includes('</tool_call>'));
+
+  const withoutTools = buildPrompt({
+    currentUserMessage: 'Hello',
+    historyOnActiveBranch: [],
+    modelId: 'klm-1.6-chat',
+    reasoningEnabled: true,
+    systemPrompt: 'Respond concisely.',
+    multiTurnEnabled: false,
+    multiTurnCount: 4,
+    maxNewTokens: 512,
+    countTokens,
+  });
+  assert.ok(!withoutTools.stopStrings.includes('</tool_call>'));
+});
+
+test('parsePlainStreamState holds back partial tags and detects pending tools cleanly', () => {
+  assert.deepEqual(parsePlainStreamState('<thi', false), { visible: '', pendingToolCall: null });
+  assert.deepEqual(parsePlainStreamState('<think>\n\n</think>\n\nFinal ', false), {
+    visible: '',
+    pendingToolCall: null,
+  });
+  const weatherPending = parsePlainStreamState(
+    '<think>\n\n</think>\n\nChecking weather.<tool_call>{"name":"get_weather","arguments":{"location":"Paris"}}',
+    false
+  );
+  assert.equal(weatherPending.visible, 'Checking weather.');
+  assert.deepEqual(weatherPending.pendingToolCall, { kind: 'get_weather', tool: 'get_weather' });
+
+  const pagePending = parsePlainStreamState(
+    'Reading source.<tool_call>{"name":"read_web_page","arguments":{"url":"https://example.com"}}',
+    false
+  );
+  assert.equal(pagePending.visible, 'Reading source.');
+  assert.deepEqual(pagePending.pendingToolCall, {
+    kind: 'read_web_page',
+    tool: 'read_web_page',
+  });
+});
+
+test('preprocessMathMarkdown normalizes LaTeX delimiters, boxed, environments, code fences, and currency', () => {
+  // Inline \( ... \) and display \[ ... \]
+  assert.equal(
+    preprocessMathMarkdown('Area is \\( A = \\pi r^2 \\) and: \\[ E = mc^2 \\]'),
+    'Area is $A = \\pi r^2$ and: \n\n$$\nE = mc^2\n$$\n\n'
+  );
+
+  // Standalone LaTeX math environments & bare \boxed{...}
+  assert.equal(
+    preprocessMathMarkdown('\\begin{align*}\nx &= 1 \\\\\ny &= 2\n\\end{align*}'),
+    '\n\n$$\n\\begin{align*}\nx &= 1 \\\\\ny &= 2\n\\end{align*}\n$$\n\n'
+  );
+  assert.equal(preprocessMathMarkdown('Final result: \\boxed{42}'), 'Final result: $\\boxed{42}$');
+  assert.equal(preprocessMathMarkdown('Inline \\(\\boxed{\\frac{1}{2}}\\)'), 'Inline $\\boxed{\\frac{1}{2}}$');
+
+  // Protected closed/unclosed streaming code fences & multi-backtick spans
+  const unclosedFence = '```python\nprice = "$5 and $10"\ncalc = "\\(x+1\\)"';
+  assert.equal(preprocessMathMarkdown(unclosedFence), unclosedFence);
+  const multiTicks = 'Use ``$PATH`` or ``\\(not_math\\)`` safely.';
+  assert.equal(preprocessMathMarkdown(multiTicks), multiTicks);
+
+  // Currency vs real math expressions
+  assert.equal(preprocessMathMarkdown('Tickets cost $5-$10 or $5.00 + $3.00 each.'), 'Tickets cost \\$5-\\$10 or \\$5.00 + \\$3.00 each.');
+  assert.equal(preprocessMathMarkdown('From $100 to $200 total'), 'From \\$100 to \\$200 total');
+  assert.equal(preprocessMathMarkdown('Solve $x^2 + 1 = 0$ and $2 * x = 6$.'), 'Solve $x^2 + 1 = 0$ and $2 * x = 6$.');
+});
+
 
 

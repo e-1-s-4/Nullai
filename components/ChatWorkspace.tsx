@@ -172,6 +172,7 @@ export function ChatWorkspace() {
     sendPrompt,
     abortLoadOrGeneration,
     updateSettings,
+    updateModelConfig,
     resetModelSettingsToRecommended,
     clearCurrentChatWithUndo,
     undoClearChat,
@@ -209,6 +210,7 @@ export function ChatWorkspace() {
       sendPrompt: s.sendPrompt,
       abortLoadOrGeneration: s.abortLoadOrGeneration,
       updateSettings: s.updateSettings,
+      updateModelConfig: s.updateModelConfig,
       resetModelSettingsToRecommended: s.resetModelSettingsToRecommended,
       clearCurrentChatWithUndo: s.clearCurrentChatWithUndo,
       undoClearChat: s.undoClearChat,
@@ -249,11 +251,24 @@ export function ChatWorkspace() {
     : null;
   const resolvedActive = resolveGenerationSettings(settings, activeManifest.id);
   const isActiveGreedy = !resolvedActive.doSample || resolvedActive.temperature === 0;
-  const usesBasePromptMode =
-    !activeManifest.supportsChatML ||
-    Boolean(compareManifest && !compareManifest.supportsChatML);
-  const usesThinkingModel =
-    activeManifest.isReasoningModel || Boolean(compareManifest?.isReasoningModel);
+  const basePromptTargetId = !activeManifest.supportsChatML
+    ? activeManifest.id
+    : compareManifest && !compareManifest.supportsChatML
+      ? compareManifest.id
+      : null;
+  const usesBasePromptMode = Boolean(basePromptTargetId);
+  const resolvedBasePromptMode = basePromptTargetId
+    ? resolveGenerationSettings(settings, basePromptTargetId).boris2PromptMode
+    : resolvedActive.boris2PromptMode;
+  const reasoningTargetId = activeManifest.isReasoningModel
+    ? activeManifest.id
+    : compareManifest?.isReasoningModel
+      ? compareManifest.id
+      : null;
+  const usesThinkingModel = Boolean(reasoningTargetId);
+  const resolvedReasoningEnabled = reasoningTargetId
+    ? resolveGenerationSettings(settings, reasoningTargetId).reasoningEnabled
+    : resolvedActive.reasoningEnabled;
 
   const activeToolCount = [
     settings.toolSearch,
@@ -555,7 +570,7 @@ export function ChatWorkspace() {
           </label>
 
           {/* Base-model prompt mode toggle (Desktop) */}
-          {usesBasePromptMode && (
+          {usesBasePromptMode && basePromptTargetId && (
             <div
               className="hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-[11px] sm:inline-flex"
               role="group"
@@ -564,9 +579,9 @@ export function ChatWorkspace() {
               <button
                 type="button"
                 disabled={isGenerating}
-                onClick={() => void updateSettings({ boris2PromptMode: 'qa' })}
+                onClick={() => void updateModelConfig(basePromptTargetId, { promptMode: 'qa' })}
                 className={`rounded-md px-2 py-1 font-medium transition-colors ${
-                  resolvedActive.boris2PromptMode === 'qa'
+                  resolvedBasePromptMode === 'qa'
                     ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
                     : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                 }`}
@@ -576,9 +591,11 @@ export function ChatWorkspace() {
               <button
                 type="button"
                 disabled={isGenerating}
-                onClick={() => void updateSettings({ boris2PromptMode: 'completion' })}
+                onClick={() =>
+                  void updateModelConfig(basePromptTargetId, { promptMode: 'completion' })
+                }
                 className={`rounded-md px-2 py-1 font-medium transition-colors ${
-                  resolvedActive.boris2PromptMode === 'completion'
+                  resolvedBasePromptMode === 'completion'
                     ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
                     : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                 }`}
@@ -653,7 +670,7 @@ export function ChatWorkspace() {
           </select>
         </label>
 
-        {usesBasePromptMode ? (
+        {usesBasePromptMode && basePromptTargetId ? (
           <div
             className="inline-flex shrink-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-[11px]"
             role="group"
@@ -662,9 +679,9 @@ export function ChatWorkspace() {
             <button
               type="button"
               disabled={isGenerating}
-              onClick={() => void updateSettings({ boris2PromptMode: 'qa' })}
+              onClick={() => void updateModelConfig(basePromptTargetId, { promptMode: 'qa' })}
               className={`rounded px-2 py-1 font-medium transition-colors ${
-                resolvedActive.boris2PromptMode === 'qa'
+                resolvedBasePromptMode === 'qa'
                   ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
                   : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
               }`}
@@ -674,9 +691,11 @@ export function ChatWorkspace() {
             <button
               type="button"
               disabled={isGenerating}
-              onClick={() => void updateSettings({ boris2PromptMode: 'completion' })}
+              onClick={() =>
+                void updateModelConfig(basePromptTargetId, { promptMode: 'completion' })
+              }
               className={`rounded px-2 py-1 font-medium transition-colors ${
-                resolvedActive.boris2PromptMode === 'completion'
+                resolvedBasePromptMode === 'completion'
                   ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
                   : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
               }`}
@@ -1060,21 +1079,23 @@ export function ChatWorkspace() {
                     <span>Swarm · {settings.agentInstances}</span>
                   </button>
 
-                  {usesThinkingModel && (
+                  {usesThinkingModel && reasoningTargetId && (
                     <button
                       type="button"
-                      aria-pressed={resolvedActive.reasoningEnabled}
+                      aria-pressed={resolvedReasoningEnabled}
                       onClick={() =>
-                        void updateSettings({ reasoningEnabled: !resolvedActive.reasoningEnabled })
+                        void updateModelConfig(reasoningTargetId, {
+                          reasoningEnabled: !resolvedReasoningEnabled,
+                        })
                       }
                       className={`inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors sm:min-h-8 ${
-                        resolvedActive.reasoningEnabled
+                        resolvedReasoningEnabled
                           ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
                           : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)]'
                       }`}
                     >
                       <Brain className="h-3.5 w-3.5" />
-                      <span>Think {resolvedActive.reasoningEnabled ? 'On' : 'Off'}</span>
+                      <span>Think {resolvedReasoningEnabled ? 'On' : 'Off'}</span>
                     </button>
                   )}
 

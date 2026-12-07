@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { calculate } from '../lib/tools/calculator';
 import {
   buildToolsSystemPrompt,
+  detectPendingToolCallHint,
+  ensureClosedToolCallMarkup,
   formatSearchResultsText,
   getEnabledToolDefs,
   parseToolCalls,
@@ -102,6 +104,65 @@ test('Tool parser extracts strict and truncated <tool_call> tags while ignoring 
     formatSearchResultsText([{ title: 'T', url: 'https://example.com', snippet: 'S' }]),
     '[1] T\nhttps://example.com\nS'
   );
+
+  // Optional/null arguments and trailing commas
+  assert.deepEqual(parseToolCalls('<tool_call>{"name":"current_time"}</tool_call>'), [
+    { name: 'current_time', arguments: {} },
+  ]);
+  assert.deepEqual(
+    parseToolCalls('<tool_call>{"name":"current_time","arguments":null}</tool_call>'),
+    [{ name: 'current_time', arguments: {} }]
+  );
+  assert.deepEqual(
+    parseToolCalls('<tool_call>{"name":"calculator","arguments":{"expression":"2+2",},}</tool_call>'),
+    [{ name: 'calculator', arguments: { expression: '2+2' } }]
+  );
+
+  // Mixed complete + trailing truncated <tool_call>
+  assert.deepEqual(
+    parseToolCalls(
+      '<tool_call>{"name":"current_time","arguments":{}}</tool_call><tool_call>{"name":"get_weather","arguments":{"location":"Berlin"}}'
+    ),
+    [
+      { name: 'current_time', arguments: {} },
+      { name: 'get_weather', arguments: { location: 'Berlin' } },
+    ]
+  );
+
+  // ensureClosedToolCallMarkup closes truncated trailing tag without double-closing complete ones
+  assert.equal(
+    ensureClosedToolCallMarkup('Checking.<tool_call>{"name":"current_time"}'),
+    'Checking.<tool_call>{"name":"current_time"}</tool_call>'
+  );
+  assert.equal(
+    ensureClosedToolCallMarkup('Checking.<tool_call>{"name":"current_time"}</tool_call>'),
+    'Checking.<tool_call>{"name":"current_time"}</tool_call>'
+  );
+
+  // detectPendingToolCallHint across all 5 tools
+  assert.deepEqual(
+    detectPendingToolCallHint('<tool_call>{"name":"calculator","arguments":{"expression":"9*9"}}'),
+    { kind: 'calculator', tool: 'calculator' }
+  );
+  assert.deepEqual(
+    detectPendingToolCallHint('<tool_call>{"name":"web_search","arguments":{"query":"earth"}}'),
+    { kind: 'search', tool: 'search' }
+  );
+  assert.deepEqual(
+    detectPendingToolCallHint('<tool_call>{"name":"read_web_page","arguments":{"url":"https://a.com"}}'),
+    { kind: 'read_web_page', tool: 'read_web_page' }
+  );
+  assert.deepEqual(
+    detectPendingToolCallHint('<tool_call>{"name":"current_time","arguments":{"timezone":"America/New_York"}}'),
+    { kind: 'current_time', tool: 'current_time' }
+  );
+  assert.deepEqual(
+    detectPendingToolCallHint('<tool_call>{"name":"get_weather","arguments":{"location":"Seoul"}}'),
+    { kind: 'get_weather', tool: 'get_weather' }
+  );
+
+  // Ensure current_time never emits hour 24 at midnight
+  assert.ok(!/T24:/.test(timeJson.datetime));
 });
 
 test('Model manifests configure Boris-2-Think, Boris-2, KLM 1.6, and KLM 1.6 Chat accurately', () => {

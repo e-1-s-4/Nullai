@@ -7,12 +7,11 @@
  * chunk-boundary invariance (splitting at any byte/char index gives identical final output).
  */
 
-export type StreamPhase = 'waiting' | 'thinking' | 'answer' | 'done';
+import { detectPendingToolCallHint, type PendingToolHint } from '../tools/tool-parser';
 
-export interface PendingToolHint {
-  kind: 'calculator' | 'search' | 'tool';
-  tool: string;
-}
+export type { PendingToolHint };
+
+export type StreamPhase = 'waiting' | 'thinking' | 'answer' | 'done';
 
 export interface ParsedThinkOutput {
   phase: StreamPhase;
@@ -41,17 +40,7 @@ function sanitizeVisibleToolMarkup(
   const callIdx = text.indexOf(TOOL_OPEN_TAG);
   if (callIdx !== -1) {
     const visible = text.slice(0, callIdx).trimEnd();
-    let pendingToolCall: PendingToolHint | null = null;
-    if (!finalized) {
-      const tail = text.slice(callIdx);
-      if (tail.includes('"calculator"')) {
-        pendingToolCall = { kind: 'calculator', tool: 'calculator' };
-      } else if (tail.includes('"web_search"')) {
-        pendingToolCall = { kind: 'search', tool: 'search' };
-      } else {
-        pendingToolCall = { kind: 'tool', tool: 'tool' };
-      }
-    }
+    const pendingToolCall = !finalized ? detectPendingToolCallHint(text.slice(callIdx)) : null;
     return { visible, pendingToolCall };
   }
 
@@ -234,17 +223,29 @@ export class ThinkingStreamParser {
 }
 
 /**
+ * Live & finalized parser for non-reasoning (plain / `/no_think` / continuation) streams:
+ * strips any `<think>...</think>` prefix, holds back partial `<think>`, `Final answer:`,
+ * and `<tool_call>` tags during streaming, and detects all pending tool hints.
+ */
+export function parsePlainStreamState(
+  raw: string,
+  finalized: boolean
+): { visible: string; pendingToolCall: PendingToolHint | null } {
+  const parsed = parseThinkOutput(raw, finalized);
+  const candidate = parsed.answer || (parsed.usedFallbackRaw ? parsed.raw : '');
+  const trimmed = finalized ? candidate.trim() : candidate;
+  return {
+    visible: trimmed,
+    pendingToolCall: parsed.pendingToolCall ?? null,
+  };
+}
+
+/**
  * Cleanly extract visible answer text when running with reasoning disabled
  * (or on non-reasoning models), removing any `<think>...</think>` prefix,
  * optional `Final answer:` lead-in, and trailing `<tool_call>` markup.
  */
 export function finalizePlainAnswer(fullRoundRaw: string): string {
-  const closeIdx = fullRoundRaw.indexOf(CLOSE_TAG);
-  const withoutPre =
-    closeIdx !== -1 ? fullRoundRaw.slice(closeIdx + CLOSE_TAG.length).trimStart() : fullRoundRaw;
-  const parsed = parseThinkOutput(withoutPre, true);
-  const candidate = parsed.answer || (parsed.usedFallbackRaw ? parsed.raw : withoutPre);
-  const callAt = candidate.indexOf(TOOL_OPEN_TAG);
-  return (callAt === -1 ? candidate : candidate.slice(0, callAt)).trim();
+  return parsePlainStreamState(fullRoundRaw, true).visible;
 }
 

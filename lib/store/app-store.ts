@@ -18,6 +18,7 @@ import {
   saveSettingsToDb,
   syncTopLevelFromModelConfig,
   type AppSettings,
+  type ModelGenerationConfig,
 } from '../chat/db';
 import {
   appendNodeToTree,
@@ -31,7 +32,12 @@ import {
   type Conversation,
 } from '../chat/tree';
 import { buildContinuePrompt, buildPrompt } from '../chat/prompt';
-import { finalizePlainAnswer, keptPartial, ThinkingStreamParser } from '../chat/stream-parser';
+import {
+  finalizePlainAnswer,
+  keptPartial,
+  parsePlainStreamState,
+  ThinkingStreamParser,
+} from '../chat/stream-parser';
 import {
   exportActiveBranchMarkdown,
   exportConversationsJson,
@@ -55,6 +61,7 @@ import {
 } from '../model/manifest';
 import {
   buildToolsSystemPrompt,
+  ensureClosedToolCallMarkup,
   getEnabledToolDefs,
   parseToolCalls,
   type ToolStep,
@@ -185,6 +192,7 @@ export interface AppState {
   switchBranch: (nodeId: string, delta: -1 | 1) => Promise<void>;
 
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
+  updateModelConfig: (modelId: ModelId, patch: Partial<ModelGenerationConfig>) => Promise<void>;
   resetModelSettingsToRecommended: (modelId?: ModelId) => Promise<void>;
   applyGenerationConfigPreset: (modelId?: ModelId) => Promise<void>;
   resetSettings: () => Promise<void>;
@@ -1147,6 +1155,48 @@ export const useAppStore = create<AppState>((set, get) => ({
     await saveSettingsToDb(next);
   },
 
+  async updateModelConfig(modelId: ModelId, patch: Partial<ModelGenerationConfig>) {
+    const cur = get().settings;
+    const curConfigs = cur.modelConfigs ?? createDefaultModelConfigs();
+    const curCfg = curConfigs[modelId] ?? getDefaultModelConfig(modelId);
+    const defCfg = getDefaultModelConfig(modelId);
+    const nonRecOverride =
+      patch.useRecommendedSettings === false ||
+      (patch.promptMode !== undefined && patch.promptMode !== defCfg.promptMode) ||
+      (patch.doSample !== undefined && patch.doSample !== defCfg.doSample) ||
+      (patch.temperature !== undefined && patch.temperature !== defCfg.temperature) ||
+      (patch.topP !== undefined && patch.topP !== defCfg.topP) ||
+      (patch.topK !== undefined && patch.topK !== defCfg.topK) ||
+      (patch.repetitionPenalty !== undefined &&
+        patch.repetitionPenalty !== defCfg.repetitionPenalty) ||
+      (patch.maxNewTokens !== undefined && patch.maxNewTokens !== defCfg.maxNewTokens);
+
+    const baseCfg = curCfg.useRecommendedSettings && patch.useRecommendedSettings !== true ? defCfg : curCfg;
+    const nextCfg = clampModelConfig(modelId, {
+      ...baseCfg,
+      ...patch,
+      useRecommendedSettings:
+        patch.useRecommendedSettings !== undefined
+          ? patch.useRecommendedSettings
+          : nonRecOverride
+            ? false
+            : curCfg.useRecommendedSettings,
+    });
+    const mergedConfigs = {
+      ...curConfigs,
+      [modelId]: nextCfg,
+    };
+    const next = syncTopLevelFromModelConfig(
+      {
+        ...cur,
+        modelConfigs: mergedConfigs,
+      },
+      cur.activeModelId
+    );
+    set({ settings: next });
+    await saveSettingsToDb(next);
+  },
+
   async resetModelSettingsToRecommended(modelId?: ModelId) {
     const cur = get().settings;
     const targetId = modelId ?? cur.activeModelId;
@@ -1565,24 +1615,6 @@ async function executeSlotTrajectory({
       let roundGenCount = 0;
       let rafPendingLocal = false;
 
-      const stripPlainToolTag = (text: string): { visible: string; pendingTool: string | null } => {
-        const callIdx = text.indexOf('<tool_call>');
-        if (callIdx !== -1) {
-          const tail = text.slice(callIdx);
-          const kind = tail.includes('"calculator"')
-            ? 'calculator'
-            : tail.includes('"web_search"')
-              ? 'search'
-              : 'tool';
-          return { visible: text.slice(0, callIdx).trimEnd(), pendingTool: kind };
-        }
-        const lt = text.lastIndexOf('<');
-        if (lt !== -1 && '<tool_call>'.startsWith(text.slice(lt))) {
-          return { visible: text.slice(0, lt).trimEnd(), pendingTool: null };
-        }
-        return { visible: text, pendingTool: null };
-      };
-
       const flushStreamUi = (tps: number) => {
         lastTps = tps;
         if (roundParser) {
@@ -1610,12 +1642,12 @@ async function executeSlotTrajectory({
             steps: transientSteps.length > 0 ? transientSteps : undefined,
           });
         } else {
-          const stripped = stripPlainToolTag(roundPlainBuffer);
-          const transientSteps = stripped.pendingTool
+          const plainState = parsePlainStreamState(roundPlainBuffer, false);
+          const transientSteps = plainState.pendingToolCall
             ? [
                 ...steps,
                 {
-                  tool: stripped.pendingTool,
+                  tool: plainState.pendingToolCall.tool,
                   status: 'pending' as const,
                 },
               ]
@@ -1623,7 +1655,7 @@ async function executeSlotTrajectory({
           patchSlot(slot, {
             rawContent: (exactBuilt.assistantOpeningPrefix || '') + roundPlainBuffer,
             thinking: accumulatedThinking,
-            answer: stripped.visible,
+            answer: plainState.visible,
             steps: transientSteps.length > 0 ? transientSteps : undefined,
           });
         }
@@ -1783,7 +1815,10 @@ async function executeSlotTrajectory({
       if (limitHit || roundToolOutputs.length === 0 || userAbortedGeneration) {
         break;
       }
-      intermediateToolMessages.push({ role: 'assistant', content: fullRoundRaw });
+      intermediateToolMessages.push({
+        role: 'assistant',
+        content: ensureClosedToolCallMarkup(fullRoundRaw),
+      });
       for (const outText of roundToolOutputs) {
         intermediateToolMessages.push({ role: 'tool', content: outText });
       }
@@ -2332,9 +2367,10 @@ async function continueExistingAssistantNode(
           answer: parsed.answer,
         });
       } else {
+        const plainState = parsePlainStreamState(combinedRaw, false);
         updateAsst({
           rawContent: combinedRaw,
-          answer: finalizePlainAnswer(combinedRaw),
+          answer: plainState.visible,
         });
       }
       set({

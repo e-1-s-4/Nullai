@@ -11,6 +11,7 @@ import {
 } from '../tools/execute-tool';
 import {
   buildToolsSystemPrompt,
+  ensureClosedToolCallMarkup,
   extractThinkingBody,
   parseToolCalls,
   withoutExtraThinking,
@@ -634,7 +635,10 @@ export async function runAgentSwarm(params: RunSwarmParams): Promise<AgentSwarmO
           totalToolsUsed++;
         }
         if (limitHit || roundToolResults.length === 0 || params.isCancelled()) break;
-        intermediateToolMessages.push({ role: 'assistant', content: agentOut });
+        intermediateToolMessages.push({
+          role: 'assistant',
+          content: ensureClosedToolCallMarkup(agentOut),
+        });
         for (const r of roundToolResults) {
           intermediateToolMessages.push({ role: 'tool', content: r });
         }
