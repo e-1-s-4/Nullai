@@ -145,7 +145,7 @@ function parseJsonToolObject(rawJson: string): ParsedToolCall | null {
 }
 
 export function withoutExtraThinking(text: string): string {
-  const idx = text.indexOf('</think>');
+  const idx = text.lastIndexOf('</think>');
   if (idx !== -1) return text.slice(idx + '</think>'.length).trimStart();
   return text;
 }
@@ -165,7 +165,7 @@ export function extractThinkingBody(text: string): string {
 export function parseToolCalls(rawReply: string): ParsedToolCall[] {
   const visible = rawReply.includes('<think>')
     ? rawReply.includes('</think>')
-      ? rawReply.split('</think>').slice(1).join('</think>')
+      ? rawReply.slice(rawReply.lastIndexOf('</think>') + '</think>'.length)
       : ''
     : rawReply;
 

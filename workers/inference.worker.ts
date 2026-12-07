@@ -153,23 +153,39 @@ function releaseTabLock(): void {
   }
 }
 
-async function canUseWebGpu(manifest?: ModelManifest): Promise<boolean> {
+async function webGpuUnavailableReason(manifest?: ModelManifest): Promise<string | null> {
   if (typeof navigator === 'undefined' || !('gpu' in navigator) || !navigator.gpu) {
-    return false;
+    return 'WebGPU is not supported in this browser.';
   }
   try {
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-    if (!adapter) return false;
-    const minStorage = manifest?.architecture.modelType === 'klm' ? 8_519_680 : 67_108_864;
-    return (
-      adapter.limits.maxStorageBufferBindingSize >= minStorage &&
-      adapter.limits.maxBufferSize >= minStorage &&
-      adapter.limits.maxComputeInvocationsPerWorkgroup >= 256 &&
-      adapter.limits.maxComputeWorkgroupStorageSize >= 16384
-    );
+    if (!adapter) {
+      return 'No WebGPU GPU adapter found.';
+    }
+    const isKlm = manifest?.architecture.modelType === 'klm';
+    const minStorage = isKlm ? 8_519_680 : 67_108_864;
+    if (adapter.limits.maxComputeInvocationsPerWorkgroup < 256) {
+      return 'WebGPU adapter does not support 256 compute invocations per workgroup.';
+    }
+    if (adapter.limits.maxComputeWorkgroupStorageSize < 16384) {
+      return 'WebGPU adapter workgroup storage is below the 16 KiB minimum.';
+    }
+    if (
+      adapter.limits.maxStorageBufferBindingSize < minStorage ||
+      adapter.limits.maxBufferSize < minStorage
+    ) {
+      return isKlm
+        ? 'WebGPU adapter storage buffer limit is below 8.5 MiB required for KLM 1.6.'
+        : 'WebGPU adapter storage buffer limit is below 64 MiB required for Boris-2 models (use CPU / WASM or switch to KLM 1.6).';
+    }
+    return null;
   } catch {
-    return false;
+    return 'Failed to inspect WebGPU adapter capabilities.';
   }
+}
+
+async function canUseWebGpu(manifest?: ModelManifest): Promise<boolean> {
+  return (await webGpuUnavailableReason(manifest)) === null;
 }
 
 async function initializeEngine(
@@ -179,13 +195,20 @@ async function initializeEngine(
   signal?: AbortSignal
 ): Promise<EngineStatus> {
   const manifest = getModelManifest(modelId);
-  loadedModelId = manifest.id;
-  preferredBackendSetting = preferred;
-  wasWebGpuLost = false;
   if (signal?.aborted) {
     throw new Error('Model loading aborted');
   }
+  if (preferred === 'webgpu') {
+    const reason = await webGpuUnavailableReason(manifest);
+    if (reason) {
+      throw new Error(reason);
+    }
+  }
   const wantGpu = preferred === 'webgpu' || (preferred === 'auto' && (await canUseWebGpu(manifest)));
+
+  loadedModelId = manifest.id;
+  preferredBackendSetting = preferred;
+  wasWebGpuLost = false;
 
   if (activeEngine) {
     await activeEngine.unload();
@@ -972,8 +995,11 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
           let succeeded = false;
           downloadAbortController = new AbortController();
           try {
-            if ((msg.preferredBackend ?? 'auto') === 'webgpu' && !(await canUseWebGpu(targetManifest))) {
-              throw new Error('No WebGPU adapter found.');
+            if ((msg.preferredBackend ?? 'auto') === 'webgpu') {
+              const reason = await webGpuUnavailableReason(targetManifest);
+              if (reason) {
+                throw new Error(reason);
+              }
             }
             await ensureModelDownloadedAndVerified(
               (progress) => post({ id: msg.id, type: 'progress', progress }),
@@ -1000,7 +1026,8 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
 
       case 'loadCached': {
         await enqueueExclusive(async () => {
-          const targetId = getModelManifest(msg.modelId).id;
+          const targetManifest = getModelManifest(msg.modelId);
+          const targetId = targetManifest.id;
           const locked = await acquireTabLock();
           if (!locked) {
             post({
@@ -1015,6 +1042,12 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
           let succeeded = false;
           downloadAbortController = new AbortController();
           try {
+            if ((msg.preferredBackend ?? 'auto') === 'webgpu') {
+              const reason = await webGpuUnavailableReason(targetManifest);
+              if (reason) {
+                throw new Error(reason);
+              }
+            }
             const status = await initializeEngine(
               msg.id,
               targetId,

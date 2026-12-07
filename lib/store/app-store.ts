@@ -19,6 +19,7 @@ import {
   syncTopLevelFromModelConfig,
   type AppSettings,
   type ModelGenerationConfig,
+  type PreferredBackend,
 } from '../chat/db';
 import {
   appendNodeToTree,
@@ -196,6 +197,7 @@ export interface AppState {
   switchBranch: (nodeId: string, delta: -1 | 1) => Promise<void>;
 
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
+  switchBackend: (backend: PreferredBackend) => Promise<void>;
   updateModelConfig: (modelId: ModelId, patch: Partial<ModelGenerationConfig>) => Promise<void>;
   resetModelSettingsToRecommended: (modelId?: ModelId) => Promise<void>;
   applyGenerationConfigPreset: (modelId?: ModelId) => Promise<void>;
@@ -371,6 +373,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           return;
         }
         const targetId = cur.settings.activeModelId;
+        const recoveryBackend: 'auto' | BackendKind =
+          cur.settings.preferredBackend === 'auto' ? 'wasm-cpu' : cur.settings.preferredBackend;
         set({
           runtimeError: `WebGPU device lost (${reason}). Re-initializing from local cache…`,
           isDownloadingOrLoading: true,
@@ -378,7 +382,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         });
         try {
           const status = await inferenceClient.loadCached(
-            'auto',
+            recoveryBackend,
             (p) => set({ loadProgress: p }),
             targetId
           );
@@ -418,7 +422,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
       // If cached weights exist for active model, auto-load on startup
       if (activeCacheStat.ready) {
-        void get().loadCachedModel('auto', activeModelId);
+        void get().loadCachedModel(settings.preferredBackend, activeModelId);
       }
     })();
 
@@ -487,7 +491,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const status = get().engineStatus;
     if (cacheStat?.ready) {
       if (status.state !== 'ready' || status.modelId !== modelId) {
-        await get().loadCachedModel('auto', modelId);
+        await get().loadCachedModel(nextSettings.preferredBackend, modelId);
       }
     } else if (status.modelId && status.modelId !== modelId) {
       await inferenceClient.unload();
@@ -1167,6 +1171,34 @@ export const useAppStore = create<AppState>((set, get) => ({
     await saveSettingsToDb(next);
   },
 
+  async switchBackend(backend: PreferredBackend) {
+    const normalized: PreferredBackend =
+      backend === 'webgpu' || backend === 'wasm-cpu' ? backend : 'auto';
+    await get().updateSettings({ preferredBackend: normalized });
+
+    const state = get();
+    if (state.isGenerating || state.isDownloadingOrLoading) {
+      return;
+    }
+    const activeId = state.settings.activeModelId;
+    const cacheReady = Boolean(state.cachedModels[activeId]?.ready);
+    if (!cacheReady) {
+      return;
+    }
+    const caps = state.capabilities;
+    const activeManifest = getModelManifest(activeId);
+    const supportsModelWebGpu = Boolean(
+      caps?.hasWebGpu &&
+        (activeManifest.architecture.modelType === 'klm' || caps?.hasFullBorisWebGpu)
+    );
+    const targetEffective: BackendKind =
+      normalized === 'auto' ? (supportsModelWebGpu ? 'webgpu' : 'wasm-cpu') : normalized;
+    const status = state.engineStatus;
+    if (status.state !== 'ready' || status.modelId !== activeId || status.backend !== targetEffective) {
+      await get().loadCachedModel(normalized, activeId);
+    }
+  },
+
   async updateModelConfig(modelId: ModelId, patch: Partial<ModelGenerationConfig>) {
     const cur = get().settings;
     const curConfigs = cur.modelConfigs ?? createDefaultModelConfigs();
@@ -1350,7 +1382,7 @@ async function ensureModelReadyInWorker(
     },
   });
   const nextStatus = await inferenceClient.loadCached(
-    'auto',
+    get().settings.preferredBackend,
     (p) => set({ loadProgress: p }),
     modelId
   );

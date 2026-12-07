@@ -76,6 +76,22 @@ test('Tool parser extracts strict and truncated <tool_call> tags while ignoring 
   ]);
 
   assert.equal(withoutExtraThinking('<think>internal</think>\nhello'), 'hello');
+  assert.equal(
+    withoutExtraThinking('<think>first</think> mid </think>\nfinal answer'),
+    'final answer'
+  );
+  assert.deepEqual(
+    parseToolCalls(
+      '<think>a <tool_call>{"name":"calculator","arguments":{"expression":"1+1"}}</tool_call> b</think>\n<tool_call>{"name":"calculator","arguments":{"expression":"3*5"}}</tool_call>'
+    ),
+    [{ name: 'calculator', arguments: { expression: '3*5' } }]
+  );
+  assert.deepEqual(
+    parseToolCalls(
+      '<think>a</think> text </think>\n<tool_call>{"name":"current_time","arguments":{}}</tool_call>'
+    ),
+    [{ name: 'current_time', arguments: {} }]
+  );
 
   const timeJson = JSON.parse(runCurrentTimeTool('UTC')) as {
     timezone: string;

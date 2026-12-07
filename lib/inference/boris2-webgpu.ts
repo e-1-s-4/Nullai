@@ -217,25 +217,36 @@ struct Uniforms {
 @group(0) @binding(2) var<storage, read> x4: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> out: array<f32>;
 
-var<workgroup> wg_f32: array<f32, 64>;
+var<workgroup> wg_f32: array<vec4<f32>, 64>;
 
-// Vectorized vec4<f32> MatVec: dim0 = rows, dim1 = cols (multiple of 4)
+// Vectorized vec4<f32> multi-row MatVec (4 rows/WG): dim0 = rows, dim1 = cols (multiple of 4)
 @compute @workgroup_size(64)
 fn matvec(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-  let row = wid.x;
-  if (row >= u.dim0) { return; }
+  let r0 = wid.x * 4u;
+  let rows = u.dim0;
+  if (r0 >= rows) { return; }
   let tid = lid.x;
   let cols4 = u.dim1 >> 2u;
-  let rowOff4 = row * cols4;
+  let rowOff0 = r0 * cols4;
+  let r1Valid = (r0 + 1u) < rows;
+  let r2Valid = (r0 + 2u) < rows;
+  let r3Valid = (r0 + 3u) < rows;
 
-  var sum: f32 = 0.0;
+  var s0: f32 = 0.0;
+  var s1: f32 = 0.0;
+  var s2: f32 = 0.0;
+  var s3: f32 = 0.0;
   var c = tid;
   loop {
     if (c >= cols4) { break; }
-    sum = sum + dot(w4[rowOff4 + c], x4[c]);
+    let xv = x4[c];
+    s0 = s0 + dot(w4[rowOff0 + c], xv);
+    if (r1Valid) { s1 = s1 + dot(w4[rowOff0 + cols4 + c], xv); }
+    if (r2Valid) { s2 = s2 + dot(w4[rowOff0 + 2u * cols4 + c], xv); }
+    if (r3Valid) { s3 = s3 + dot(w4[rowOff0 + 3u * cols4 + c], xv); }
     c = c + 64u;
   }
-  wg_f32[tid] = sum;
+  wg_f32[tid] = vec4<f32>(s0, s1, s2, s3);
   workgroupBarrier();
 
   var stride = 32u;
@@ -249,7 +260,11 @@ fn matvec(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) l
   }
 
   if (tid == 0u) {
-    out[row] = wg_f32[0];
+    let res = wg_f32[0];
+    out[r0] = res.x;
+    if (r1Valid) { out[r0 + 1u] = res.y; }
+    if (r2Valid) { out[r0 + 2u] = res.z; }
+    if (r3Valid) { out[r0 + 3u] = res.w; }
   }
 }
 `;
@@ -335,9 +350,10 @@ fn rope_kv_update(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 }
 
-// Pass C: Online-softmax causal attention across [docStart .. t]
+// Pass C: Online-softmax causal attention across [docStart .. t] (4-step unrolled dot reduction)
 @group(0) @binding(8) var<storage, read_write> attnOut: array<f32>;
 var<workgroup> dot_wg: array<f32, 64>;
+var<workgroup> dot4_wg: array<vec4<f32>, 64>;
 
 @compute @workgroup_size(64)
 fn attention_step(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
@@ -355,6 +371,77 @@ fn attention_step(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocati
   var acc: f32 = 0.0;
 
   var s = su.docStart;
+  loop {
+    if (s + 3u > su.t) { break; }
+    let b0 = s * su.kd + kvOff + j;
+    let b1 = (s + 1u) * su.kd + kvOff + j;
+    let b2 = (s + 2u) * su.kd + kvOff + j;
+    let b3 = (s + 3u) * su.kd + kvOff + j;
+    dot4_wg[j] = vec4<f32>(
+      qVal * kCache[b0],
+      qVal * kCache[b1],
+      qVal * kCache[b2],
+      qVal * kCache[b3]
+    );
+    workgroupBarrier();
+
+    var stride = 32u;
+    loop {
+      if (stride == 0u) { break; }
+      if (j < stride) {
+        dot4_wg[j] = dot4_wg[j] + dot4_wg[j + stride];
+      }
+      workgroupBarrier();
+      stride = stride >> 1u;
+    }
+
+    let scores = dot4_wg[0] * su.attnScale;
+    let v0 = vCache[b0];
+    let v1 = vCache[b1];
+    let v2 = vCache[b2];
+    let v3 = vCache[b3];
+    workgroupBarrier();
+
+    if (s == su.docStart) {
+      maxScore = scores.x;
+      sumExp = 1.0;
+      acc = v0;
+    } else {
+      let newMax = max(maxScore, scores.x);
+      let alpha = exp(maxScore - newMax);
+      let beta = exp(scores.x - newMax);
+      acc = acc * alpha + beta * v0;
+      sumExp = sumExp * alpha + beta;
+      maxScore = newMax;
+    }
+    {
+      let newMax = max(maxScore, scores.y);
+      let alpha = exp(maxScore - newMax);
+      let beta = exp(scores.y - newMax);
+      acc = acc * alpha + beta * v1;
+      sumExp = sumExp * alpha + beta;
+      maxScore = newMax;
+    }
+    {
+      let newMax = max(maxScore, scores.z);
+      let alpha = exp(maxScore - newMax);
+      let beta = exp(scores.z - newMax);
+      acc = acc * alpha + beta * v2;
+      sumExp = sumExp * alpha + beta;
+      maxScore = newMax;
+    }
+    {
+      let newMax = max(maxScore, scores.w);
+      let alpha = exp(maxScore - newMax);
+      let beta = exp(scores.w - newMax);
+      acc = acc * alpha + beta * v3;
+      sumExp = sumExp * alpha + beta;
+      maxScore = newMax;
+    }
+
+    s = s + 4u;
+  }
+
   loop {
     if (s > su.t) { break; }
     let kvBase = s * su.kd + kvOff;
@@ -582,6 +669,7 @@ const WGSL_BORIS_CANON_ATTN_BATCH = WGSL_BORIS_BATCH_HDR + /* wgsl */ `
 @group(0) @binding(8) var<storage, read_write> attnOut: array<f32>;
 
 var<workgroup> dot_wg: array<f32, 64>;
+var<workgroup> dot4_wg: array<vec4<f32>, 64>;
 
 @compute @workgroup_size(256)
 fn canon_conv_batch(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -673,6 +761,77 @@ fn attention_step_batch(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_in
   var acc: f32 = 0.0;
 
   var s = docStart;
+  loop {
+    if (s + 3u > slotT) { break; }
+    let b0 = kvSlotOff + s * bsu.kd + kvOff + j;
+    let b1 = b0 + bsu.kd;
+    let b2 = b1 + bsu.kd;
+    let b3 = b2 + bsu.kd;
+    dot4_wg[j] = vec4<f32>(
+      qVal * kCache[b0],
+      qVal * kCache[b1],
+      qVal * kCache[b2],
+      qVal * kCache[b3]
+    );
+    workgroupBarrier();
+
+    var stride = 32u;
+    loop {
+      if (stride == 0u) { break; }
+      if (j < stride) {
+        dot4_wg[j] = dot4_wg[j] + dot4_wg[j + stride];
+      }
+      workgroupBarrier();
+      stride = stride >> 1u;
+    }
+
+    let scores = dot4_wg[0] * bsu.attnScale;
+    let v0 = vCache[b0];
+    let v1 = vCache[b1];
+    let v2 = vCache[b2];
+    let v3 = vCache[b3];
+    workgroupBarrier();
+
+    if (s == docStart) {
+      maxScore = scores.x;
+      sumExp = 1.0;
+      acc = v0;
+    } else {
+      let newMax = max(maxScore, scores.x);
+      let alpha = exp(maxScore - newMax);
+      let beta = exp(scores.x - newMax);
+      acc = acc * alpha + beta * v0;
+      sumExp = sumExp * alpha + beta;
+      maxScore = newMax;
+    }
+    {
+      let newMax = max(maxScore, scores.y);
+      let alpha = exp(maxScore - newMax);
+      let beta = exp(scores.y - newMax);
+      acc = acc * alpha + beta * v1;
+      sumExp = sumExp * alpha + beta;
+      maxScore = newMax;
+    }
+    {
+      let newMax = max(maxScore, scores.z);
+      let alpha = exp(maxScore - newMax);
+      let beta = exp(scores.z - newMax);
+      acc = acc * alpha + beta * v2;
+      sumExp = sumExp * alpha + beta;
+      maxScore = newMax;
+    }
+    {
+      let newMax = max(maxScore, scores.w);
+      let alpha = exp(maxScore - newMax);
+      let beta = exp(scores.w - newMax);
+      acc = acc * alpha + beta * v3;
+      sumExp = sumExp * alpha + beta;
+      maxScore = newMax;
+    }
+
+    s = s + 4u;
+  }
+
   loop {
     if (s > slotT) { break; }
     let kvBase = kvSlotOff + s * bsu.kd + kvOff;
@@ -815,6 +974,12 @@ export class Boris2WebGpuEngine implements InferenceEngine {
   private pCanonBatch!: GPUComputePipeline;
   private pRopeKvBatch!: GPUComputePipeline;
   private pAttnBatch!: GPUComputePipeline;
+
+  // Pre-allocated host scratch buffers to avoid per-token GC allocations
+  private stepUniformAb = new ArrayBuffer(48);
+  private stepUniformU32 = new Uint32Array(this.stepUniformAb);
+  private stepUniformF32 = new Float32Array(this.stepUniformAb);
+  private ngramHostScratch = new Float32Array(512);
 
   private validatedFirstDispatch = false;
   private aborted = false;
@@ -1346,9 +1511,8 @@ export class Boris2WebGpuEngine implements InferenceEngine {
   private writeStepUniform(t: number, docStart: number): void {
     const cfg = this.cfg;
     const pos = t - docStart;
-    const ab = new ArrayBuffer(48);
-    const u32 = new Uint32Array(ab);
-    const f32 = new Float32Array(ab);
+    const u32 = this.stepUniformU32;
+    const f32 = this.stepUniformF32;
     u32[0] = t;
     u32[1] = docStart;
     u32[2] = pos;
@@ -1361,7 +1525,7 @@ export class Boris2WebGpuEngine implements InferenceEngine {
     f32[9] = pos >= 2 ? 1.0 : 0.0;
     f32[10] = cfg.ropeTheta;
     f32[11] = 1.0 / Math.sqrt(cfg.headDim);
-    this.device!.queue.writeBuffer(this.stepUniformBuf!, 0, ab);
+    this.device!.queue.writeBuffer(this.stepUniformBuf!, 0, this.stepUniformAb);
   }
 
   private computeNgramVector(i0: number, i1: number, i2: number, m1: boolean, m2: boolean): Float32Array {
@@ -1380,7 +1544,10 @@ export class Boris2WebGpuEngine implements InferenceEngine {
         )
       : cfg.ngramOovRow;
     const row = triRow !== cfg.ngramOovRow ? triRow : biRow;
-    const out = new Float32Array(cfg.hiddenSize);
+    if (this.ngramHostScratch.length !== cfg.hiddenSize) {
+      this.ngramHostScratch = new Float32Array(cfg.hiddenSize);
+    }
+    const out = this.ngramHostScratch;
     const rank = cfg.ngramRank;
     const tOff = row * rank;
     for (let d = 0; d < cfg.hiddenSize; d++) {
@@ -1392,18 +1559,16 @@ export class Boris2WebGpuEngine implements InferenceEngine {
     return out;
   }
 
-  private encodeOp(
-    enc: GPUCommandEncoder,
+  private dispatchOp(
+    pass: GPUComputePassEncoder,
     pipeline: GPUComputePipeline,
     bg: GPUBindGroup,
     wx: number,
     wy = 1
   ): void {
-    const pass = enc.beginComputePass();
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, bg);
     pass.dispatchWorkgroups(wx, wy);
-    pass.end();
   }
 
   public async stepForward(
@@ -1451,35 +1616,40 @@ export class Boris2WebGpuEngine implements InferenceEngine {
     const qkvWg = Math.ceil(qkvDim / 256);
     const addWg = Math.ceil(H / 256);
     const swigluWg = Math.ceil(inter / 256);
+    const qkvMvWg = Math.ceil(qkvDim / 4);
+    const hMvWg = Math.ceil(H / 4);
+    const gateUpMvWg = Math.ceil((2 * inter) / 4);
 
     const enc = dev.createCommandEncoder();
+    const pass = enc.beginComputePass();
 
     for (let li = 0; li < cfg.numHiddenLayers; li++) {
       if (li === cfg.ngramInsertAfter && this.bgNgramAdd) {
-        this.encodeOp(enc, this.pAddInplace, this.bgNgramAdd, addWg);
+        this.dispatchOp(pass, this.pAddInplace, this.bgNgramAdd, addWg);
       }
 
       const layer = this.layers[li];
 
-      this.encodeOp(enc, this.pRmsnorm, layer.bgInputRms, 1);
-      this.encodeOp(enc, this.pMatvec, layer.bgQkv, qkvDim);
-      this.encodeOp(enc, this.pCanon, layer.bgCanon, qkvWg);
-      this.encodeOp(enc, this.pRopeKv, layer.bgRope, qkvWg);
-      this.encodeOp(enc, this.pAttn, layer.bgAttn, cfg.numAttentionHeads);
-      this.encodeOp(enc, this.pMatvec, layer.bgOProj, H);
-      this.encodeOp(enc, this.pAddInplace, layer.bgAddOProj, addWg);
-      this.encodeOp(enc, this.pRmsnorm, layer.bgPostRms, 1);
-      this.encodeOp(enc, this.pMatvec, layer.bgGateUp, 2 * inter);
-      this.encodeOp(enc, this.pSwiglu, layer.bgSwiglu, swigluWg);
-      this.encodeOp(enc, this.pMatvec, layer.bgDown, H);
-      this.encodeOp(enc, this.pAddInplace, layer.bgAddDown, addWg);
+      this.dispatchOp(pass, this.pRmsnorm, layer.bgInputRms, 1);
+      this.dispatchOp(pass, this.pMatvec, layer.bgQkv, qkvMvWg);
+      this.dispatchOp(pass, this.pCanon, layer.bgCanon, qkvWg);
+      this.dispatchOp(pass, this.pRopeKv, layer.bgRope, qkvWg);
+      this.dispatchOp(pass, this.pAttn, layer.bgAttn, cfg.numAttentionHeads);
+      this.dispatchOp(pass, this.pMatvec, layer.bgOProj, hMvWg);
+      this.dispatchOp(pass, this.pAddInplace, layer.bgAddOProj, addWg);
+      this.dispatchOp(pass, this.pRmsnorm, layer.bgPostRms, 1);
+      this.dispatchOp(pass, this.pMatvec, layer.bgGateUp, gateUpMvWg);
+      this.dispatchOp(pass, this.pSwiglu, layer.bgSwiglu, swigluWg);
+      this.dispatchOp(pass, this.pMatvec, layer.bgDown, hMvWg);
+      this.dispatchOp(pass, this.pAddInplace, layer.bgAddDown, addWg);
     }
 
     if (computeLogits && this.bgFinalRms && this.bgLmHead) {
-      this.encodeOp(enc, this.pRmsnorm, this.bgFinalRms, 1);
-      this.encodeOp(enc, this.pMatvec, this.bgLmHead, cfg.vocabSize);
+      this.dispatchOp(pass, this.pRmsnorm, this.bgFinalRms, 1);
+      this.dispatchOp(pass, this.pMatvec, this.bgLmHead, Math.ceil(cfg.vocabSize / 4));
     }
 
+    pass.end();
     dev.queue.submit([enc.finish()]);
 
     if (validateThis) {
@@ -1498,8 +1668,10 @@ export class Boris2WebGpuEngine implements InferenceEngine {
       throw new Error('WebGPU engine not loaded');
     }
     const enc = dev.createCommandEncoder();
-    this.encodeOp(enc, this.pArgmax1, this.bgArgmax1, 128);
-    this.encodeOp(enc, this.pArgmax2, this.bgArgmax2, 1);
+    const pass = enc.beginComputePass();
+    this.dispatchOp(pass, this.pArgmax1, this.bgArgmax1, 128);
+    this.dispatchOp(pass, this.pArgmax2, this.bgArgmax2, 1);
+    pass.end();
     enc.copyBufferToBuffer(this.argmaxOutBuf, 0, readBuf, 0, 4);
     dev.queue.submit([enc.finish()]);
 
@@ -2247,26 +2419,28 @@ export class Boris2WebGpuEngine implements InferenceEngine {
             }
 
             const enc = dev.createCommandEncoder();
+            const pass = enc.beginComputePass();
             for (let li = 0; li < cfg.numHiddenLayers; li++) {
               if (li === cfg.ngramInsertAfter) {
-                this.encodeOp(enc, this.pAddInplaceBatch, bgNgramAddBatch, addWg, B);
+                this.dispatchOp(pass, this.pAddInplaceBatch, bgNgramAddBatch, addWg, B);
               }
               const bl = batchLayers[li];
-              this.encodeOp(enc, this.pRmsnormBatch, bl.bgInputRms, 1, B);
-              this.encodeOp(enc, this.pMatmulBatch, bl.bgQkv, qkvDim, 1);
-              this.encodeOp(enc, this.pCanonBatch, bl.bgCanon, qkvWg, B);
-              this.encodeOp(enc, this.pRopeKvBatch, bl.bgRope, qkvWg, B);
-              this.encodeOp(enc, this.pAttnBatch, bl.bgAttn, cfg.numAttentionHeads, B);
-              this.encodeOp(enc, this.pMatmulBatch, bl.bgOProj, H, 1);
-              this.encodeOp(enc, this.pAddInplaceBatch, bl.bgAddOProj, addWg, B);
-              this.encodeOp(enc, this.pRmsnormBatch, bl.bgPostRms, 1, B);
-              this.encodeOp(enc, this.pMatmulBatch, bl.bgGateUp, 2 * inter, 1);
-              this.encodeOp(enc, this.pSwigluBatch, bl.bgSwiglu, swigluWg, B);
-              this.encodeOp(enc, this.pMatmulBatch, bl.bgDown, H, 1);
-              this.encodeOp(enc, this.pAddInplaceBatch, bl.bgAddDown, addWg, B);
+              this.dispatchOp(pass, this.pRmsnormBatch, bl.bgInputRms, 1, B);
+              this.dispatchOp(pass, this.pMatmulBatch, bl.bgQkv, qkvDim, 1);
+              this.dispatchOp(pass, this.pCanonBatch, bl.bgCanon, qkvWg, B);
+              this.dispatchOp(pass, this.pRopeKvBatch, bl.bgRope, qkvWg, B);
+              this.dispatchOp(pass, this.pAttnBatch, bl.bgAttn, cfg.numAttentionHeads, B);
+              this.dispatchOp(pass, this.pMatmulBatch, bl.bgOProj, H, 1);
+              this.dispatchOp(pass, this.pAddInplaceBatch, bl.bgAddOProj, addWg, B);
+              this.dispatchOp(pass, this.pRmsnormBatch, bl.bgPostRms, 1, B);
+              this.dispatchOp(pass, this.pMatmulBatch, bl.bgGateUp, 2 * inter, 1);
+              this.dispatchOp(pass, this.pSwigluBatch, bl.bgSwiglu, swigluWg, B);
+              this.dispatchOp(pass, this.pMatmulBatch, bl.bgDown, H, 1);
+              this.dispatchOp(pass, this.pAddInplaceBatch, bl.bgAddDown, addWg, B);
             }
-            this.encodeOp(enc, this.pRmsnormBatch, bgFinalRmsBatch, 1, B);
-            this.encodeOp(enc, this.pMatmulBatch, bgLmHeadBatch, V, 1);
+            this.dispatchOp(pass, this.pRmsnormBatch, bgFinalRmsBatch, 1, B);
+            this.dispatchOp(pass, this.pMatmulBatch, bgLmHeadBatch, V, 1);
+            pass.end();
             enc.copyBufferToBuffer(logitsBatchBuf, 0, logitsBatchReadBuf, 0, B * V * 4);
             dev.queue.submit([enc.finish()]);
 

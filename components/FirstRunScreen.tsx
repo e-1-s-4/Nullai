@@ -19,6 +19,7 @@ import { NullMark } from './NullMark';
 export function FirstRunScreen() {
   const {
     activeModelId,
+    preferredBackend,
     cachedModels,
     modelCached,
     cacheCorruptOrIncomplete,
@@ -30,6 +31,7 @@ export function FirstRunScreen() {
     runtimeError,
     multiTabConflict,
     selectActiveModel,
+    updateSettings,
     downloadAndStart,
     loadCachedModel,
     clearModelCacheOnly,
@@ -38,6 +40,7 @@ export function FirstRunScreen() {
   } = useAppStore(
     useShallow((s) => ({
       activeModelId: s.settings.activeModelId,
+      preferredBackend: s.settings.preferredBackend,
       cachedModels: s.cachedModels,
       modelCached: s.modelCached,
       cacheCorruptOrIncomplete: s.cacheCorruptOrIncomplete,
@@ -49,6 +52,7 @@ export function FirstRunScreen() {
       runtimeError: s.runtimeError,
       multiTabConflict: s.multiTabConflict,
       selectActiveModel: s.selectActiveModel,
+      updateSettings: s.updateSettings,
       downloadAndStart: s.downloadAndStart,
       loadCachedModel: s.loadCachedModel,
       clearModelCacheOnly: s.clearModelCacheOnly,
@@ -307,8 +311,8 @@ export function FirstRunScreen() {
                 type="button"
                 onClick={() =>
                   modelCached
-                    ? void loadCachedModel('auto', activeManifest.id)
-                    : void downloadAndStart('auto', activeManifest.id)
+                    ? void loadCachedModel(preferredBackend, activeManifest.id)
+                    : void downloadAndStart(preferredBackend, activeManifest.id)
                 }
                 disabled={capabilities ? !capabilities.opfsSupported : false}
                 className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-[var(--accent)] px-5 py-2.5 text-sm font-medium text-[var(--accent-fg)] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] whitespace-nowrap"
@@ -323,14 +327,16 @@ export function FirstRunScreen() {
                 </span>
               </button>
 
-              {supportsSelectedWebGpu && (
+              {supportsSelectedWebGpu && preferredBackend !== 'wasm-cpu' && (
                 <button
                   type="button"
-                  onClick={() =>
-                    modelCached
-                      ? void loadCachedModel('wasm-cpu', activeManifest.id)
-                      : void downloadAndStart('wasm-cpu', activeManifest.id)
-                  }
+                  onClick={() => {
+                    void updateSettings({ preferredBackend: 'wasm-cpu' }).then(() =>
+                      modelCached
+                        ? loadCachedModel('wasm-cpu', activeManifest.id)
+                        : downloadAndStart('wasm-cpu', activeManifest.id)
+                    );
+                  }}
                   disabled={!capabilities?.opfsSupported}
                   className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-[var(--border-subtle)] px-4 py-2 text-sm font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] whitespace-nowrap"
                 >

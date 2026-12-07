@@ -225,6 +225,7 @@ export function ChatWorkspace() {
   const isOnline = useOnlineStatus();
   const [composerText, setComposerText] = useState('');
   const [quickToolsOpen, setQuickToolsOpen] = useState(false);
+  const [quickSeedDraft, setQuickSeedDraft] = useState<string | null>(null);
   const [scrollPausedConvId, setScrollPausedConvId] = useState<string | null>(null);
   const [isScrollable, setIsScrollable] = useState(false);
   const [swWaiting, setSwWaiting] = useState<ServiceWorker | null>(null);
@@ -464,7 +465,9 @@ export function ChatWorkspace() {
     engineStatus.state === 'ready' || engineStatus.state === 'generating'
       ? engineStatus.backend === 'webgpu'
         ? 'Local · WebGPU'
-        : 'Local · CPU fallback'
+        : settings.preferredBackend === 'wasm-cpu'
+          ? 'Local · CPU / WASM'
+          : 'Local · CPU fallback'
       : engineStatus.state === 'loading'
         ? 'Loading model…'
         : 'Runtime idle';
@@ -752,7 +755,9 @@ export function ChatWorkspace() {
             {!isDownloadingOrLoading && (
               <button
                 type="button"
-                onClick={() => void downloadAndStart('auto', compareManifest.id)}
+                onClick={() =>
+                  void downloadAndStart(settings.preferredBackend, compareManifest.id)
+                }
                 className="font-semibold underline"
               >
                 Download {compareManifest.displayName}
@@ -817,9 +822,9 @@ export function ChatWorkspace() {
                     type="button"
                     onClick={() => {
                       if (modelCached) {
-                        void loadCachedModel('auto', activeManifest.id);
+                        void loadCachedModel(settings.preferredBackend, activeManifest.id);
                       } else {
-                        void downloadAndStart('auto', activeManifest.id);
+                        void downloadAndStart(settings.preferredBackend, activeManifest.id);
                       }
                     }}
                     className="font-medium text-[var(--text-primary)] underline"
@@ -903,7 +908,9 @@ export function ChatWorkspace() {
                       !capabilities.hasFullBorisWebGpu &&
                       activeManifest.architecture.modelType === 'boris2'
                         ? 'GPU buffer limit is under 64 MiB; Boris-2 uses CPU/WASM while KLM 1.6 models support WebGPU.'
-                        : 'Running locally on CPU/WASM fallback.'}
+                        : settings.preferredBackend === 'wasm-cpu'
+                          ? 'Running locally on CPU / WASM SIMD (selected in Settings).'
+                          : 'Running locally on CPU/WASM fallback.'}
                     </p>
                   )}
 
@@ -1487,9 +1494,15 @@ export function ChatWorkspace() {
                                   step={1}
                                   disabled={isActiveGreedy}
                                   placeholder="Random"
-                                  value={resolvedActive.seed ?? ''}
+                                  value={
+                                    quickSeedDraft ??
+                                    (resolvedActive.seed === null
+                                      ? ''
+                                      : String(resolvedActive.seed))
+                                  }
                                   onChange={(e) => {
                                     const raw = e.target.value;
+                                    setQuickSeedDraft(raw);
                                     if (raw.trim() === '') {
                                       void updateSettings({ seed: null });
                                       return;
@@ -1499,6 +1512,7 @@ export function ChatWorkspace() {
                                       void updateSettings({ seed: parsed });
                                     }
                                   }}
+                                  onBlur={() => setQuickSeedDraft(null)}
                                   className="mt-1 w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)] disabled:opacity-45"
                                 />
                               </div>

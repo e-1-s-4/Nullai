@@ -50,43 +50,38 @@ import type {
 interface KlmAttentionBlockWeights {
   isAttention: true;
   mixerNorm: Float32Array;
+  mixerNormPtr: number; // WASM [H]
   ffnNorm: Float32Array;
-  qPtr: number; // [qd, H]
-  kPtr: number; // [kd, H]
-  vPtr: number; // [kd, H]
-  gatePtr: number; // [H, H]
+  ffnNormPtr: number; // WASM [H]
+  qkvGatePtr: number; // WASM concatenated [qd + 2*kd + H, H]
   oPtr: number; // [H, H]
   qNorm: Float32Array; // [headDim]
   kNorm: Float32Array; // [headDim]
   valueMix: Float32Array; // [2]
-  ffnGatePtr: number; // [inter, H]
-  ffnUpPtr: number; // [inter, H]
+  ffnGateUpPtr: number; // WASM concatenated [2*inter, H]
   ffnDownPtr: number; // [H, inter]
 }
 
 interface KlmGdnBlockWeights {
   isAttention: false;
   mixerNorm: Float32Array;
+  mixerNormPtr: number; // WASM [H]
   ffnNorm: Float32Array;
-  qPtr: number; // [inner, H]
-  kPtr: number; // [inner, H]
-  vPtr: number; // [inner, H]
-  bPtr: number; // [inner, H]
-  wPtr: number; // [inner, H]
-  f0Ptr: number; // [gdnHeadDim, H]
+  ffnNormPtr: number; // WASM [H]
+  gdnInputPtr: number; // WASM concatenated [5*inner + 2*gdnHeadDim, H]
   f1Ptr: number; // [inner, gdnHeadDim]
-  g0Ptr: number; // [gdnHeadDim, H]
   g1Ptr: number; // [inner, gdnHeadDim]
   g1Bias: Float32Array; // [inner]
+  g1BiasPtr: number; // WASM [inner]
   qConv: Float32Array; // [inner, 4]
   kConv: Float32Array; // [inner, 4]
   vConv: Float32Array; // [inner, 4]
   aLog: Float32Array; // [gdnHeads]
   dtBias: Float32Array; // [inner]
   oNorm: Float32Array; // [gdnHeadDim]
+  oNormPtr: number; // WASM [gdnHeadDim]
   oPtr: number; // [H, inner]
-  ffnGatePtr: number; // [inter, H]
-  ffnUpPtr: number; // [inter, H]
+  ffnGateUpPtr: number; // WASM concatenated [2*inter, H]
   ffnDownPtr: number; // [H, inter]
 }
 
@@ -96,7 +91,9 @@ interface KlmCpuWeights {
   embedTokens: Float32Array; // [vocabSize, H]
   lmHeadPtr: number; // WASM [vocabSize, H]
   finalNorm: Float32Array; // [H]
+  finalNormPtr: number; // WASM [H]
   attnResQueries: Float32Array; // [2 * L + 1, H] pre-multiplied query * norm
+  attnResQueriesPtr: number; // WASM [2 * L + 1, H]
   memory: {
     bigramKeys: Int32Array; // [nBigrams]
     bigram: Float32Array; // [nBigrams + 1, ngramDim]
@@ -126,6 +123,37 @@ export interface KlmCpuContext {
   scoresPtr: number;
   attnScratchBasePtr: number;
   attnCap: number;
+  // WASM-resident single-step decode buffers
+  srcValuesPtr: number;
+  srcNormedPtr: number;
+  resScoresPtr: number;
+  partialNormPtr: number;
+  mixedPtr: number;
+  normPtr: number;
+  mixerOutPtr: number;
+  blockSumPtr: number;
+  qkvGateOutPtr: number;
+  vFirstPtr: number;
+  attnOutPtr: number;
+  gdnInputOutPtr: number;
+  gdnQConvPtr: number;
+  gdnKConvPtr: number;
+  gdnVConvPtr: number;
+  gdnGPtr: number;
+  gdnFPtr: number;
+  gdnGatePtr: number;
+  gdnErasePtr: number;
+  gdnOPtr: number;
+  ffnGateUpOutPtr: number;
+  ffnActPtr: number;
+  gdnStatePtrs: number[];
+  decodeAttnKPtrs: number[];
+  decodeAttnVPtrs: number[];
+  decodeBasePtr: number;
+  decodeCap: number;
+  decodeCacheRef: KlmCpuCache | null;
+  decodeDocStart: number;
+  decodeNextT: number;
   ropeCos: Float32Array;
   ropeSin: Float32Array;
   maxSources: number;
@@ -339,20 +367,6 @@ function rmsnormUnweighted(
   }
 }
 
-function wasmGemv(
-  ctx: KlmCpuContext,
-  wPtr: number,
-  input: Float32Array,
-  inOff: number,
-  inDim: number,
-  outDim: number
-): Float32Array {
-  const f32 = ctx.wasm.f32View();
-  f32.set(input.subarray(inOff, inOff + inDim), ctx.xPtr >>> 2);
-  ctx.wasm.gemv(wPtr, ctx.xPtr, ctx.yPtr, outDim, inDim);
-  const yBase = ctx.yPtr >>> 2;
-  return f32.subarray(yBase, yBase + outDim);
-}
 
 function wasmGemmChunk(
   ctx: KlmCpuContext,
@@ -425,6 +439,10 @@ function ensureKlmCpuPrefillScratch(ctx: KlmCpuContext, neededTokens: number): v
   ctx.vMatPtr = ctx.wasm.allocBytes(nextCap * kd * 4, 16);
   ctx.attnMatPtr = ctx.wasm.allocBytes(nextCap * qd * 4, 16);
   ctx.scoresPtr = ctx.wasm.allocBytes(nextCap * 4, 16);
+  ctx.decodeBasePtr = ctx.wasm.getHeapTop();
+  ctx.decodeCap = 0;
+  ctx.decodeCacheRef = null;
+  ctx.decodeNextT = -1;
   if (ctx.scratch.scores.length < nextCap) {
     ctx.scratch.scores = new Float32Array(nextCap);
   }
@@ -446,6 +464,28 @@ export async function loadKlmCpuContext(
     return ptr;
   };
 
+  const allocConcat2 = (a: Float32Array, b: Float32Array): number => {
+    const ptr = wasm.allocBytes(a.byteLength + b.byteLength, 16);
+    const f32 = wasm.f32View();
+    const base = ptr >>> 2;
+    f32.set(a, base);
+    f32.set(b, base + a.length);
+    return ptr;
+  };
+
+  const allocConcatList = (arrays: Float32Array[]): number => {
+    let totalBytes = 0;
+    for (const a of arrays) totalBytes += a.byteLength;
+    const ptr = wasm.allocBytes(totalBytes, 16);
+    const f32 = wasm.f32View();
+    let off = ptr >>> 2;
+    for (const a of arrays) {
+      f32.set(a, off);
+      off += a.length;
+    }
+    return ptr;
+  };
+
   const totalSteps = cfg.numHiddenLayers + 3;
   let step = 0;
   const report = (label: string) => {
@@ -457,12 +497,14 @@ export async function loadKlmCpuContext(
   const embedTokens = await sf.readFloat32('model.embed.weight');
   const lmHeadPtr = allocAndCopy(embedTokens);
   const finalNorm = await sf.readFloat32('model.norm.weight');
+  const finalNormPtr = allocAndCopy(finalNorm);
   const rawResQuery = await sf.readFloat32('model.attn_res_query');
   const rawResNorm = await sf.readFloat32('model.attn_res_norm');
   const attnResQueries = new Float32Array(rawResQuery.length);
   for (let i = 0; i < rawResQuery.length; i++) {
     attnResQueries[i] = rawResQuery[i] * rawResNorm[i];
   }
+  const attnResQueriesPtr = allocAndCopy(attnResQueries);
   report('embeddings');
 
   if (signal?.aborted) throw new Error('Model loading aborted');
@@ -474,6 +516,17 @@ export async function loadKlmCpuContext(
   const trigramProj = await sf.readFloat32('model.memory.trigram_proj.weight');
   report('ngram');
 
+  const H = cfg.hiddenSize;
+  const qd = cfg.numAttentionHeads * cfg.headDim;
+  const kd = cfg.numKeyValueHeads * cfg.headDim;
+  const inner = cfg.gdnHeads * cfg.gdnHeadDim;
+  const inter = cfg.intermediateSize;
+  const maxSources = cfg.numHiddenLayers + 2;
+
+  const gdnStatePtrs: number[] = new Array(cfg.numHiddenLayers).fill(0);
+  const decodeAttnKPtrs: number[] = new Array(cfg.numHiddenLayers).fill(0);
+  const decodeAttnVPtrs: number[] = new Array(cfg.numHiddenLayers).fill(0);
+
   const blocks: KlmBlockWeights[] = [];
   for (let i = 0; i < cfg.numHiddenLayers; i++) {
     if (signal?.aborted) throw new Error('Model loading aborted');
@@ -481,71 +534,107 @@ export async function loadKlmCpuContext(
     const isAttn = i % cfg.attentionEvery === cfg.attentionEvery - 1;
     const mixerNorm = await sf.readFloat32(`${p}.mixer_norm.weight`);
     const ffnNorm = await sf.readFloat32(`${p}.ffn_norm.weight`);
-    const ffnGatePtr = allocAndCopy(await sf.readFloat32(`${p}.ffn.gate.weight`));
-    const ffnUpPtr = allocAndCopy(await sf.readFloat32(`${p}.ffn.up.weight`));
+    const mixerNormPtr = allocAndCopy(mixerNorm);
+    const ffnNormPtr = allocAndCopy(ffnNorm);
+    const ffnGateW = await sf.readFloat32(`${p}.ffn.gate.weight`);
+    const ffnUpW = await sf.readFloat32(`${p}.ffn.up.weight`);
+    const ffnGateUpPtr = allocConcat2(ffnGateW, ffnUpW);
     const ffnDownPtr = allocAndCopy(await sf.readFloat32(`${p}.ffn.down.weight`));
 
     if (isAttn) {
+      const qW = await sf.readFloat32(`${p}.mixer.q_proj.weight`);
+      const kW = await sf.readFloat32(`${p}.mixer.k_proj.weight`);
+      const vW = await sf.readFloat32(`${p}.mixer.v_proj.weight`);
+      const gateW = await sf.readFloat32(`${p}.mixer.gate_proj.weight`);
+      const qkvGatePtr = allocConcatList([qW, kW, vW, gateW]);
       blocks.push({
         isAttention: true,
         mixerNorm,
+        mixerNormPtr,
         ffnNorm,
-        qPtr: allocAndCopy(await sf.readFloat32(`${p}.mixer.q_proj.weight`)),
-        kPtr: allocAndCopy(await sf.readFloat32(`${p}.mixer.k_proj.weight`)),
-        vPtr: allocAndCopy(await sf.readFloat32(`${p}.mixer.v_proj.weight`)),
-        gatePtr: allocAndCopy(await sf.readFloat32(`${p}.mixer.gate_proj.weight`)),
+        ffnNormPtr,
+        qkvGatePtr,
         oPtr: allocAndCopy(await sf.readFloat32(`${p}.mixer.o_proj.weight`)),
         qNorm: await sf.readFloat32(`${p}.mixer.q_norm.weight`),
         kNorm: await sf.readFloat32(`${p}.mixer.k_norm.weight`),
         valueMix: await sf.readFloat32(`${p}.mixer.value_mix`),
-        ffnGatePtr,
-        ffnUpPtr,
+        ffnGateUpPtr,
         ffnDownPtr,
       });
     } else {
+      const qW = await sf.readFloat32(`${p}.mixer.q_proj.weight`);
+      const kW = await sf.readFloat32(`${p}.mixer.k_proj.weight`);
+      const vW = await sf.readFloat32(`${p}.mixer.v_proj.weight`);
+      const bW = await sf.readFloat32(`${p}.mixer.b_proj.weight`);
+      const wW = await sf.readFloat32(`${p}.mixer.w_proj.weight`);
+      const f0W = await sf.readFloat32(`${p}.mixer.f_proj.0.weight`);
+      const g0W = await sf.readFloat32(`${p}.mixer.g_proj.0.weight`);
+      const gdnInputPtr = allocConcatList([qW, kW, vW, bW, wW, f0W, g0W]);
+      const g1Bias = await sf.readFloat32(`${p}.mixer.g_proj.1.bias`);
+      const oNorm = await sf.readFloat32(`${p}.mixer.o_norm.weight`);
+      gdnStatePtrs[i] = wasm.allocBytes(cfg.gdnHeads * cfg.gdnHeadDim * cfg.gdnHeadDim * 4, 16);
+
       blocks.push({
         isAttention: false,
         mixerNorm,
+        mixerNormPtr,
         ffnNorm,
-        qPtr: allocAndCopy(await sf.readFloat32(`${p}.mixer.q_proj.weight`)),
-        kPtr: allocAndCopy(await sf.readFloat32(`${p}.mixer.k_proj.weight`)),
-        vPtr: allocAndCopy(await sf.readFloat32(`${p}.mixer.v_proj.weight`)),
-        bPtr: allocAndCopy(await sf.readFloat32(`${p}.mixer.b_proj.weight`)),
-        wPtr: allocAndCopy(await sf.readFloat32(`${p}.mixer.w_proj.weight`)),
-        f0Ptr: allocAndCopy(await sf.readFloat32(`${p}.mixer.f_proj.0.weight`)),
+        ffnNormPtr,
+        gdnInputPtr,
         f1Ptr: allocAndCopy(await sf.readFloat32(`${p}.mixer.f_proj.1.weight`)),
-        g0Ptr: allocAndCopy(await sf.readFloat32(`${p}.mixer.g_proj.0.weight`)),
         g1Ptr: allocAndCopy(await sf.readFloat32(`${p}.mixer.g_proj.1.weight`)),
-        g1Bias: await sf.readFloat32(`${p}.mixer.g_proj.1.bias`),
+        g1Bias,
+        g1BiasPtr: allocAndCopy(g1Bias),
         qConv: await sf.readFloat32(`${p}.mixer.q_conv1d.weight`),
         kConv: await sf.readFloat32(`${p}.mixer.k_conv1d.weight`),
         vConv: await sf.readFloat32(`${p}.mixer.v_conv1d.weight`),
         aLog: await sf.readFloat32(`${p}.mixer.A_log`),
         dtBias: await sf.readFloat32(`${p}.mixer.dt_bias`),
-        oNorm: await sf.readFloat32(`${p}.mixer.o_norm.weight`),
+        oNorm,
+        oNormPtr: allocAndCopy(oNorm),
         oPtr: allocAndCopy(await sf.readFloat32(`${p}.mixer.o_proj.weight`)),
-        ffnGatePtr,
-        ffnUpPtr,
+        ffnGateUpPtr,
         ffnDownPtr,
       });
     }
     report(`block ${i + 1}/${cfg.numHiddenLayers}`);
   }
 
-  const qd = cfg.numAttentionHeads * cfg.headDim;
-  const kd = cfg.numKeyValueHeads * cfg.headDim;
-  const inner = cfg.gdnHeads * cfg.gdnHeadDim;
-  const maxSources = cfg.numHiddenLayers + 2;
-
-  const xPtr = wasm.allocBytes(Math.max(cfg.intermediateSize, cfg.hiddenSize, inner) * 4, 16);
-  const yPtr = wasm.allocBytes(Math.max(cfg.vocabSize, cfg.intermediateSize, inner) * 4, 16);
-  const xMatPtr = wasm.allocBytes(
-    PREFILL_CHUNK * Math.max(cfg.intermediateSize, cfg.hiddenSize, inner) * 4,
-    16
+  const maxProjOut = Math.max(
+    2 * inter,
+    qd + 2 * kd + H,
+    5 * inner + 2 * cfg.gdnHeadDim
   );
-  const yMatBytes =
-    Math.max(PREFILL_CHUNK * Math.max(cfg.intermediateSize, inner), LM_CHUNK * cfg.vocabSize) * 4;
+  const xPtr = wasm.allocBytes(Math.max(inter, H, inner) * 4, 16);
+  const yPtr = wasm.allocBytes(Math.max(cfg.vocabSize, maxProjOut) * 4, 16);
+  const xMatPtr = wasm.allocBytes(PREFILL_CHUNK * Math.max(inter, H, inner) * 4, 16);
+  const yMatBytes = Math.max(PREFILL_CHUNK * maxProjOut, LM_CHUNK * cfg.vocabSize) * 4;
   const yMatPtr = wasm.allocBytes(yMatBytes, 16);
+
+  // Static WASM-resident single-step decode buffers
+  const srcValuesPtr = wasm.allocBytes(maxSources * H * 4, 16);
+  const srcNormedPtr = wasm.allocBytes(maxSources * H * 4, 16);
+  const resScoresPtr = wasm.allocBytes((maxSources + 1) * 4, 16);
+  const partialNormPtr = wasm.allocBytes(H * 4, 16);
+  const mixedPtr = wasm.allocBytes(H * 4, 16);
+  const normPtr = wasm.allocBytes(H * 4, 16);
+  const mixerOutPtr = wasm.allocBytes(H * 4, 16);
+  const blockSumPtr = wasm.allocBytes(H * 4, 16);
+  const qkvGateOutPtr = wasm.allocBytes((qd + 2 * kd + H) * 4, 16);
+  const vFirstPtr = wasm.allocBytes(kd * 4, 16);
+  const attnOutPtr = wasm.allocBytes(qd * 4, 16);
+  const gdnInputOutPtr = wasm.allocBytes((5 * inner + 2 * cfg.gdnHeadDim) * 4, 16);
+  const gdnQConvPtr = wasm.allocBytes(inner * 4, 16);
+  const gdnKConvPtr = wasm.allocBytes(inner * 4, 16);
+  const gdnVConvPtr = wasm.allocBytes(inner * 4, 16);
+  const gdnGPtr = wasm.allocBytes(inner * 4, 16);
+  const gdnFPtr = wasm.allocBytes(inner * 4, 16);
+  const gdnGatePtr = wasm.allocBytes(inner * 4, 16);
+  const gdnErasePtr = wasm.allocBytes(cfg.gdnHeadDim * 4, 16);
+  const gdnOPtr = wasm.allocBytes(inner * 4, 16);
+  const ffnGateUpOutPtr = wasm.allocBytes(2 * inter * 4, 16);
+  const ffnActPtr = wasm.allocBytes(inter * 4, 16);
+
   const initialAttnCap = Math.min(cfg.maxPositionEmbeddings, 2048);
   const attnScratchBasePtr = wasm.getHeapTop();
   const qMatPtr = wasm.allocBytes(initialAttnCap * qd * 4, 16);
@@ -553,8 +642,8 @@ export async function loadKlmCpuContext(
   const vMatPtr = wasm.allocBytes(initialAttnCap * kd * 4, 16);
   const attnMatPtr = wasm.allocBytes(initialAttnCap * qd * 4, 16);
   const scoresPtr = wasm.allocBytes(initialAttnCap * 4, 16);
+  const decodeBasePtr = wasm.getHeapTop();
 
-  // Precompute half-rotation RoPE tables (with YaRN scaling if configured)
   const { ropeCos, ropeSin } = computeYarnRopeTables(cfg);
 
   report('ready');
@@ -565,7 +654,9 @@ export async function loadKlmCpuContext(
       embedTokens,
       lmHeadPtr,
       finalNorm,
+      finalNormPtr,
       attnResQueries,
+      attnResQueriesPtr,
       memory: { bigramKeys, bigram, bigramProj, trigramKeys, trigram, trigramProj },
       blocks,
     },
@@ -581,25 +672,55 @@ export async function loadKlmCpuContext(
     scoresPtr,
     attnScratchBasePtr,
     attnCap: initialAttnCap,
+    srcValuesPtr,
+    srcNormedPtr,
+    resScoresPtr,
+    partialNormPtr,
+    mixedPtr,
+    normPtr,
+    mixerOutPtr,
+    blockSumPtr,
+    qkvGateOutPtr,
+    vFirstPtr,
+    attnOutPtr,
+    gdnInputOutPtr,
+    gdnQConvPtr,
+    gdnKConvPtr,
+    gdnVConvPtr,
+    gdnGPtr,
+    gdnFPtr,
+    gdnGatePtr,
+    gdnErasePtr,
+    gdnOPtr,
+    ffnGateUpOutPtr,
+    ffnActPtr,
+    gdnStatePtrs,
+    decodeAttnKPtrs,
+    decodeAttnVPtrs,
+    decodeBasePtr,
+    decodeCap: 0,
+    decodeCacheRef: null,
+    decodeDocStart: 0,
+    decodeNextT: -1,
     ropeCos,
     ropeSin,
     maxSources,
     scratch: {
-      srcValues: new Float32Array(maxSources * cfg.hiddenSize),
-      srcNormed: new Float32Array(maxSources * cfg.hiddenSize),
-      partialNorm: new Float32Array(cfg.hiddenSize),
+      srcValues: new Float32Array(maxSources * H),
+      srcNormed: new Float32Array(maxSources * H),
+      partialNorm: new Float32Array(H),
       resLogits: new Float32Array(maxSources + 1),
       resWeights: new Float32Array(maxSources + 1),
-      mixed: new Float32Array(cfg.hiddenSize),
-      normBuf: new Float32Array(cfg.hiddenSize),
-      ngramBuf: new Float32Array(cfg.hiddenSize),
+      mixed: new Float32Array(H),
+      normBuf: new Float32Array(H),
+      ngramBuf: new Float32Array(H),
       vFirst: new Float32Array(kd),
       hasVFirst: false,
       qAttn: new Float32Array(qd),
       kAttn: new Float32Array(kd),
       vAttn: new Float32Array(kd),
       attnOut: new Float32Array(qd),
-      attnGate: new Float32Array(cfg.hiddenSize),
+      attnGate: new Float32Array(H),
       scores: new Float32Array(initialAttnCap),
       gdnQ: new Float32Array(inner),
       gdnK: new Float32Array(inner),
@@ -614,10 +735,10 @@ export async function loadKlmCpuContext(
       gdnGate: new Float32Array(inner),
       gdnO: new Float32Array(inner),
       gdnErase: new Float32Array(cfg.gdnHeadDim),
-      ffnGate: new Float32Array(cfg.intermediateSize),
-      ffnUp: new Float32Array(cfg.intermediateSize),
-      mixerOut: new Float32Array(cfg.hiddenSize),
-      blockSum: new Float32Array(cfg.hiddenSize),
+      ffnGate: new Float32Array(inter),
+      ffnUp: new Float32Array(inter),
+      mixerOut: new Float32Array(H),
+      blockSum: new Float32Array(H),
     },
   };
 }
@@ -754,169 +875,74 @@ function computeGdnLogDecayInto(
   }
 }
 
-function gdnRecurrenceStep(
-  q: Float32Array,
-  k: Float32Array,
-  v: Float32Array,
-  vOff: number,
-  g: Float32Array,
-  b: Float32Array,
-  bOff: number,
-  w: Float32Array,
-  wOff: number,
-  isDocStart: boolean,
-  state: Float32Array,
-  heads: number,
-  headDim: number,
-  eraseBuf: Float32Array,
-  out: Float32Array
+function ensureKlmDecodeMirror(
+  ctx: KlmCpuContext,
+  cache: KlmCpuCache,
+  t: number
 ): void {
-  const invSqrtD = 1.0 / Math.sqrt(headDim);
-  const headStride = headDim * headDim;
+  const { cfg, wasm, weights } = ctx;
+  const kd = cfg.numKeyValueHeads * cfg.headDim;
+  let reallocated = false;
 
-  for (let h = 0; h < heads; h++) {
-    const hOff = h * headDim;
-    const sBase = h * headStride;
-
-    // L2 normalize Q and K per head
-    let qss = 0;
-    let kss = 0;
-    for (let d = 0; d < headDim; d++) {
-      const qv = q[hOff + d];
-      const kv = k[hOff + d];
-      qss += qv * qv;
-      kss += kv * kv;
+  if (t + 1 > ctx.decodeCap) {
+    const nextCap = Math.min(
+      Math.max(cache.maxLen, t + 1),
+      Math.max(t + 1, ctx.decodeCap * 2, 512)
+    );
+    wasm.setHeapTop(ctx.decodeBasePtr);
+    for (let li = 0; li < cfg.numHiddenLayers; li++) {
+      if (weights.blocks[li].isAttention) {
+        ctx.decodeAttnKPtrs[li] = wasm.allocBytes(nextCap * kd * 4, 16);
+        ctx.decodeAttnVPtrs[li] = wasm.allocBytes(nextCap * kd * 4, 16);
+      }
     }
-    const qScale = (1.0 / Math.sqrt(qss + 1e-6)) * invSqrtD;
-    const kScale = 1.0 / Math.sqrt(kss + 1e-6);
+    ctx.decodeCap = nextCap;
+    reallocated = true;
+  }
 
-    eraseBuf.fill(0);
-    if (isDocStart) {
-      state.fill(0, sBase, sBase + headStride);
-    } else {
-      for (let kk = 0; kk < headDim; kk++) {
-        const kv = k[hOff + kk] * kScale;
-        const bv = 1.0 / (1.0 + Math.exp(-b[bOff + hOff + kk]));
-        const bk = bv * kv;
-        const decay = Math.exp(g[hOff + kk]);
-        const rowOff = sBase + kk * headDim;
-        for (let vv = 0; vv < headDim; vv++) {
-          const sDec = state[rowOff + vv] * decay;
-          state[rowOff + vv] = sDec;
-          eraseBuf[vv] += bk * sDec;
+  const cacheChanged =
+    ctx.decodeCacheRef !== cache ||
+    ctx.decodeNextT !== t ||
+    ctx.decodeDocStart !== cache.docStart;
+
+  if (reallocated || cacheChanged) {
+    const f32 = wasm.f32View();
+    const copyLen = t * kd;
+    for (let li = 0; li < cfg.numHiddenLayers; li++) {
+      if (weights.blocks[li].isAttention) {
+        if (copyLen > 0) {
+          f32.set(cache.attnK[li]!.subarray(0, copyLen), ctx.decodeAttnKPtrs[li] >>> 2);
+          f32.set(cache.attnV[li]!.subarray(0, copyLen), ctx.decodeAttnVPtrs[li] >>> 2);
         }
+      } else if (cacheChanged) {
+        f32.set(cache.gdnState[li]!, ctx.gdnStatePtrs[li] >>> 2);
       }
     }
-
-    for (let vv = 0; vv < headDim; vv++) {
-      const wv = 1.0 / (1.0 + Math.exp(-w[wOff + hOff + vv]));
-      eraseBuf[vv] = wv * v[vOff + hOff + vv] - eraseBuf[vv];
-    }
-
-    out.fill(0, hOff, hOff + headDim);
-    for (let kk = 0; kk < headDim; kk++) {
-      const kv = k[hOff + kk] * kScale;
-      const qv = q[hOff + kk] * qScale;
-      const rowOff = sBase + kk * headDim;
-      for (let vv = 0; vv < headDim; vv++) {
-        const sNew = state[rowOff + vv] + kv * eraseBuf[vv];
-        state[rowOff + vv] = sNew;
-        out[hOff + vv] += qv * sNew;
-      }
-    }
+    ctx.decodeCacheRef = cache;
+    ctx.decodeDocStart = cache.docStart;
+    ctx.decodeNextT = t;
   }
 }
 
-function addResSourceStep(
-  ctx: KlmCpuContext,
-  slot: number,
-  vec: Float32Array,
-  vecOff: number
-): void {
-  const { cfg, scratch } = ctx;
-  const H = cfg.hiddenSize;
-  const dstOff = slot * H;
-  scratch.srcValues.set(vec.subarray(vecOff, vecOff + H), dstOff);
-  rmsnormUnweighted(vec, vecOff, scratch.srcNormed, dstOff, H, cfg.rmsNormEps);
-}
-
-function mixResSourcesStep(
-  ctx: KlmCpuContext,
-  nSources: number,
-  queryIdx: number,
-  partial: Float32Array | null
-): void {
-  const { cfg, weights, scratch } = ctx;
-  const H = cfg.hiddenSize;
-  const qOff = queryIdx * H;
-  const q = weights.attnResQueries;
-  const resLogits = scratch.resLogits;
-  const resWeights = scratch.resWeights;
-
-  let maxL = -Infinity;
-  for (let s = 0; s < nSources; s++) {
-    const sOff = s * H;
-    let dot = 0;
-    for (let d = 0; d < H; d++) {
-      dot += scratch.srcNormed[sOff + d] * q[qOff + d];
-    }
-    resLogits[s] = dot;
-    if (dot > maxL) maxL = dot;
-  }
-
-  let totalCount = nSources;
-  if (partial) {
-    rmsnormUnweighted(partial, 0, scratch.partialNorm, 0, H, cfg.rmsNormEps);
-    let dot = 0;
-    for (let d = 0; d < H; d++) {
-      dot += scratch.partialNorm[d] * q[qOff + d];
-    }
-    resLogits[nSources] = dot;
-    if (dot > maxL) maxL = dot;
-    totalCount++;
-  }
-
-  let sumExp = 0;
-  for (let s = 0; s < totalCount; s++) {
-    const e = Math.exp(resLogits[s] - maxL);
-    resWeights[s] = e;
-    sumExp += e;
-  }
-  const invSum = 1.0 / sumExp;
-
-  const mixed = scratch.mixed;
-  mixed.fill(0);
-  for (let s = 0; s < nSources; s++) {
-    const w = resWeights[s] * invSum;
-    const vOff = s * H;
-    for (let d = 0; d < H; d++) {
-      mixed[d] += w * scratch.srcValues[vOff + d];
-    }
-  }
-  if (partial) {
-    const w = resWeights[nSources] * invSum;
-    for (let d = 0; d < H; d++) {
-      mixed[d] += w * partial[d];
-    }
-  }
-}
-
-export function forwardKlmStepCached(
+function forwardKlmStepCachedToWasm(
   ctx: KlmCpuContext,
   cache: KlmCpuCache,
   ids: ArrayLike<number>,
   t: number,
-  computeLogits: boolean
-): Float32Array {
-  const { cfg, weights, scratch } = ctx;
+  computeLogits: boolean,
+  syncJsGdnState: boolean
+): void {
+  const { cfg, weights, wasm } = ctx;
   const H = cfg.hiddenSize;
   const hd = cfg.headDim;
   const qd = cfg.numAttentionHeads * hd;
   const kd = cfg.numKeyValueHeads * hd;
-  const inner = cfg.gdnHeads * cfg.gdnHeadDim;
+  const gdnHeadDim = cfg.gdnHeadDim;
+  const inner = cfg.gdnHeads * gdnHeadDim;
   const inter = cfg.intermediateSize;
   const kvRatio = cfg.numAttentionHeads / cfg.numKeyValueHeads;
   const attnScale = 1.0 / Math.sqrt(hd);
+  const kStrideBytes = kd * 4;
 
   const tokenId = ids[t];
   if (!Number.isInteger(tokenId) || tokenId < 0 || tokenId >= cfg.vocabSize) {
@@ -928,53 +954,99 @@ export function forwardKlmStepCached(
   }
   const inDocPos = t - cache.docStart;
 
-  // Source 0: embedding
-  addResSourceStep(ctx, 0, weights.embedTokens, tokenId * H);
+  ensureKlmDecodeMirror(ctx, cache, t);
+  const f32 = wasm.f32View();
 
-  // Source 1: N-gram memory
+  // Source 0: embedding directly in WASM srcValues + srcNormed
+  const src0Idx = ctx.srcValuesPtr >>> 2;
+  f32.set(weights.embedTokens.subarray(tokenId * H, (tokenId + 1) * H), src0Idx);
+  wasm.rmsnorm(ctx.srcValuesPtr, 0, ctx.srcNormedPtr, H, cfg.rmsNormEps, false);
+
+  // Source 1: N-gram memory directly in WASM srcValues + srcNormed
+  const src1ByteOff = H * 4;
   computeKlmNgram(
     ctx,
     tokenId,
     t >= 1 ? ids[t - 1] : 0,
     t >= 2 ? ids[t - 2] : 0,
-    scratch.ngramBuf,
-    0
+    f32,
+    src0Idx + H
   );
-  addResSourceStep(ctx, 1, scratch.ngramBuf, 0);
+  wasm.rmsnorm(
+    ctx.srcValuesPtr + src1ByteOff,
+    0,
+    ctx.srcNormedPtr + src1ByteOff,
+    H,
+    cfg.rmsNormEps,
+    false
+  );
 
   let nSources = 2;
-  scratch.hasVFirst = false;
+  let hasVFirst = false;
+  const vFirstIdx = ctx.vFirstPtr >>> 2;
+  const srcStrideBytes = H * 4;
+  const qkvGateOutIdx = ctx.qkvGateOutPtr >>> 2;
+  const qkvTotalRows = qd + 2 * kd + H;
+  const gdnInIdx = ctx.gdnInputOutPtr >>> 2;
+  const gdnTotalRows = 5 * inner + 2 * gdnHeadDim;
+  const gdnQConvSub = f32.subarray(ctx.gdnQConvPtr >>> 2, (ctx.gdnQConvPtr >>> 2) + inner);
+  const gdnKConvSub = f32.subarray(ctx.gdnKConvPtr >>> 2, (ctx.gdnKConvPtr >>> 2) + inner);
+  const gdnVConvSub = f32.subarray(ctx.gdnVConvPtr >>> 2, (ctx.gdnVConvPtr >>> 2) + inner);
+  const gdnGSub = f32.subarray(ctx.gdnGPtr >>> 2, (ctx.gdnGPtr >>> 2) + inner);
+  const gdnFIdx = ctx.gdnFPtr >>> 2;
+  const gdnStateLen = cfg.gdnHeads * gdnHeadDim * gdnHeadDim;
+  const tKvFloatOff = t * kd;
+  const dsByteOff = cache.docStart * kStrideBytes;
+  const winLen = t - cache.docStart + 1;
 
   for (let li = 0; li < cfg.numHiddenLayers; li++) {
     const block = weights.blocks[li];
 
-    // Mixer input via AttnRes
-    mixResSourcesStep(ctx, nSources, 2 * li, null);
-    rmsnormWeighted(scratch.mixed, 0, block.mixerNorm, scratch.normBuf, 0, H, cfg.rmsNormEps);
+    wasm.attnResMix(
+      ctx.srcValuesPtr,
+      ctx.srcNormedPtr,
+      weights.attnResQueriesPtr + 2 * li * H * 4,
+      0,
+      ctx.partialNormPtr,
+      ctx.mixedPtr,
+      ctx.resScoresPtr,
+      nSources,
+      H,
+      srcStrideBytes,
+      false,
+      cfg.rmsNormEps
+    );
+    wasm.rmsnorm(ctx.mixedPtr, block.mixerNormPtr, ctx.normPtr, H, cfg.rmsNormEps, true);
 
     if (block.isAttention) {
-      scratch.qAttn.set(wasmGemv(ctx, block.qPtr, scratch.normBuf, 0, H, qd));
-      scratch.kAttn.set(wasmGemv(ctx, block.kPtr, scratch.normBuf, 0, H, kd));
-      scratch.vAttn.set(wasmGemv(ctx, block.vPtr, scratch.normBuf, 0, H, kd));
-      scratch.attnGate.set(wasmGemv(ctx, block.gatePtr, scratch.normBuf, 0, H, H));
+      wasm.gemv(block.qkvGatePtr, ctx.normPtr, ctx.qkvGateOutPtr, qkvTotalRows, H);
 
-      if (!scratch.hasVFirst) {
-        scratch.vFirst.set(scratch.vAttn);
-        scratch.hasVFirst = true;
+      const qOff = qkvGateOutIdx;
+      const kOff = qkvGateOutIdx + qd;
+      const vOff = qkvGateOutIdx + qd + kd;
+
+      if (!hasVFirst) {
+        f32.copyWithin(vFirstIdx, vOff, vOff + kd);
+        hasVFirst = true;
       }
 
       const mix0 = block.valueMix[0];
       const mix1 = block.valueMix[1];
       const vCache = cache.attnV[li]!;
       const kCache = cache.attnK[li]!;
-      const kvDst = t * kd;
+      const decodeKPtr = ctx.decodeAttnKPtrs[li];
+      const decodeVPtr = ctx.decodeAttnVPtrs[li];
+      const decodeVIdx = (decodeVPtr >>> 2) + tKvFloatOff;
+
       for (let i = 0; i < kd; i++) {
-        vCache[kvDst + i] = mix0 * scratch.vAttn[i] + mix1 * scratch.vFirst[i];
+        const val = mix0 * f32[vOff + i] + mix1 * f32[vFirstIdx + i];
+        vCache[tKvFloatOff + i] = val;
+        f32[decodeVIdx + i] = val;
       }
 
       applyHeadNormAndRope(
-        scratch.qAttn,
-        0,
+        f32,
+        qOff,
         block.qNorm,
         cfg.numAttentionHeads,
         hd,
@@ -984,8 +1056,8 @@ export function forwardKlmStepCached(
         inDocPos
       );
       applyHeadNormAndRope(
-        scratch.kAttn,
-        0,
+        f32,
+        kOff,
         block.kNorm,
         cfg.numKeyValueHeads,
         hd,
@@ -994,166 +1066,197 @@ export function forwardKlmStepCached(
         ctx.ropeSin,
         inDocPos
       );
-      kCache.set(scratch.kAttn, kvDst);
 
-      const winLen = t - cache.docStart + 1;
-      if (ctx.scratch.scores.length < winLen) {
-        ctx.scratch.scores = new Float32Array(winLen);
-      }
+      const kSub = f32.subarray(kOff, kOff + kd);
+      kCache.set(kSub, tKvFloatOff);
+      f32.set(kSub, (decodeKPtr >>> 2) + tKvFloatOff);
+
       for (let head = 0; head < cfg.numAttentionHeads; head++) {
-        const qOff = head * hd;
-        const kvOff = Math.floor(head / kvRatio) * hd;
+        const hByteOff = head * hd * 4;
+        const kvHead = Math.floor(head / kvRatio);
+        const kvByteOff = dsByteOff + kvHead * hd * 4;
 
-        let maxScore = -Infinity;
-        for (let s = 0; s < winLen; s++) {
-          const kBase = (cache.docStart + s) * kd + kvOff;
-          let dot = 0;
-          for (let j = 0; j < hd; j++) {
-            dot += scratch.qAttn[qOff + j] * kCache[kBase + j];
-          }
-          const sc = dot * attnScale;
-          scratch.scores[s] = sc;
-          if (sc > maxScore) maxScore = sc;
-        }
-        let sumExp = 0;
-        for (let s = 0; s < winLen; s++) {
-          const e = Math.exp(scratch.scores[s] - maxScore);
-          scratch.scores[s] = e;
-          sumExp += e;
-        }
-        const invSum = 1.0 / sumExp;
-        scratch.attnOut.fill(0, qOff, qOff + hd);
-        for (let s = 0; s < winLen; s++) {
-          const w = scratch.scores[s] * invSum;
-          const vBase = (cache.docStart + s) * kd + kvOff;
-          for (let j = 0; j < hd; j++) {
-            scratch.attnOut[qOff + j] += w * vCache[vBase + j];
-          }
-        }
+        const maxScore = wasm.attnQk(
+          ctx.qkvGateOutPtr + hByteOff,
+          decodeKPtr + kvByteOff,
+          kStrideBytes,
+          ctx.scoresPtr,
+          winLen,
+          hd,
+          attnScale
+        );
+        wasm.softmax(ctx.scoresPtr, winLen, maxScore);
+        wasm.attnVAcc(
+          ctx.scoresPtr,
+          decodeVPtr + kvByteOff,
+          kStrideBytes,
+          ctx.attnOutPtr + hByteOff,
+          winLen,
+          hd
+        );
       }
 
-      for (let d = 0; d < H; d++) {
-        const g = 1.0 / (1.0 + Math.exp(-scratch.attnGate[d]));
-        scratch.attnOut[d] *= g;
-      }
-      scratch.mixerOut.set(wasmGemv(ctx, block.oPtr, scratch.attnOut, 0, H, H));
+      wasm.mulSigmoid(ctx.attnOutPtr, ctx.qkvGateOutPtr + (qd + 2 * kd) * 4, 0, false, H);
+      wasm.gemv(block.oPtr, ctx.attnOutPtr, ctx.mixerOutPtr, H, H);
     } else {
-      scratch.gdnQ.set(wasmGemv(ctx, block.qPtr, scratch.normBuf, 0, H, inner));
-      scratch.gdnK.set(wasmGemv(ctx, block.kPtr, scratch.normBuf, 0, H, inner));
-      scratch.gdnV.set(wasmGemv(ctx, block.vPtr, scratch.normBuf, 0, H, inner));
-      scratch.gdnB.set(wasmGemv(ctx, block.bPtr, scratch.normBuf, 0, H, inner));
-      scratch.gdnW.set(wasmGemv(ctx, block.wPtr, scratch.normBuf, 0, H, inner));
-
-      const f0 = wasmGemv(ctx, block.f0Ptr, scratch.normBuf, 0, H, cfg.gdnHeadDim);
-      scratch.gdnF.set(wasmGemv(ctx, block.f1Ptr, f0, 0, cfg.gdnHeadDim, inner));
-
-      const g0 = wasmGemv(ctx, block.g0Ptr, scratch.normBuf, 0, H, cfg.gdnHeadDim);
-      scratch.gdnGate.set(wasmGemv(ctx, block.g1Ptr, g0, 0, cfg.gdnHeadDim, inner));
-
-      shortConvStep(
-        scratch.gdnQ,
-        0,
-        cache.gdnWinQ[li]!,
-        block.qConv,
-        scratch.gdnQConv,
+      wasm.gemv(block.gdnInputPtr, ctx.normPtr, ctx.gdnInputOutPtr, gdnTotalRows, H);
+      wasm.gemv(block.f1Ptr, ctx.gdnInputOutPtr + 5 * inner * 4, ctx.gdnFPtr, inner, gdnHeadDim);
+      wasm.gemv(
+        block.g1Ptr,
+        ctx.gdnInputOutPtr + (5 * inner + gdnHeadDim) * 4,
+        ctx.gdnGatePtr,
         inner,
-        inDocPos
+        gdnHeadDim
       );
+
+      shortConvStep(f32, gdnInIdx, cache.gdnWinQ[li]!, block.qConv, gdnQConvSub, inner, inDocPos);
       shortConvStep(
-        scratch.gdnK,
-        0,
+        f32,
+        gdnInIdx + inner,
         cache.gdnWinK[li]!,
         block.kConv,
-        scratch.gdnKConv,
+        gdnKConvSub,
         inner,
         inDocPos
       );
       shortConvStep(
-        scratch.gdnV,
-        0,
+        f32,
+        gdnInIdx + 2 * inner,
         cache.gdnWinV[li]!,
         block.vConv,
-        scratch.gdnVConv,
+        gdnVConvSub,
         inner,
         inDocPos
       );
 
       computeGdnLogDecayInto(
-        scratch.gdnF,
-        0,
+        f32,
+        gdnFIdx,
         block.dtBias,
         block.aLog,
         cfg.decayFloor,
         cfg.gdnHeads,
-        cfg.gdnHeadDim,
-        scratch.gdnG
+        gdnHeadDim,
+        gdnGSub
       );
 
-      gdnRecurrenceStep(
-        scratch.gdnQConv,
-        scratch.gdnKConv,
-        scratch.gdnVConv,
-        0,
-        scratch.gdnG,
-        scratch.gdnB,
-        0,
-        scratch.gdnW,
-        0,
-        isDocStart,
-        cache.gdnState[li]!,
+      wasm.gdnRecurrence(
+        ctx.gdnQConvPtr,
+        ctx.gdnKConvPtr,
+        ctx.gdnVConvPtr,
+        ctx.gdnGPtr,
+        ctx.gdnInputOutPtr + 3 * inner * 4,
+        ctx.gdnInputOutPtr + 4 * inner * 4,
+        ctx.gdnStatePtrs[li],
+        ctx.gdnErasePtr,
+        ctx.gdnOPtr,
         cfg.gdnHeads,
-        cfg.gdnHeadDim,
-        scratch.gdnErase,
-        scratch.gdnO
+        gdnHeadDim,
+        isDocStart
       );
+
+      if (syncJsGdnState) {
+        const sIdx = ctx.gdnStatePtrs[li] >>> 2;
+        cache.gdnState[li]!.set(f32.subarray(sIdx, sIdx + gdnStateLen));
+      }
 
       for (let h = 0; h < cfg.gdnHeads; h++) {
-        const hOff = h * cfg.gdnHeadDim;
-        rmsnormWeighted(
-          scratch.gdnO,
-          hOff,
-          block.oNorm,
-          scratch.gdnO,
-          hOff,
-          cfg.gdnHeadDim,
-          cfg.gdnNormEps
-        );
+        const hPtr = ctx.gdnOPtr + h * gdnHeadDim * 4;
+        wasm.rmsnorm(hPtr, block.oNormPtr, hPtr, gdnHeadDim, cfg.gdnNormEps, true);
       }
-      for (let d = 0; d < inner; d++) {
-        const gVal = scratch.gdnGate[d] + block.g1Bias[d];
-        scratch.gdnO[d] *= 1.0 / (1.0 + Math.exp(-gVal));
-      }
-      scratch.mixerOut.set(wasmGemv(ctx, block.oPtr, scratch.gdnO, 0, inner, H));
+      wasm.mulSigmoid(ctx.gdnOPtr, ctx.gdnGatePtr, block.g1BiasPtr, true, inner);
+      wasm.gemv(block.oPtr, ctx.gdnOPtr, ctx.mixerOutPtr, H, inner);
     }
 
     // FFN input via AttnRes including partial = mixerOut
-    mixResSourcesStep(ctx, nSources, 2 * li + 1, scratch.mixerOut);
-    rmsnormWeighted(scratch.mixed, 0, block.ffnNorm, scratch.normBuf, 0, H, cfg.rmsNormEps);
+    wasm.attnResMix(
+      ctx.srcValuesPtr,
+      ctx.srcNormedPtr,
+      weights.attnResQueriesPtr + (2 * li + 1) * H * 4,
+      ctx.mixerOutPtr,
+      ctx.partialNormPtr,
+      ctx.mixedPtr,
+      ctx.resScoresPtr,
+      nSources,
+      H,
+      srcStrideBytes,
+      true,
+      cfg.rmsNormEps
+    );
+    wasm.rmsnorm(ctx.mixedPtr, block.ffnNormPtr, ctx.normPtr, H, cfg.rmsNormEps, true);
+    wasm.gemv(block.ffnGateUpPtr, ctx.normPtr, ctx.ffnGateUpOutPtr, 2 * inter, H);
+    wasm.swiglu(ctx.ffnGateUpOutPtr, ctx.ffnGateUpOutPtr + inter * 4, ctx.ffnActPtr, inter);
+    wasm.gemv(block.ffnDownPtr, ctx.ffnActPtr, ctx.normPtr, H, inter);
 
-    scratch.ffnGate.set(wasmGemv(ctx, block.ffnGatePtr, scratch.normBuf, 0, H, inter));
-    scratch.ffnUp.set(wasmGemv(ctx, block.ffnUpPtr, scratch.normBuf, 0, H, inter));
-    for (let j = 0; j < inter; j++) {
-      const g = scratch.ffnGate[j];
-      scratch.ffnGate[j] = (g / (1.0 + Math.exp(-g))) * scratch.ffnUp[j];
-    }
-    const ffnOut = wasmGemv(ctx, block.ffnDownPtr, scratch.ffnGate, 0, inter, H);
-    for (let d = 0; d < H; d++) {
-      scratch.blockSum[d] = scratch.mixerOut[d] + ffnOut[d];
-    }
-
-    addResSourceStep(ctx, nSources, scratch.blockSum, 0);
+    const nextSrcByteOff = nSources * srcStrideBytes;
+    wasm.vecAdd3(ctx.srcValuesPtr + nextSrcByteOff, ctx.mixerOutPtr, ctx.normPtr, H);
+    wasm.rmsnorm(
+      ctx.srcValuesPtr + nextSrcByteOff,
+      0,
+      ctx.srcNormedPtr + nextSrcByteOff,
+      H,
+      cfg.rmsNormEps,
+      false
+    );
     nSources++;
   }
 
   cache.length = t + 1;
-  if (!computeLogits) return new Float32Array(0);
+  ctx.decodeDocStart = cache.docStart;
+  ctx.decodeNextT = t + 1;
 
-  mixResSourcesStep(ctx, nSources, 2 * cfg.numHiddenLayers, null);
-  rmsnormWeighted(scratch.mixed, 0, weights.finalNorm, scratch.normBuf, 0, H, cfg.rmsNormEps);
-  const logitsView = wasmGemv(ctx, weights.lmHeadPtr, scratch.normBuf, 0, H, cfg.vocabSize);
-  const logits = new Float32Array(cfg.vocabSize);
-  logits.set(logitsView);
+  if (!computeLogits) return;
+
+  wasm.attnResMix(
+    ctx.srcValuesPtr,
+    ctx.srcNormedPtr,
+    weights.attnResQueriesPtr + 2 * cfg.numHiddenLayers * H * 4,
+    0,
+    ctx.partialNormPtr,
+    ctx.mixedPtr,
+    ctx.resScoresPtr,
+    nSources,
+    H,
+    srcStrideBytes,
+    false,
+    cfg.rmsNormEps
+  );
+  wasm.rmsnorm(ctx.mixedPtr, weights.finalNormPtr, ctx.normPtr, H, cfg.rmsNormEps, true);
+  wasm.gemv(weights.lmHeadPtr, ctx.normPtr, ctx.yPtr, cfg.vocabSize, H);
+}
+
+export function forwardKlmStepCached(
+  ctx: KlmCpuContext,
+  cache: KlmCpuCache,
+  ids: ArrayLike<number>,
+  t: number,
+  computeLogits: boolean,
+  syncJsGdnState = true
+): Float32Array {
+  forwardKlmStepCachedToWasm(ctx, cache, ids, t, computeLogits, syncJsGdnState);
+  if (!computeLogits) return new Float32Array(0);
+  const yBase = ctx.yPtr >>> 2;
+  const logits = new Float32Array(ctx.cfg.vocabSize);
+  logits.set(ctx.wasm.f32View().subarray(yBase, yBase + ctx.cfg.vocabSize));
   return logits;
+}
+
+function forwardKlmStepCachedGreedy(
+  ctx: KlmCpuContext,
+  cache: KlmCpuCache,
+  ids: ArrayLike<number>,
+  t: number,
+  suppressIds?: number[]
+): number {
+  forwardKlmStepCachedToWasm(ctx, cache, ids, t, true, false);
+  if (suppressIds && suppressIds.length > 0) {
+    const yBase = ctx.yPtr >>> 2;
+    applySuppressedTokensInPlace(
+      ctx.wasm.f32View().subarray(yBase, yBase + ctx.cfg.vocabSize),
+      suppressIds
+    );
+  }
+  return ctx.wasm.argmax(ctx.yPtr, ctx.cfg.vocabSize);
 }
 
 /**
@@ -1167,12 +1270,13 @@ export function forwardKlmPrefillBatch(
   nTokens: number,
   computeAllLogits: boolean
 ): { lastLogits: Float32Array; allLogits?: Float32Array[] } {
-  const { cfg, weights, scratch } = ctx;
+  const { cfg, weights, scratch, wasm } = ctx;
   const H = cfg.hiddenSize;
   const hd = cfg.headDim;
   const qd = cfg.numAttentionHeads * hd;
   const kd = cfg.numKeyValueHeads * hd;
-  const inner = cfg.gdnHeads * cfg.gdnHeadDim;
+  const gdnHeadDim = cfg.gdnHeadDim;
+  const inner = cfg.gdnHeads * gdnHeadDim;
   const inter = cfg.intermediateSize;
   const kvRatio = cfg.numAttentionHeads / cfg.numKeyValueHeads;
   const attnScale = 1.0 / Math.sqrt(hd);
@@ -1223,7 +1327,6 @@ export function forwardKlmPrefillBatch(
   const mixerOutAll = new Float32Array(nTokens * H);
   const blockSumAll = new Float32Array(nTokens * H);
 
-  // Reusable per-token attention/GDN buffers across blocks
   const vFirstAll = new Float32Array(nTokens * kd);
   let hasVFirst = false;
   const qAttnAll = new Float32Array(nTokens * qd);
@@ -1235,14 +1338,13 @@ export function forwardKlmPrefillBatch(
   const gdnVAll = new Float32Array(nTokens * inner);
   const gdnBAll = new Float32Array(nTokens * inner);
   const gdnWAll = new Float32Array(nTokens * inner);
-  const gdnF0All = new Float32Array(nTokens * cfg.gdnHeadDim);
+  const gdnF0All = new Float32Array(nTokens * gdnHeadDim);
   const gdnFAll = new Float32Array(nTokens * inner);
-  const gdnG0All = new Float32Array(nTokens * cfg.gdnHeadDim);
+  const gdnG0All = new Float32Array(nTokens * gdnHeadDim);
   const gdnG1All = new Float32Array(nTokens * inner);
   const gdnOAll = new Float32Array(nTokens * inner);
 
-  const ffnGateAll = new Float32Array(nTokens * inter);
-  const ffnUpAll = new Float32Array(nTokens * inter);
+  const ffnActAll = new Float32Array(nTokens * inter);
   const ffnDownAll = new Float32Array(nTokens * H);
 
   const runChunkGemm = (
@@ -1311,6 +1413,19 @@ export function forwardKlmPrefillBatch(
     }
   };
 
+  const f32 = wasm.f32View();
+  const qkvTotalRows = qd + 2 * kd + H;
+  const gdnTotalRows = 5 * inner + 2 * gdnHeadDim;
+  const gdnQConvSub = f32.subarray(ctx.gdnQConvPtr >>> 2, (ctx.gdnQConvPtr >>> 2) + inner);
+  const gdnKConvSub = f32.subarray(ctx.gdnKConvPtr >>> 2, (ctx.gdnKConvPtr >>> 2) + inner);
+  const gdnVConvSub = f32.subarray(ctx.gdnVConvPtr >>> 2, (ctx.gdnVConvPtr >>> 2) + inner);
+  const gdnGSub = f32.subarray(ctx.gdnGPtr >>> 2, (ctx.gdnGPtr >>> 2) + inner);
+  const gdnBIdx = (ctx.gdnInputOutPtr >>> 2) + 3 * inner;
+  const gdnWIdx = (ctx.gdnInputOutPtr >>> 2) + 4 * inner;
+  const gdnOIdx = ctx.gdnOPtr >>> 2;
+  const gdnStateLen = cfg.gdnHeads * gdnHeadDim * gdnHeadDim;
+  const twoInter = 2 * inter;
+
   let nSources = 2;
   for (let li = 0; li < cfg.numHiddenLayers; li++) {
     const block = weights.blocks[li];
@@ -1323,10 +1438,25 @@ export function forwardKlmPrefillBatch(
     if (block.isAttention) {
       const kCache = cache.attnK[li]!;
       const vCache = cache.attnV[li]!;
-      runChunkGemm(block.qPtr, normAll, qAttnAll, H, qd);
-      runChunkGemm(block.kPtr, normAll, kCache, H, kd);
-      runChunkGemm(block.vPtr, normAll, vCache, H, kd);
-      runChunkGemm(block.gatePtr, normAll, attnGateAll, H, H);
+      for (let offset = 0; offset < nTokens; offset += PREFILL_CHUNK) {
+        const cnt = Math.min(PREFILL_CHUNK, nTokens - offset);
+        const view = wasmGemmChunk(
+          ctx,
+          block.qkvGatePtr,
+          normAll.subarray(offset * H, (offset + cnt) * H),
+          H,
+          qkvTotalRows,
+          cnt
+        );
+        for (let t = 0; t < cnt; t++) {
+          const base = t * qkvTotalRows;
+          const absT = offset + t;
+          qAttnAll.set(view.subarray(base, base + qd), absT * qd);
+          kCache.set(view.subarray(base + qd, base + qd + kd), absT * kd);
+          vCache.set(view.subarray(base + qd + kd, base + qd + 2 * kd), absT * kd);
+          attnGateAll.set(view.subarray(base + qd + 2 * kd, base + qkvTotalRows), absT * H);
+        }
+      }
 
       if (!hasVFirst) {
         vFirstAll.set(vCache.subarray(0, nTokens * kd));
@@ -1364,12 +1494,9 @@ export function forwardKlmPrefillBatch(
         );
       }
 
-      const f32 = ctx.wasm.f32View();
       f32.set(qAttnAll, ctx.qMatPtr >>> 2);
       f32.set(kCache.subarray(0, nTokens * kd), ctx.kMatPtr >>> 2);
       f32.set(vCache.subarray(0, nTokens * kd), ctx.vMatPtr >>> 2);
-      const sBaseWasm = ctx.scoresPtr >>> 2;
-      const scoresView = f32.subarray(sBaseWasm, sBaseWasm + nTokens);
       const kStrideBytes = kd * 4;
 
       for (let t = 0; t < nTokens; t++) {
@@ -1384,7 +1511,7 @@ export function forwardKlmPrefillBatch(
           const kvHead = Math.floor(head / kvRatio);
           const kvByteOff = dsByteOff + kvHead * hd * 4;
 
-          const maxScore = ctx.wasm.attnQk(
+          const maxScore = wasm.attnQk(
             qTokByteOff + hByteOff,
             ctx.kMatPtr + kvByteOff,
             kStrideBytes,
@@ -1393,15 +1520,8 @@ export function forwardKlmPrefillBatch(
             hd,
             attnScale
           );
-          let sumExp = 0;
-          for (let s = 0; s < winLen; s++) {
-            const e = Math.exp(scoresView[s] - maxScore);
-            scoresView[s] = e;
-            sumExp += e;
-          }
-          const invSum = 1.0 / sumExp;
-          for (let s = 0; s < winLen; s++) scoresView[s] *= invSum;
-          ctx.wasm.attnVAcc(
+          wasm.softmax(ctx.scoresPtr, winLen, maxScore);
+          wasm.attnVAcc(
             ctx.scoresPtr,
             ctx.vMatPtr + kvByteOff,
             kStrideBytes,
@@ -1417,29 +1537,48 @@ export function forwardKlmPrefillBatch(
       }
       runChunkGemm(block.oPtr, attnOutAll, mixerOutAll, H, H);
     } else {
-      runChunkGemm(block.qPtr, normAll, gdnQAll, H, inner);
-      runChunkGemm(block.kPtr, normAll, gdnKAll, H, inner);
-      runChunkGemm(block.vPtr, normAll, gdnVAll, H, inner);
-      runChunkGemm(block.bPtr, normAll, gdnBAll, H, inner);
-      runChunkGemm(block.wPtr, normAll, gdnWAll, H, inner);
-      runChunkGemm(block.f0Ptr, normAll, gdnF0All, H, cfg.gdnHeadDim);
-      runChunkGemm(block.f1Ptr, gdnF0All, gdnFAll, cfg.gdnHeadDim, inner);
-      runChunkGemm(block.g0Ptr, normAll, gdnG0All, H, cfg.gdnHeadDim);
-      runChunkGemm(block.g1Ptr, gdnG0All, gdnG1All, cfg.gdnHeadDim, inner);
+      for (let offset = 0; offset < nTokens; offset += PREFILL_CHUNK) {
+        const cnt = Math.min(PREFILL_CHUNK, nTokens - offset);
+        const view = wasmGemmChunk(
+          ctx,
+          block.gdnInputPtr,
+          normAll.subarray(offset * H, (offset + cnt) * H),
+          H,
+          gdnTotalRows,
+          cnt
+        );
+        for (let t = 0; t < cnt; t++) {
+          const base = t * gdnTotalRows;
+          const tIn = (offset + t) * inner;
+          const tHd = (offset + t) * gdnHeadDim;
+          gdnQAll.set(view.subarray(base, base + inner), tIn);
+          gdnKAll.set(view.subarray(base + inner, base + 2 * inner), tIn);
+          gdnVAll.set(view.subarray(base + 2 * inner, base + 3 * inner), tIn);
+          gdnBAll.set(view.subarray(base + 3 * inner, base + 4 * inner), tIn);
+          gdnWAll.set(view.subarray(base + 4 * inner, base + 5 * inner), tIn);
+          gdnF0All.set(view.subarray(base + 5 * inner, base + 5 * inner + gdnHeadDim), tHd);
+          gdnG0All.set(view.subarray(base + 5 * inner + gdnHeadDim, base + gdnTotalRows), tHd);
+        }
+      }
+      runChunkGemm(block.f1Ptr, gdnF0All, gdnFAll, gdnHeadDim, inner);
+      runChunkGemm(block.g1Ptr, gdnG0All, gdnG1All, gdnHeadDim, inner);
 
       const state = cache.gdnState[li]!;
       const winQ = cache.gdnWinQ[li]!;
       const winK = cache.gdnWinK[li]!;
       const winV = cache.gdnWinV[li]!;
+      const statePtr = ctx.gdnStatePtrs[li];
+      const stateIdx = statePtr >>> 2;
+      f32.set(state, stateIdx);
 
       for (let t = 0; t < nTokens; t++) {
         const isStart = t === 0 || (cfg.eosResetsContext && ids[t - 1] === cfg.eosTokenId);
         const pos = inDocPositions[t];
         const tInner = t * inner;
 
-        shortConvStep(gdnQAll, tInner, winQ, block.qConv, scratch.gdnQConv, inner, pos);
-        shortConvStep(gdnKAll, tInner, winK, block.kConv, scratch.gdnKConv, inner, pos);
-        shortConvStep(gdnVAll, tInner, winV, block.vConv, scratch.gdnVConv, inner, pos);
+        shortConvStep(gdnQAll, tInner, winQ, block.qConv, gdnQConvSub, inner, pos);
+        shortConvStep(gdnKAll, tInner, winK, block.kConv, gdnKConvSub, inner, pos);
+        shortConvStep(gdnVAll, tInner, winV, block.vConv, gdnVConvSub, inner, pos);
 
         computeGdnLogDecayInto(
           gdnFAll,
@@ -1448,45 +1587,36 @@ export function forwardKlmPrefillBatch(
           block.aLog,
           cfg.decayFloor,
           cfg.gdnHeads,
-          cfg.gdnHeadDim,
-          scratch.gdnG
+          gdnHeadDim,
+          gdnGSub
         );
 
-        gdnRecurrenceStep(
-          scratch.gdnQConv,
-          scratch.gdnKConv,
-          scratch.gdnVConv,
-          0,
-          scratch.gdnG,
-          gdnBAll,
-          tInner,
-          gdnWAll,
-          tInner,
-          isStart,
-          state,
+        f32.set(gdnBAll.subarray(tInner, tInner + inner), gdnBIdx);
+        f32.set(gdnWAll.subarray(tInner, tInner + inner), gdnWIdx);
+        wasm.gdnRecurrence(
+          ctx.gdnQConvPtr,
+          ctx.gdnKConvPtr,
+          ctx.gdnVConvPtr,
+          ctx.gdnGPtr,
+          ctx.gdnInputOutPtr + 3 * inner * 4,
+          ctx.gdnInputOutPtr + 4 * inner * 4,
+          statePtr,
+          ctx.gdnErasePtr,
+          ctx.gdnOPtr,
           cfg.gdnHeads,
-          cfg.gdnHeadDim,
-          scratch.gdnErase,
-          scratch.gdnO
+          gdnHeadDim,
+          isStart
         );
 
         for (let h = 0; h < cfg.gdnHeads; h++) {
-          const hOff = h * cfg.gdnHeadDim;
-          rmsnormWeighted(
-            scratch.gdnO,
-            hOff,
-            block.oNorm,
-            scratch.gdnO,
-            hOff,
-            cfg.gdnHeadDim,
-            cfg.gdnNormEps
-          );
+          const hPtr = ctx.gdnOPtr + h * gdnHeadDim * 4;
+          wasm.rmsnorm(hPtr, block.oNormPtr, hPtr, gdnHeadDim, cfg.gdnNormEps, true);
         }
-        for (let d = 0; d < inner; d++) {
-          const gVal = gdnG1All[tInner + d] + block.g1Bias[d];
-          gdnOAll[tInner + d] = scratch.gdnO[d] * (1.0 / (1.0 + Math.exp(-gVal)));
-        }
+        f32.set(gdnG1All.subarray(tInner, tInner + inner), ctx.gdnGatePtr >>> 2);
+        wasm.mulSigmoid(ctx.gdnOPtr, ctx.gdnGatePtr, block.g1BiasPtr, true, inner);
+        gdnOAll.set(f32.subarray(gdnOIdx, gdnOIdx + inner), tInner);
       }
+      state.set(f32.subarray(stateIdx, stateIdx + gdnStateLen));
       runChunkGemm(block.oPtr, gdnOAll, mixerOutAll, inner, H);
     }
 
@@ -1495,13 +1625,27 @@ export function forwardKlmPrefillBatch(
     for (let t = 0; t < nTokens; t++) {
       rmsnormWeighted(mixedAll, t * H, block.ffnNorm, normAll, t * H, H, cfg.rmsNormEps);
     }
-    runChunkGemm(block.ffnGatePtr, normAll, ffnGateAll, H, inter);
-    runChunkGemm(block.ffnUpPtr, normAll, ffnUpAll, H, inter);
-    for (let i = 0; i < nTokens * inter; i++) {
-      const g = ffnGateAll[i];
-      ffnGateAll[i] = (g / (1.0 + Math.exp(-g))) * ffnUpAll[i];
+    for (let offset = 0; offset < nTokens; offset += PREFILL_CHUNK) {
+      const cnt = Math.min(PREFILL_CHUNK, nTokens - offset);
+      const guView = wasmGemmChunk(
+        ctx,
+        block.ffnGateUpPtr,
+        normAll.subarray(offset * H, (offset + cnt) * H),
+        H,
+        twoInter,
+        cnt
+      );
+      for (let t = 0; t < cnt; t++) {
+        const guBase = t * twoInter;
+        const mBase = (offset + t) * inter;
+        for (let j = 0; j < inter; j++) {
+          const g = guView[guBase + j];
+          const u = guView[guBase + inter + j];
+          ffnActAll[mBase + j] = (g / (1.0 + Math.exp(-g))) * u;
+        }
+      }
     }
-    runChunkGemm(block.ffnDownPtr, ffnGateAll, ffnDownAll, inter, H);
+    runChunkGemm(block.ffnDownPtr, ffnActAll, ffnDownAll, inter, H);
 
     const slotBase = nSources * nTokens * H;
     for (let i = 0; i < nTokens * H; i++) {
@@ -1522,13 +1666,17 @@ export function forwardKlmPrefillBatch(
   }
 
   cache.length = nTokens;
+  ctx.decodeCacheRef = null;
+  ctx.decodeNextT = -1;
   mixAllTokens(nSources, 2 * cfg.numHiddenLayers, null);
 
   if (!computeAllLogits) {
     rmsnormWeighted(mixedAll, (nTokens - 1) * H, weights.finalNorm, scratch.normBuf, 0, H, cfg.rmsNormEps);
-    const lv = wasmGemv(ctx, weights.lmHeadPtr, scratch.normBuf, 0, H, cfg.vocabSize);
+    f32.set(scratch.normBuf, ctx.normPtr >>> 2);
+    wasm.gemv(weights.lmHeadPtr, ctx.normPtr, ctx.yPtr, cfg.vocabSize, H);
+    const yBase = ctx.yPtr >>> 2;
     const lastLogits = new Float32Array(cfg.vocabSize);
-    lastLogits.set(lv);
+    lastLogits.set(f32.subarray(yBase, yBase + cfg.vocabSize));
     return { lastLogits };
   }
 
@@ -1578,12 +1726,13 @@ export async function forwardKlmPrefillBatchAsync(
   nTokens: number,
   shouldAbort: () => boolean
 ): Promise<{ lastLogits: Float32Array; aborted: boolean }> {
-  const { cfg, weights, scratch } = ctx;
+  const { cfg, weights, scratch, wasm } = ctx;
   const H = cfg.hiddenSize;
   const hd = cfg.headDim;
   const qd = cfg.numAttentionHeads * hd;
   const kd = cfg.numKeyValueHeads * hd;
-  const inner = cfg.gdnHeads * cfg.gdnHeadDim;
+  const gdnHeadDim = cfg.gdnHeadDim;
+  const inner = cfg.gdnHeads * gdnHeadDim;
   const inter = cfg.intermediateSize;
   const kvRatio = cfg.numAttentionHeads / cfg.numKeyValueHeads;
   const attnScale = 1.0 / Math.sqrt(hd);
@@ -1643,14 +1792,13 @@ export async function forwardKlmPrefillBatchAsync(
   const gdnVAll = new Float32Array(nTokens * inner);
   const gdnBAll = new Float32Array(nTokens * inner);
   const gdnWAll = new Float32Array(nTokens * inner);
-  const gdnF0All = new Float32Array(nTokens * cfg.gdnHeadDim);
+  const gdnF0All = new Float32Array(nTokens * gdnHeadDim);
   const gdnFAll = new Float32Array(nTokens * inner);
-  const gdnG0All = new Float32Array(nTokens * cfg.gdnHeadDim);
+  const gdnG0All = new Float32Array(nTokens * gdnHeadDim);
   const gdnG1All = new Float32Array(nTokens * inner);
   const gdnOAll = new Float32Array(nTokens * inner);
 
-  const ffnGateAll = new Float32Array(nTokens * inter);
-  const ffnUpAll = new Float32Array(nTokens * inter);
+  const ffnActAll = new Float32Array(nTokens * inter);
   const ffnDownAll = new Float32Array(nTokens * H);
 
   const runChunkGemm = (
@@ -1719,6 +1867,19 @@ export async function forwardKlmPrefillBatchAsync(
     }
   };
 
+  const f32 = wasm.f32View();
+  const qkvTotalRows = qd + 2 * kd + H;
+  const gdnTotalRows = 5 * inner + 2 * gdnHeadDim;
+  const gdnQConvSub = f32.subarray(ctx.gdnQConvPtr >>> 2, (ctx.gdnQConvPtr >>> 2) + inner);
+  const gdnKConvSub = f32.subarray(ctx.gdnKConvPtr >>> 2, (ctx.gdnKConvPtr >>> 2) + inner);
+  const gdnVConvSub = f32.subarray(ctx.gdnVConvPtr >>> 2, (ctx.gdnVConvPtr >>> 2) + inner);
+  const gdnGSub = f32.subarray(ctx.gdnGPtr >>> 2, (ctx.gdnGPtr >>> 2) + inner);
+  const gdnBIdx = (ctx.gdnInputOutPtr >>> 2) + 3 * inner;
+  const gdnWIdx = (ctx.gdnInputOutPtr >>> 2) + 4 * inner;
+  const gdnOIdx = ctx.gdnOPtr >>> 2;
+  const gdnStateLen = cfg.gdnHeads * gdnHeadDim * gdnHeadDim;
+  const twoInter = 2 * inter;
+
   let nSources = 2;
   for (let li = 0; li < cfg.numHiddenLayers; li++) {
     if (shouldAbort()) {
@@ -1734,10 +1895,25 @@ export async function forwardKlmPrefillBatchAsync(
     if (block.isAttention) {
       const kCache = cache.attnK[li]!;
       const vCache = cache.attnV[li]!;
-      runChunkGemm(block.qPtr, normAll, qAttnAll, H, qd);
-      runChunkGemm(block.kPtr, normAll, kCache, H, kd);
-      runChunkGemm(block.vPtr, normAll, vCache, H, kd);
-      runChunkGemm(block.gatePtr, normAll, attnGateAll, H, H);
+      for (let offset = 0; offset < nTokens; offset += PREFILL_CHUNK) {
+        const cnt = Math.min(PREFILL_CHUNK, nTokens - offset);
+        const view = wasmGemmChunk(
+          ctx,
+          block.qkvGatePtr,
+          normAll.subarray(offset * H, (offset + cnt) * H),
+          H,
+          qkvTotalRows,
+          cnt
+        );
+        for (let t = 0; t < cnt; t++) {
+          const base = t * qkvTotalRows;
+          const absT = offset + t;
+          qAttnAll.set(view.subarray(base, base + qd), absT * qd);
+          kCache.set(view.subarray(base + qd, base + qd + kd), absT * kd);
+          vCache.set(view.subarray(base + qd + kd, base + qd + 2 * kd), absT * kd);
+          attnGateAll.set(view.subarray(base + qd + 2 * kd, base + qkvTotalRows), absT * H);
+        }
+      }
 
       if (!hasVFirst) {
         vFirstAll.set(vCache.subarray(0, nTokens * kd));
@@ -1775,12 +1951,9 @@ export async function forwardKlmPrefillBatchAsync(
         );
       }
 
-      const f32 = ctx.wasm.f32View();
       f32.set(qAttnAll, ctx.qMatPtr >>> 2);
       f32.set(kCache.subarray(0, nTokens * kd), ctx.kMatPtr >>> 2);
       f32.set(vCache.subarray(0, nTokens * kd), ctx.vMatPtr >>> 2);
-      const sBaseWasm = ctx.scoresPtr >>> 2;
-      const scoresView = f32.subarray(sBaseWasm, sBaseWasm + nTokens);
       const kStrideBytes = kd * 4;
 
       for (let t = 0; t < nTokens; t++) {
@@ -1795,7 +1968,7 @@ export async function forwardKlmPrefillBatchAsync(
           const kvHead = Math.floor(head / kvRatio);
           const kvByteOff = dsByteOff + kvHead * hd * 4;
 
-          const maxScore = ctx.wasm.attnQk(
+          const maxScore = wasm.attnQk(
             qTokByteOff + hByteOff,
             ctx.kMatPtr + kvByteOff,
             kStrideBytes,
@@ -1804,15 +1977,8 @@ export async function forwardKlmPrefillBatchAsync(
             hd,
             attnScale
           );
-          let sumExp = 0;
-          for (let s = 0; s < winLen; s++) {
-            const e = Math.exp(scoresView[s] - maxScore);
-            scoresView[s] = e;
-            sumExp += e;
-          }
-          const invSum = 1.0 / sumExp;
-          for (let s = 0; s < winLen; s++) scoresView[s] *= invSum;
-          ctx.wasm.attnVAcc(
+          wasm.softmax(ctx.scoresPtr, winLen, maxScore);
+          wasm.attnVAcc(
             ctx.scoresPtr,
             ctx.vMatPtr + kvByteOff,
             kStrideBytes,
@@ -1828,29 +1994,48 @@ export async function forwardKlmPrefillBatchAsync(
       }
       runChunkGemm(block.oPtr, attnOutAll, mixerOutAll, H, H);
     } else {
-      runChunkGemm(block.qPtr, normAll, gdnQAll, H, inner);
-      runChunkGemm(block.kPtr, normAll, gdnKAll, H, inner);
-      runChunkGemm(block.vPtr, normAll, gdnVAll, H, inner);
-      runChunkGemm(block.bPtr, normAll, gdnBAll, H, inner);
-      runChunkGemm(block.wPtr, normAll, gdnWAll, H, inner);
-      runChunkGemm(block.f0Ptr, normAll, gdnF0All, H, cfg.gdnHeadDim);
-      runChunkGemm(block.f1Ptr, gdnF0All, gdnFAll, cfg.gdnHeadDim, inner);
-      runChunkGemm(block.g0Ptr, normAll, gdnG0All, H, cfg.gdnHeadDim);
-      runChunkGemm(block.g1Ptr, gdnG0All, gdnG1All, cfg.gdnHeadDim, inner);
+      for (let offset = 0; offset < nTokens; offset += PREFILL_CHUNK) {
+        const cnt = Math.min(PREFILL_CHUNK, nTokens - offset);
+        const view = wasmGemmChunk(
+          ctx,
+          block.gdnInputPtr,
+          normAll.subarray(offset * H, (offset + cnt) * H),
+          H,
+          gdnTotalRows,
+          cnt
+        );
+        for (let t = 0; t < cnt; t++) {
+          const base = t * gdnTotalRows;
+          const tIn = (offset + t) * inner;
+          const tHd = (offset + t) * gdnHeadDim;
+          gdnQAll.set(view.subarray(base, base + inner), tIn);
+          gdnKAll.set(view.subarray(base + inner, base + 2 * inner), tIn);
+          gdnVAll.set(view.subarray(base + 2 * inner, base + 3 * inner), tIn);
+          gdnBAll.set(view.subarray(base + 3 * inner, base + 4 * inner), tIn);
+          gdnWAll.set(view.subarray(base + 4 * inner, base + 5 * inner), tIn);
+          gdnF0All.set(view.subarray(base + 5 * inner, base + 5 * inner + gdnHeadDim), tHd);
+          gdnG0All.set(view.subarray(base + 5 * inner + gdnHeadDim, base + gdnTotalRows), tHd);
+        }
+      }
+      runChunkGemm(block.f1Ptr, gdnF0All, gdnFAll, gdnHeadDim, inner);
+      runChunkGemm(block.g1Ptr, gdnG0All, gdnG1All, gdnHeadDim, inner);
 
       const state = cache.gdnState[li]!;
       const winQ = cache.gdnWinQ[li]!;
       const winK = cache.gdnWinK[li]!;
       const winV = cache.gdnWinV[li]!;
+      const statePtr = ctx.gdnStatePtrs[li];
+      const stateIdx = statePtr >>> 2;
+      f32.set(state, stateIdx);
 
       for (let t = 0; t < nTokens; t++) {
         const isStart = t === 0 || (cfg.eosResetsContext && ids[t - 1] === cfg.eosTokenId);
         const pos = inDocPositions[t];
         const tInner = t * inner;
 
-        shortConvStep(gdnQAll, tInner, winQ, block.qConv, scratch.gdnQConv, inner, pos);
-        shortConvStep(gdnKAll, tInner, winK, block.kConv, scratch.gdnKConv, inner, pos);
-        shortConvStep(gdnVAll, tInner, winV, block.vConv, scratch.gdnVConv, inner, pos);
+        shortConvStep(gdnQAll, tInner, winQ, block.qConv, gdnQConvSub, inner, pos);
+        shortConvStep(gdnKAll, tInner, winK, block.kConv, gdnKConvSub, inner, pos);
+        shortConvStep(gdnVAll, tInner, winV, block.vConv, gdnVConvSub, inner, pos);
 
         computeGdnLogDecayInto(
           gdnFAll,
@@ -1859,45 +2044,36 @@ export async function forwardKlmPrefillBatchAsync(
           block.aLog,
           cfg.decayFloor,
           cfg.gdnHeads,
-          cfg.gdnHeadDim,
-          scratch.gdnG
+          gdnHeadDim,
+          gdnGSub
         );
 
-        gdnRecurrenceStep(
-          scratch.gdnQConv,
-          scratch.gdnKConv,
-          scratch.gdnVConv,
-          0,
-          scratch.gdnG,
-          gdnBAll,
-          tInner,
-          gdnWAll,
-          tInner,
-          isStart,
-          state,
+        f32.set(gdnBAll.subarray(tInner, tInner + inner), gdnBIdx);
+        f32.set(gdnWAll.subarray(tInner, tInner + inner), gdnWIdx);
+        wasm.gdnRecurrence(
+          ctx.gdnQConvPtr,
+          ctx.gdnKConvPtr,
+          ctx.gdnVConvPtr,
+          ctx.gdnGPtr,
+          ctx.gdnInputOutPtr + 3 * inner * 4,
+          ctx.gdnInputOutPtr + 4 * inner * 4,
+          statePtr,
+          ctx.gdnErasePtr,
+          ctx.gdnOPtr,
           cfg.gdnHeads,
-          cfg.gdnHeadDim,
-          scratch.gdnErase,
-          scratch.gdnO
+          gdnHeadDim,
+          isStart
         );
 
         for (let h = 0; h < cfg.gdnHeads; h++) {
-          const hOff = h * cfg.gdnHeadDim;
-          rmsnormWeighted(
-            scratch.gdnO,
-            hOff,
-            block.oNorm,
-            scratch.gdnO,
-            hOff,
-            cfg.gdnHeadDim,
-            cfg.gdnNormEps
-          );
+          const hPtr = ctx.gdnOPtr + h * gdnHeadDim * 4;
+          wasm.rmsnorm(hPtr, block.oNormPtr, hPtr, gdnHeadDim, cfg.gdnNormEps, true);
         }
-        for (let d = 0; d < inner; d++) {
-          const gVal = gdnG1All[tInner + d] + block.g1Bias[d];
-          gdnOAll[tInner + d] = scratch.gdnO[d] * (1.0 / (1.0 + Math.exp(-gVal)));
-        }
+        f32.set(gdnG1All.subarray(tInner, tInner + inner), ctx.gdnGatePtr >>> 2);
+        wasm.mulSigmoid(ctx.gdnOPtr, ctx.gdnGatePtr, block.g1BiasPtr, true, inner);
+        gdnOAll.set(f32.subarray(gdnOIdx, gdnOIdx + inner), tInner);
       }
+      state.set(f32.subarray(stateIdx, stateIdx + gdnStateLen));
       runChunkGemm(block.oPtr, gdnOAll, mixerOutAll, inner, H);
     }
 
@@ -1905,13 +2081,27 @@ export async function forwardKlmPrefillBatchAsync(
     for (let t = 0; t < nTokens; t++) {
       rmsnormWeighted(mixedAll, t * H, block.ffnNorm, normAll, t * H, H, cfg.rmsNormEps);
     }
-    runChunkGemm(block.ffnGatePtr, normAll, ffnGateAll, H, inter);
-    runChunkGemm(block.ffnUpPtr, normAll, ffnUpAll, H, inter);
-    for (let i = 0; i < nTokens * inter; i++) {
-      const g = ffnGateAll[i];
-      ffnGateAll[i] = (g / (1.0 + Math.exp(-g))) * ffnUpAll[i];
+    for (let offset = 0; offset < nTokens; offset += PREFILL_CHUNK) {
+      const cnt = Math.min(PREFILL_CHUNK, nTokens - offset);
+      const guView = wasmGemmChunk(
+        ctx,
+        block.ffnGateUpPtr,
+        normAll.subarray(offset * H, (offset + cnt) * H),
+        H,
+        twoInter,
+        cnt
+      );
+      for (let t = 0; t < cnt; t++) {
+        const guBase = t * twoInter;
+        const mBase = (offset + t) * inter;
+        for (let j = 0; j < inter; j++) {
+          const g = guView[guBase + j];
+          const u = guView[guBase + inter + j];
+          ffnActAll[mBase + j] = (g / (1.0 + Math.exp(-g))) * u;
+        }
+      }
     }
-    runChunkGemm(block.ffnDownPtr, ffnGateAll, ffnDownAll, inter, H);
+    runChunkGemm(block.ffnDownPtr, ffnActAll, ffnDownAll, inter, H);
 
     const slotBase = nSources * nTokens * H;
     for (let i = 0; i < nTokens * H; i++) {
@@ -1939,11 +2129,15 @@ export async function forwardKlmPrefillBatchAsync(
   }
 
   cache.length = nTokens;
+  ctx.decodeCacheRef = null;
+  ctx.decodeNextT = -1;
   mixAllTokens(nSources, 2 * cfg.numHiddenLayers, null);
   rmsnormWeighted(mixedAll, (nTokens - 1) * H, weights.finalNorm, scratch.normBuf, 0, H, cfg.rmsNormEps);
-  const lv = wasmGemv(ctx, weights.lmHeadPtr, scratch.normBuf, 0, H, cfg.vocabSize);
+  f32.set(scratch.normBuf, ctx.normPtr >>> 2);
+  wasm.gemv(weights.lmHeadPtr, ctx.normPtr, ctx.yPtr, cfg.vocabSize, H);
+  const yBase = ctx.yPtr >>> 2;
   const lastLogits = new Float32Array(cfg.vocabSize);
-  lastLogits.set(lv);
+  lastLogits.set(f32.subarray(yBase, yBase + cfg.vocabSize));
   return { lastLogits, aborted: false };
 }
 
@@ -2083,12 +2277,18 @@ export class KlmCpuEngine implements InferenceEngine {
           ? createSeededRandom(req.seed)
           : Math.random;
 
+      const hasRepPenalty = (req.repetitionPenalty ?? 1.0) > 1.0;
+      const isGreedy =
+        req.doSample === false || req.temperature <= 0 || !Number.isFinite(req.temperature);
+      const fastGreedy = isGreedy && !hasRepPenalty;
+      let precomputedGreedyId: number | null = null;
+
       for (let step = 0; step < maxNew && !this.aborted && finishReason !== 'abort'; step++) {
         let nextId: number;
-        const hasRepPenalty = (req.repetitionPenalty ?? 1.0) > 1.0;
-        const isGreedy =
-          req.doSample === false || req.temperature <= 0 || !Number.isFinite(req.temperature);
-        if (isGreedy && !hasRepPenalty) {
+        if (precomputedGreedyId !== null) {
+          nextId = precomputedGreedyId;
+          precomputedGreedyId = null;
+        } else if (fastGreedy) {
           const yBase = this.ctx.yPtr >>> 2;
           const f32 = this.ctx.wasm.f32View();
           f32.set(lastLogits, yBase);
@@ -2164,7 +2364,17 @@ export class KlmCpuEngine implements InferenceEngine {
           }
         }
 
-        lastLogits = forwardKlmStepCached(this.ctx, cache, ids, ids.length - 1, true);
+        if (fastGreedy) {
+          precomputedGreedyId = forwardKlmStepCachedGreedy(
+            this.ctx,
+            cache,
+            ids,
+            ids.length - 1,
+            suppressIds
+          );
+        } else {
+          lastLogits = forwardKlmStepCached(this.ctx, cache, ids, ids.length - 1, true, false);
+        }
       }
 
       if (this.aborted) finishReason = 'abort';
@@ -2343,6 +2553,7 @@ export class KlmCpuEngine implements InferenceEngine {
 
       for (let step = 0; !this.aborted; step++) {
         let activeCount = 0;
+        const decodeSlots: KlmSwarmSlot[] = [];
         for (const slot of slots) {
           if (!slot || slot.done) continue;
           activeCount++;
@@ -2397,13 +2608,7 @@ export class KlmCpuEngine implements InferenceEngine {
           }
 
           if (!slot.done) {
-            slot.lastLogits = forwardKlmStepCached(
-              this.ctx,
-              slot.cache,
-              slot.ids,
-              slot.ids.length - 1,
-              true
-            );
+            decodeSlots.push(slot);
           } else {
             if (slot.finishReason !== 'stop') {
               const tail = slot.streamDec.flush();
@@ -2417,6 +2622,20 @@ export class KlmCpuEngine implements InferenceEngine {
         }
 
         if (activeCount === 0) break;
+
+        if (decodeSlots.length === 1) {
+          const onlySlot = decodeSlots[0];
+          onlySlot.lastLogits = forwardKlmStepCached(
+            this.ctx,
+            onlySlot.cache,
+            onlySlot.ids,
+            onlySlot.ids.length - 1,
+            true,
+            true
+          );
+        } else if (decodeSlots.length > 1) {
+          forwardSwarmStepBatchKlm(this.ctx, decodeSlots);
+        }
 
         const now = performance.now();
         if (now - lastYieldMs >= 16) {
@@ -2549,5 +2768,424 @@ export class KlmCpuEngine implements InferenceEngine {
 
   public getStatus(): EngineStatus {
     return { ...this.status };
+  }
+}
+
+export interface KlmSwarmBatchSlot {
+  ids: number[];
+  cache: KlmCpuCache;
+  lastLogits: Float32Array;
+}
+
+export function forwardSwarmStepBatchKlm(
+  ctx: KlmCpuContext,
+  slots: KlmSwarmBatchSlot[]
+): void {
+  const { cfg, weights, scratch, wasm } = ctx;
+  const B = slots.length;
+  const H = cfg.hiddenSize;
+  const hd = cfg.headDim;
+  const qd = cfg.numAttentionHeads * hd;
+  const kd = cfg.numKeyValueHeads * hd;
+  const gdnHeadDim = cfg.gdnHeadDim;
+  const inner = cfg.gdnHeads * gdnHeadDim;
+  const inter = cfg.intermediateSize;
+  const kvRatio = cfg.numAttentionHeads / cfg.numKeyValueHeads;
+  const attnScale = 1.0 / Math.sqrt(hd);
+
+  ctx.decodeCacheRef = null;
+  ctx.decodeNextT = -1;
+
+  const tPos = new Int32Array(B);
+  const docStarts = new Int32Array(B);
+  const inDocPos = new Int32Array(B);
+  const isDocStartArr = new Uint8Array(B);
+  let maxWinLen = 1;
+
+  for (let b = 0; b < B; b++) {
+    const slot = slots[b];
+    const t = slot.ids.length - 1;
+    const tokenId = slot.ids[t];
+    if (!Number.isInteger(tokenId) || tokenId < 0 || tokenId >= cfg.vocabSize) {
+      throw new Error(`Token ID out of range (${tokenId}) for vocabSize ${cfg.vocabSize}`);
+    }
+    const isStart = t === 0 || (cfg.eosResetsContext && slot.ids[t - 1] === cfg.eosTokenId);
+    if (isStart) {
+      slot.cache.docStart = t;
+    }
+    tPos[b] = t;
+    docStarts[b] = slot.cache.docStart;
+    inDocPos[b] = t - slot.cache.docStart;
+    isDocStartArr[b] = isStart ? 1 : 0;
+    const wLen = t - slot.cache.docStart + 1;
+    if (wLen > maxWinLen) maxWinLen = wLen;
+  }
+
+  ensureKlmCpuPrefillScratch(ctx, maxWinLen);
+
+  const maxSrc = ctx.maxSources;
+  const allSrcValues = new Float32Array(maxSrc * B * H);
+  const allSrcNormed = new Float32Array(maxSrc * B * H);
+
+  for (let b = 0; b < B; b++) {
+    const slot = slots[b];
+    const t = tPos[b];
+    const tid = slot.ids[t];
+    allSrcValues.set(weights.embedTokens.subarray(tid * H, (tid + 1) * H), b * H);
+    rmsnormUnweighted(allSrcValues, b * H, allSrcNormed, b * H, H, cfg.rmsNormEps);
+
+    const s1Off = B * H + b * H;
+    computeKlmNgram(
+      ctx,
+      tid,
+      t >= 1 ? slot.ids[t - 1] : 0,
+      t >= 2 ? slot.ids[t - 2] : 0,
+      allSrcValues,
+      s1Off
+    );
+    rmsnormUnweighted(allSrcValues, s1Off, allSrcNormed, s1Off, H, cfg.rmsNormEps);
+  }
+
+  const mixedBatch = new Float32Array(B * H);
+  const normBatch = new Float32Array(B * H);
+  const mixerOutBatch = new Float32Array(B * H);
+  const blockSumBatch = new Float32Array(B * H);
+  const vFirstBatch = new Float32Array(B * kd);
+  let hasVFirst = false;
+
+  const qkvTotalRows = qd + 2 * kd + H;
+  const gdnTotalRows = 5 * inner + 2 * gdnHeadDim;
+  const qkvGateBatch = new Float32Array(B * qkvTotalRows);
+  const attnOutBatch = new Float32Array(B * qd);
+
+  const gdnInputBatch = new Float32Array(B * gdnTotalRows);
+  const gdnF0Batch = new Float32Array(B * gdnHeadDim);
+  const gdnFBatch = new Float32Array(B * inner);
+  const gdnG0Batch = new Float32Array(B * gdnHeadDim);
+  const gdnG1Batch = new Float32Array(B * inner);
+  const gdnOBatch = new Float32Array(B * inner);
+
+  const ffnActBatch = new Float32Array(B * inter);
+  const ffnDownBatch = new Float32Array(B * H);
+
+  const runChunkGemmB = (
+    wPtr: number,
+    src: Float32Array,
+    dst: Float32Array,
+    inDim: number,
+    outDim: number
+  ) => {
+    for (let off = 0; off < B; off += PREFILL_CHUNK) {
+      const cnt = Math.min(PREFILL_CHUNK, B - off);
+      const outView = wasmGemmChunk(
+        ctx,
+        wPtr,
+        src.subarray(off * inDim, (off + cnt) * inDim),
+        inDim,
+        outDim,
+        cnt
+      );
+      dst.set(outView, off * outDim);
+    }
+  };
+
+  const mixAllBatch = (nSrc: number, queryIdx: number, partialBatch: Float32Array | null) => {
+    const qOff = queryIdx * H;
+    const q = weights.attnResQueries;
+    const resL = scratch.resLogits;
+    const resW = scratch.resWeights;
+
+    for (let b = 0; b < B; b++) {
+      const bH = b * H;
+      let maxL = -Infinity;
+      for (let s = 0; s < nSrc; s++) {
+        const sOff = s * B * H + bH;
+        let dot = 0;
+        for (let d = 0; d < H; d++) dot += allSrcNormed[sOff + d] * q[qOff + d];
+        resL[s] = dot;
+        if (dot > maxL) maxL = dot;
+      }
+      let cnt = nSrc;
+      if (partialBatch) {
+        rmsnormUnweighted(partialBatch, bH, scratch.partialNorm, 0, H, cfg.rmsNormEps);
+        let dot = 0;
+        for (let d = 0; d < H; d++) dot += scratch.partialNorm[d] * q[qOff + d];
+        resL[nSrc] = dot;
+        if (dot > maxL) maxL = dot;
+        cnt++;
+      }
+      let sumExp = 0;
+      for (let s = 0; s < cnt; s++) {
+        const e = Math.exp(resL[s] - maxL);
+        resW[s] = e;
+        sumExp += e;
+      }
+      const invSum = 1.0 / sumExp;
+      mixedBatch.fill(0, bH, bH + H);
+      for (let s = 0; s < nSrc; s++) {
+        const w = resW[s] * invSum;
+        const vOff = s * B * H + bH;
+        for (let d = 0; d < H; d++) mixedBatch[bH + d] += w * allSrcValues[vOff + d];
+      }
+      if (partialBatch) {
+        const w = resW[nSrc] * invSum;
+        for (let d = 0; d < H; d++) mixedBatch[bH + d] += w * partialBatch[bH + d];
+      }
+    }
+  };
+
+  const f32 = wasm.f32View();
+  const kMatIdx = ctx.kMatPtr >>> 2;
+  const vMatIdx = ctx.vMatPtr >>> 2;
+  const kStrideBytes = kd * 4;
+  const qStepIdx = ctx.qkvGateOutPtr >>> 2;
+  const aStepIdx = ctx.attnOutPtr >>> 2;
+  const gdnQConvSub = f32.subarray(ctx.gdnQConvPtr >>> 2, (ctx.gdnQConvPtr >>> 2) + inner);
+  const gdnKConvSub = f32.subarray(ctx.gdnKConvPtr >>> 2, (ctx.gdnKConvPtr >>> 2) + inner);
+  const gdnVConvSub = f32.subarray(ctx.gdnVConvPtr >>> 2, (ctx.gdnVConvPtr >>> 2) + inner);
+  const gdnGSub = f32.subarray(ctx.gdnGPtr >>> 2, (ctx.gdnGPtr >>> 2) + inner);
+  const gdnBIdx = (ctx.gdnInputOutPtr >>> 2) + 3 * inner;
+  const gdnWIdx = (ctx.gdnInputOutPtr >>> 2) + 4 * inner;
+  const gdnOIdx = ctx.gdnOPtr >>> 2;
+  const gdnStateLen = cfg.gdnHeads * gdnHeadDim * gdnHeadDim;
+  const twoInter = 2 * inter;
+
+  let nSources = 2;
+  for (let li = 0; li < cfg.numHiddenLayers; li++) {
+    const block = weights.blocks[li];
+
+    mixAllBatch(nSources, 2 * li, null);
+    for (let b = 0; b < B; b++) {
+      rmsnormWeighted(mixedBatch, b * H, block.mixerNorm, normBatch, b * H, H, cfg.rmsNormEps);
+    }
+
+    if (block.isAttention) {
+      runChunkGemmB(block.qkvGatePtr, normBatch, qkvGateBatch, H, qkvTotalRows);
+
+      const mix0 = block.valueMix[0];
+      const mix1 = block.valueMix[1];
+
+      for (let b = 0; b < B; b++) {
+        const base = b * qkvTotalRows;
+        const kOff = base + qd;
+        const vOff = base + qd + kd;
+        const gOff = base + qd + 2 * kd;
+        const vfOff = b * kd;
+        if (!hasVFirst) {
+          vFirstBatch.set(qkvGateBatch.subarray(vOff, vOff + kd), vfOff);
+        }
+
+        const slot = slots[b];
+        const t = tPos[b];
+        const ds = docStarts[b];
+        const pos = inDocPos[b];
+        const kCache = slot.cache.attnK[li]!;
+        const vCache = slot.cache.attnV[li]!;
+        const kvDst = t * kd;
+
+        for (let i = 0; i < kd; i++) {
+          vCache[kvDst + i] = mix0 * qkvGateBatch[vOff + i] + mix1 * vFirstBatch[vfOff + i];
+        }
+
+        applyHeadNormAndRope(
+          qkvGateBatch,
+          base,
+          block.qNorm,
+          cfg.numAttentionHeads,
+          hd,
+          cfg.rmsNormEps,
+          ctx.ropeCos,
+          ctx.ropeSin,
+          pos
+        );
+        applyHeadNormAndRope(
+          qkvGateBatch,
+          kOff,
+          block.kNorm,
+          cfg.numKeyValueHeads,
+          hd,
+          cfg.rmsNormEps,
+          ctx.ropeCos,
+          ctx.ropeSin,
+          pos
+        );
+        kCache.set(qkvGateBatch.subarray(kOff, kOff + kd), kvDst);
+
+        f32.set(qkvGateBatch.subarray(base, base + qd), qStepIdx);
+        const kvStart = ds * kd;
+        const kvEnd = (t + 1) * kd;
+        f32.set(kCache.subarray(kvStart, kvEnd), kMatIdx);
+        f32.set(vCache.subarray(kvStart, kvEnd), vMatIdx);
+
+        const winLen = t - ds + 1;
+        for (let head = 0; head < cfg.numAttentionHeads; head++) {
+          const hByteOff = head * hd * 4;
+          const kvHead = Math.floor(head / kvRatio);
+          const kvByteOff = kvHead * hd * 4;
+
+          const maxScore = wasm.attnQk(
+            ctx.qkvGateOutPtr + hByteOff,
+            ctx.kMatPtr + kvByteOff,
+            kStrideBytes,
+            ctx.scoresPtr,
+            winLen,
+            hd,
+            attnScale
+          );
+          wasm.softmax(ctx.scoresPtr, winLen, maxScore);
+          wasm.attnVAcc(
+            ctx.scoresPtr,
+            ctx.vMatPtr + kvByteOff,
+            kStrideBytes,
+            ctx.attnOutPtr + hByteOff,
+            winLen,
+            hd
+          );
+        }
+
+        const outBase = b * qd;
+        for (let d = 0; d < H; d++) {
+          const g = 1.0 / (1.0 + Math.exp(-qkvGateBatch[gOff + d]));
+          attnOutBatch[outBase + d] = f32[aStepIdx + d] * g;
+        }
+      }
+      hasVFirst = true;
+      runChunkGemmB(block.oPtr, attnOutBatch, mixerOutBatch, H, H);
+    } else {
+      runChunkGemmB(block.gdnInputPtr, normBatch, gdnInputBatch, H, gdnTotalRows);
+      for (let b = 0; b < B; b++) {
+        const base = b * gdnTotalRows;
+        gdnF0Batch.set(
+          gdnInputBatch.subarray(base + 5 * inner, base + 5 * inner + gdnHeadDim),
+          b * gdnHeadDim
+        );
+        gdnG0Batch.set(
+          gdnInputBatch.subarray(base + 5 * inner + gdnHeadDim, base + gdnTotalRows),
+          b * gdnHeadDim
+        );
+      }
+      runChunkGemmB(block.f1Ptr, gdnF0Batch, gdnFBatch, gdnHeadDim, inner);
+      runChunkGemmB(block.g1Ptr, gdnG0Batch, gdnG1Batch, gdnHeadDim, inner);
+
+      const statePtr = ctx.gdnStatePtrs[li];
+      const stateIdx = statePtr >>> 2;
+
+      for (let b = 0; b < B; b++) {
+        const slot = slots[b];
+        const base = b * gdnTotalRows;
+        const pos = inDocPos[b];
+        const winQ = slot.cache.gdnWinQ[li]!;
+        const winK = slot.cache.gdnWinK[li]!;
+        const winV = slot.cache.gdnWinV[li]!;
+        const state = slot.cache.gdnState[li]!;
+
+        shortConvStep(gdnInputBatch, base, winQ, block.qConv, gdnQConvSub, inner, pos);
+        shortConvStep(gdnInputBatch, base + inner, winK, block.kConv, gdnKConvSub, inner, pos);
+        shortConvStep(gdnInputBatch, base + 2 * inner, winV, block.vConv, gdnVConvSub, inner, pos);
+
+        computeGdnLogDecayInto(
+          gdnFBatch,
+          b * inner,
+          block.dtBias,
+          block.aLog,
+          cfg.decayFloor,
+          cfg.gdnHeads,
+          gdnHeadDim,
+          gdnGSub
+        );
+
+        f32.set(gdnInputBatch.subarray(base + 3 * inner, base + 4 * inner), gdnBIdx);
+        f32.set(gdnInputBatch.subarray(base + 4 * inner, base + 5 * inner), gdnWIdx);
+        f32.set(state, stateIdx);
+        wasm.gdnRecurrence(
+          ctx.gdnQConvPtr,
+          ctx.gdnKConvPtr,
+          ctx.gdnVConvPtr,
+          ctx.gdnGPtr,
+          ctx.gdnInputOutPtr + 3 * inner * 4,
+          ctx.gdnInputOutPtr + 4 * inner * 4,
+          statePtr,
+          ctx.gdnErasePtr,
+          ctx.gdnOPtr,
+          cfg.gdnHeads,
+          gdnHeadDim,
+          isDocStartArr[b] === 1
+        );
+        state.set(f32.subarray(stateIdx, stateIdx + gdnStateLen));
+
+        for (let h = 0; h < cfg.gdnHeads; h++) {
+          const hPtr = ctx.gdnOPtr + h * gdnHeadDim * 4;
+          wasm.rmsnorm(hPtr, block.oNormPtr, hPtr, gdnHeadDim, cfg.gdnNormEps, true);
+        }
+        f32.set(gdnG1Batch.subarray(b * inner, (b + 1) * inner), ctx.gdnGatePtr >>> 2);
+        wasm.mulSigmoid(ctx.gdnOPtr, ctx.gdnGatePtr, block.g1BiasPtr, true, inner);
+        gdnOBatch.set(f32.subarray(gdnOIdx, gdnOIdx + inner), b * inner);
+      }
+      runChunkGemmB(block.oPtr, gdnOBatch, mixerOutBatch, inner, H);
+    }
+
+    mixAllBatch(nSources, 2 * li + 1, mixerOutBatch);
+    for (let b = 0; b < B; b++) {
+      rmsnormWeighted(mixedBatch, b * H, block.ffnNorm, normBatch, b * H, H, cfg.rmsNormEps);
+    }
+    for (let off = 0; off < B; off += PREFILL_CHUNK) {
+      const cnt = Math.min(PREFILL_CHUNK, B - off);
+      const guView = wasmGemmChunk(
+        ctx,
+        block.ffnGateUpPtr,
+        normBatch.subarray(off * H, (off + cnt) * H),
+        H,
+        twoInter,
+        cnt
+      );
+      for (let b = 0; b < cnt; b++) {
+        const guBase = b * twoInter;
+        const mBase = (off + b) * inter;
+        for (let j = 0; j < inter; j++) {
+          const g = guView[guBase + j];
+          const u = guView[guBase + inter + j];
+          ffnActBatch[mBase + j] = (g / (1.0 + Math.exp(-g))) * u;
+        }
+      }
+    }
+    runChunkGemmB(block.ffnDownPtr, ffnActBatch, ffnDownBatch, inter, H);
+
+    const slotBase = nSources * B * H;
+    for (let i = 0; i < B * H; i++) {
+      blockSumBatch[i] = mixerOutBatch[i] + ffnDownBatch[i];
+    }
+    allSrcValues.set(blockSumBatch, slotBase);
+    for (let b = 0; b < B; b++) {
+      rmsnormUnweighted(
+        allSrcValues,
+        slotBase + b * H,
+        allSrcNormed,
+        slotBase + b * H,
+        H,
+        cfg.rmsNormEps
+      );
+    }
+    nSources++;
+  }
+
+  mixAllBatch(nSources, 2 * cfg.numHiddenLayers, null);
+  for (let b = 0; b < B; b++) {
+    slots[b].cache.length = tPos[b] + 1;
+    rmsnormWeighted(mixedBatch, b * H, weights.finalNorm, normBatch, b * H, H, cfg.rmsNormEps);
+  }
+
+  for (let off = 0; off < B; off += LM_CHUNK) {
+    const cnt = Math.min(LM_CHUNK, B - off);
+    const lv = wasmGemmChunk(
+      ctx,
+      weights.lmHeadPtr,
+      normBatch.subarray(off * H, (off + cnt) * H),
+      H,
+      cfg.vocabSize,
+      cnt
+    );
+    for (let b = 0; b < cnt; b++) {
+      slots[off + b].lastLogits.set(lv.subarray(b * cfg.vocabSize, (b + 1) * cfg.vocabSize));
+    }
   }
 }

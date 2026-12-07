@@ -7,12 +7,14 @@ import { Boris2Tokenizer, type TokenizerJson } from '../lib/inference/tokenizer'
 import { parseContentRange } from '../lib/inference/downloader';
 import { applySuppressedTokensInPlace, sampleFromLogits } from '../lib/inference/sampling';
 import {
+  cloneKlmCpuCache,
   computeYarnRopeTables,
   createKlmCpuCache,
   forwardKlmPrefillBatch,
   forwardKlmStepCached,
   forwardKlmTeacherForcedAll,
   forwardKlmUncachedLastLogits,
+  forwardSwarmStepBatchKlm,
   loadKlmCpuContext,
 } from '../lib/inference/klm-cpu';
 import type { KlmArchitectureConfig } from '../lib/model/manifest';
@@ -336,6 +338,46 @@ test('KLM 1.6 Safetensors I32/I64/F32 loading and CPU forward-pass cached == unc
     maxEosResetDiff < 1e-5,
     `EOS document reset isolation failed: max diff=${maxEosResetDiff}`
   );
+
+  // Verify batched Swarm decoding across 3 diverging trajectories matches single-stream cached steps
+  const sharedPrefix = [1, 5, 6];
+  const baseSwarmCache = createKlmCpuCache(cfg, 16);
+  const pre = forwardKlmPrefillBatch(ctx, baseSwarmCache, sharedPrefix, sharedPrefix.length, false);
+  const trajectories = [
+    [1, 5, 6, 7, 8],
+    [1, 5, 6, 2, 9], // spans an EOS boundary in trajectory 1
+    [1, 5, 6, 10, 11],
+  ];
+  const swarmSlots = trajectories.map((traj) => ({
+    ids: traj.slice(0, sharedPrefix.length),
+    cache: cloneKlmCpuCache(baseSwarmCache, cfg, 16),
+    lastLogits: new Float32Array(pre.lastLogits),
+  }));
+  const refCaches = trajectories.map(() => cloneKlmCpuCache(baseSwarmCache, cfg, 16));
+  for (let stepPos = sharedPrefix.length; stepPos < trajectories[0].length; stepPos++) {
+    for (let b = 0; b < trajectories.length; b++) {
+      swarmSlots[b].ids.push(trajectories[b][stepPos]);
+    }
+    forwardSwarmStepBatchKlm(ctx, swarmSlots);
+    for (let b = 0; b < trajectories.length; b++) {
+      const refLogits = forwardKlmStepCached(
+        ctx,
+        refCaches[b],
+        trajectories[b],
+        stepPos,
+        true
+      );
+      let maxDiff = 0;
+      for (let v = 0; v < cfg.vocabSize; v++) {
+        const d = Math.abs(swarmSlots[b].lastLogits[v] - refLogits[v]);
+        if (d > maxDiff) maxDiff = d;
+      }
+      assert.ok(
+        maxDiff < 1e-5,
+        `KLM Swarm batch step mismatch at pos=${stepPos}, slot=${b}: ${maxDiff}`
+      );
+    }
+  }
 
   // Verify token suppression prevents sampling pad/bos/unused embeddings [0, 1, 56..63]
   const suppressIds = [0, 1, 56, 57, 58, 59, 60, 61, 62, 63];

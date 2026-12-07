@@ -4,7 +4,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createSyntheticTokenizer } from './helpers/synthetic-tokenizer';
 import { isLoopedTokenSequence } from '../lib/inference/sampling';
-import { cloneCpuKvCache, createCpuKvCache } from '../lib/inference/boris2-cpu';
+import { ArrayBufferSource, SafetensorsFile } from '../lib/inference/safetensors';
+import {
+  cloneCpuKvCache,
+  createCpuKvCache,
+  forwardPrefillBatch,
+  forwardStepCached,
+  forwardSwarmStepBatchBoris2,
+  loadBoris2CpuContext,
+} from '../lib/inference/boris2-cpu';
 import { cloneKlmCpuCache, createKlmCpuCache } from '../lib/inference/klm-cpu';
 import {
   BORIS2_THINK_MANIFEST,
@@ -370,3 +378,118 @@ test('UI fixes preserve desktop Copy/Edit visibility and isolate thinking timer 
   assert.ok(!msgSrc.includes('md:opacity-0'));
   assert.ok(!msgSrc.includes('?? metadata?.totalMs'));
 });
+
+test('Boris-2 Swarm batched decode matches single-stream forwardStepCached across diverging branches', async () => {
+  const cfg: Boris2ArchitectureConfig = {
+    modelType: 'boris2',
+    vocabSize: 64,
+    hiddenSize: 16,
+    intermediateSize: 32,
+    numHiddenLayers: 2,
+    numAttentionHeads: 2,
+    numKeyValueHeads: 1,
+    headDim: 8,
+    rmsNormEps: 1e-6,
+    ropeTheta: 10000,
+    maxPositionEmbeddings: 32,
+    canonKernel: 3,
+    ngramInsertAfter: 1,
+    ngramRank: 4,
+    ngramVocabSize: 16,
+    ngramOovRow: 0,
+    bosTokenId: 1,
+    eosTokenId: 2,
+    eosResetsContext: true,
+    padTokenId: 0,
+    tieWordEmbeddings: true,
+  };
+
+  let seed = 4242;
+  const specs: Array<{ name: string; dtype: 'F32' | 'I64'; shape: number[]; bytes: Uint8Array }> = [];
+  const addF32 = (name: string, shape: number[], scale = 0.08) => {
+    const count = shape.reduce((a, b) => a * b, 1);
+    const arr = new Float32Array(count);
+    for (let i = 0; i < count; i++) {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      arr[i] = ((seed / 0xffffffff) * 2 - 1) * scale;
+    }
+    specs.push({ name, dtype: 'F32', shape, bytes: new Uint8Array(arr.buffer) });
+  };
+  const addI64 = (name: string, vals: bigint[]) => {
+    const arr = new BigInt64Array(vals);
+    specs.push({ name, dtype: 'I64', shape: [vals.length], bytes: new Uint8Array(arr.buffer) });
+  };
+
+  addF32('model.embed_tokens.weight', [cfg.vocabSize, cfg.hiddenSize]);
+  addF32('model.norm.weight', [cfg.hiddenSize], 1.0);
+  addI64('model.ngram.bigram_keys', [10n, 20n, 30n, 40n]);
+  addI64('model.ngram.bigram_rows', [1n, 2n, 3n, 4n]);
+  addI64('model.ngram.trigram_keys', [100n, 200n]);
+  addI64('model.ngram.trigram_rows', [5n, 6n]);
+  addF32('model.ngram.table', [cfg.ngramVocabSize, cfg.ngramRank]);
+  addF32('model.ngram.proj', [cfg.hiddenSize, cfg.ngramRank]);
+
+  const qd = cfg.numAttentionHeads * cfg.headDim;
+  const kd = cfg.numKeyValueHeads * cfg.headDim;
+  const qkvDim = qd + 2 * kd;
+  for (let i = 0; i < cfg.numHiddenLayers; i++) {
+    const p = `model.layers.${i}`;
+    addF32(`${p}.input_layernorm.weight`, [cfg.hiddenSize], 1.0);
+    addF32(`${p}.post_attention_layernorm.weight`, [cfg.hiddenSize], 1.0);
+    addF32(`${p}.self_attn.canon`, [qkvDim, cfg.canonKernel]);
+    addF32(`${p}.self_attn.qkv_proj.weight`, [qkvDim, cfg.hiddenSize]);
+    addF32(`${p}.self_attn.o_proj.weight`, [cfg.hiddenSize, qd]);
+    addF32(`${p}.mlp.gate_up_proj.weight`, [2 * cfg.intermediateSize, cfg.hiddenSize]);
+    addF32(`${p}.mlp.down_proj.weight`, [cfg.hiddenSize, cfg.intermediateSize]);
+  }
+
+  let dataOffset = 0;
+  const header: Record<string, { dtype: string; shape: number[]; data_offsets: [number, number] }> = {};
+  for (const s of specs) {
+    header[s.name] = { dtype: s.dtype, shape: s.shape, data_offsets: [dataOffset, dataOffset + s.bytes.byteLength] };
+    dataOffset += s.bytes.byteLength;
+  }
+  const hBytes = new TextEncoder().encode(JSON.stringify(header));
+  const buf = new Uint8Array(8 + hBytes.byteLength + dataOffset);
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(0, hBytes.byteLength, true);
+  dv.setUint32(4, 0, true);
+  buf.set(hBytes, 8);
+  for (const s of specs) {
+    buf.set(s.bytes, 8 + hBytes.byteLength + header[s.name].data_offsets[0]);
+  }
+
+  const sf = await SafetensorsFile.open(new ArrayBufferSource(buf.buffer));
+  const ctx = await loadBoris2CpuContext(sf, cfg);
+  const sharedPrefix = [1, 5, 6];
+  const baseCache = createCpuKvCache(cfg, 16);
+  const pre = forwardPrefillBatch(ctx, baseCache, sharedPrefix, sharedPrefix.length, false);
+  const trajectories = [
+    [1, 5, 6, 7, 8],
+    [1, 5, 6, 2, 9],
+    [1, 5, 6, 10, 11],
+  ];
+  const swarmSlots = trajectories.map((traj) => ({
+    ids: traj.slice(0, sharedPrefix.length),
+    cache: cloneCpuKvCache(baseCache, cfg, 16),
+    lastLogits: new Float32Array(pre.lastLogits),
+  }));
+  const refCaches = trajectories.map(() => cloneCpuKvCache(baseCache, cfg, 16));
+
+  for (let stepPos = sharedPrefix.length; stepPos < trajectories[0].length; stepPos++) {
+    for (let b = 0; b < trajectories.length; b++) {
+      swarmSlots[b].ids.push(trajectories[b][stepPos]);
+    }
+    forwardSwarmStepBatchBoris2(ctx, swarmSlots);
+    for (let b = 0; b < trajectories.length; b++) {
+      const refLogits = forwardStepCached(ctx, refCaches[b], trajectories[b], stepPos, true);
+      let maxDiff = 0;
+      for (let v = 0; v < cfg.vocabSize; v++) {
+        const d = Math.abs(swarmSlots[b].lastLogits[v] - refLogits[v]);
+        if (d > maxDiff) maxDiff = d;
+      }
+      assert.ok(maxDiff < 1e-5, `Boris-2 Swarm batch step mismatch at pos=${stepPos}, slot=${b}: ${maxDiff}`);
+    }
+  }
+});
+

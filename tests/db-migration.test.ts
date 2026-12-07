@@ -234,4 +234,23 @@ test('Per-model modelConfigs persist independently across model switches and upg
   assert.equal(clampedMax.maxNewTokens, 32768);
 });
 
+test('preferredBackend defaults to auto and persists cleanly across settings migrations', () => {
+  assert.equal(DEFAULT_SETTINGS.preferredBackend, 'auto');
+
+  const migratedDefault = migrateSettingsRecord({});
+  assert.equal(migratedDefault.preferredBackend, 'auto');
+
+  const migratedWebgpu = migrateSettingsRecord({ preferredBackend: 'webgpu' });
+  assert.equal(migratedWebgpu.preferredBackend, 'webgpu');
+
+  const migratedCpu = migrateSettingsRecord({ preferredBackend: 'wasm-cpu' });
+  assert.equal(migratedCpu.preferredBackend, 'wasm-cpu');
+
+  const migratedInvalid = migrateSettingsRecord({
+    preferredBackend: 'invalid-backend' as unknown as 'auto',
+  });
+  assert.equal(migratedInvalid.preferredBackend, 'auto');
+});
+
+
 

@@ -114,6 +114,16 @@ fn swiglu_sep(@builtin(global_invocation_id) gid: vec3<u32>) {
   out[j] = (g / (1.0 + exp(-g))) * b[j];
 }
 
+// 2b. SwiGLU packed: a = gate_up [2 * dim0], out[j] = silu(a[j]) * a[dim0 + j]
+@compute @workgroup_size(256)
+fn swiglu_packed(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let j = gid.x;
+  let inter = u.dim0;
+  if (j >= inter) { return; }
+  let g = a[j];
+  out[j] = (g / (1.0 + exp(-g))) * a[inter + j];
+}
+
 // 3. Sum two vectors: out[i] = a[i] + b[i]
 @compute @workgroup_size(256)
 fn add_two(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -199,25 +209,36 @@ struct Uniforms {
 @group(0) @binding(2) var<storage, read> x4: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> out: array<f32>;
 
-var<workgroup> wg_f32: array<f32, 64>;
+var<workgroup> wg_f32: array<vec4<f32>, 64>;
 
-// Vectorized vec4<f32> MatVec: dim0 = rows, dim1 = cols (multiple of 4)
+// Vectorized vec4<f32> multi-row MatVec (4 rows/WG): dim0 = rows, dim1 = cols (multiple of 4)
 @compute @workgroup_size(64)
 fn matvec(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-  let row = wid.x;
-  if (row >= u.dim0) { return; }
+  let r0 = wid.x * 4u;
+  let rows = u.dim0;
+  if (r0 >= rows) { return; }
   let tid = lid.x;
   let cols4 = u.dim1 >> 2u;
-  let rowOff4 = row * cols4;
+  let rowOff0 = r0 * cols4;
+  let r1Valid = (r0 + 1u) < rows;
+  let r2Valid = (r0 + 2u) < rows;
+  let r3Valid = (r0 + 3u) < rows;
 
-  var sum: f32 = 0.0;
+  var s0: f32 = 0.0;
+  var s1: f32 = 0.0;
+  var s2: f32 = 0.0;
+  var s3: f32 = 0.0;
   var c = tid;
   loop {
     if (c >= cols4) { break; }
-    sum = sum + dot(w4[rowOff4 + c], x4[c]);
+    let xv = x4[c];
+    s0 = s0 + dot(w4[rowOff0 + c], xv);
+    if (r1Valid) { s1 = s1 + dot(w4[rowOff0 + cols4 + c], xv); }
+    if (r2Valid) { s2 = s2 + dot(w4[rowOff0 + 2u * cols4 + c], xv); }
+    if (r3Valid) { s3 = s3 + dot(w4[rowOff0 + 3u * cols4 + c], xv); }
     c = c + 64u;
   }
-  wg_f32[tid] = sum;
+  wg_f32[tid] = vec4<f32>(s0, s1, s2, s3);
   workgroupBarrier();
 
   var stride = 32u;
@@ -231,7 +252,11 @@ fn matvec(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) l
   }
 
   if (tid == 0u) {
-    out[row] = wg_f32[0];
+    let res = wg_f32[0];
+    out[r0] = res.x;
+    if (r1Valid) { out[r0 + 1u] = res.y; }
+    if (r2Valid) { out[r0 + 2u] = res.z; }
+    if (r3Valid) { out[r0 + 3u] = res.w; }
   }
 }
 `;
@@ -312,6 +337,7 @@ struct ResUniforms {
 @group(0) @binding(5) var<storage, read_write> mixedOut: array<f32>;   // [H]
 
 var<workgroup> wg_sum: array<f32, 256>;
+var<workgroup> wg_sum4: array<vec4<f32>, 256>;
 var<workgroup> wg_logits: array<f32, 32>;
 var<workgroup> wg_weights: array<f32, 32>;
 
@@ -360,6 +386,46 @@ fn attn_res_mix(@builtin(local_invocation_id) lid: vec3<u32>) {
   let qOff = ru.queryIdx * H;
 
   var s: u32 = 0u;
+  loop {
+    if (s + 4u > nSrc) { break; }
+    let sOff0 = s * H;
+    let sOff1 = (s + 1u) * H;
+    let sOff2 = (s + 2u) * H;
+    let sOff3 = (s + 3u) * H;
+    var dv = vec4<f32>(0.0);
+    var d = tid;
+    loop {
+      if (d >= H) { break; }
+      let qv = queries[qOff + d];
+      dv.x = dv.x + srcNormed[sOff0 + d] * qv;
+      dv.y = dv.y + srcNormed[sOff1 + d] * qv;
+      dv.z = dv.z + srcNormed[sOff2 + d] * qv;
+      dv.w = dv.w + srcNormed[sOff3 + d] * qv;
+      d = d + 256u;
+    }
+    wg_sum4[tid] = dv;
+    workgroupBarrier();
+
+    var stride = 128u;
+    loop {
+      if (stride == 0u) { break; }
+      if (tid < stride) {
+        wg_sum4[tid] = wg_sum4[tid] + wg_sum4[tid + stride];
+      }
+      workgroupBarrier();
+      stride = stride >> 1u;
+    }
+    if (tid == 0u) {
+      let sums = wg_sum4[0];
+      wg_logits[s] = sums.x;
+      wg_logits[s + 1u] = sums.y;
+      wg_logits[s + 2u] = sums.z;
+      wg_logits[s + 3u] = sums.w;
+    }
+    workgroupBarrier();
+    s = s + 4u;
+  }
+
   loop {
     if (s >= nSrc) { break; }
     let sOff = s * H;
@@ -474,6 +540,15 @@ fn attn_res_mix(@builtin(local_invocation_id) lid: vec3<u32>) {
     var acc: f32 = 0.0;
     var i: u32 = 0u;
     loop {
+      if (i + 4u > nSrc) { break; }
+      acc = acc
+        + wg_weights[i] * srcValues[i * H + d]
+        + wg_weights[i + 1u] * srcValues[(i + 1u) * H + d]
+        + wg_weights[i + 2u] * srcValues[(i + 2u) * H + d]
+        + wg_weights[i + 3u] * srcValues[(i + 3u) * H + d];
+      i = i + 4u;
+    }
+    loop {
       if (i >= nSrc) { break; }
       acc = acc + wg_weights[i] * srcValues[i * H + d];
       i = i + 1u;
@@ -522,6 +597,7 @@ struct AttnStepUniforms {
 
 var<workgroup> wg_head: array<f32, 64>;
 var<workgroup> dot_wg: array<f32, 64>;
+var<workgroup> dot4_wg: array<vec4<f32>, 64>;
 
 @compute @workgroup_size(64)
 fn klm_attn_prep_q(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
@@ -645,6 +721,77 @@ fn klm_attention_step(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invo
   var acc: f32 = 0.0;
 
   var s = au.docStart;
+  loop {
+    if (s + 3u > au.t) { break; }
+    let b0 = s * au.kd + kvOff + j;
+    let b1 = (s + 1u) * au.kd + kvOff + j;
+    let b2 = (s + 2u) * au.kd + kvOff + j;
+    let b3 = (s + 3u) * au.kd + kvOff + j;
+    dot4_wg[j] = vec4<f32>(
+      qVal * kCache[b0],
+      qVal * kCache[b1],
+      qVal * kCache[b2],
+      qVal * kCache[b3]
+    );
+    workgroupBarrier();
+
+    var stride = 32u;
+    loop {
+      if (stride == 0u) { break; }
+      if (j < stride) {
+        dot4_wg[j] = dot4_wg[j] + dot4_wg[j + stride];
+      }
+      workgroupBarrier();
+      stride = stride >> 1u;
+    }
+
+    let scores = dot4_wg[0] * au.attnScale;
+    let v0 = vCache[b0];
+    let v1 = vCache[b1];
+    let v2 = vCache[b2];
+    let v3 = vCache[b3];
+    workgroupBarrier();
+
+    if (s == au.docStart) {
+      maxScore = scores.x;
+      sumExp = 1.0;
+      acc = v0;
+    } else {
+      let newMax = max(maxScore, scores.x);
+      let alpha = exp(maxScore - newMax);
+      let beta = exp(scores.x - newMax);
+      acc = acc * alpha + beta * v0;
+      sumExp = sumExp * alpha + beta;
+      maxScore = newMax;
+    }
+    {
+      let newMax = max(maxScore, scores.y);
+      let alpha = exp(maxScore - newMax);
+      let beta = exp(scores.y - newMax);
+      acc = acc * alpha + beta * v1;
+      sumExp = sumExp * alpha + beta;
+      maxScore = newMax;
+    }
+    {
+      let newMax = max(maxScore, scores.z);
+      let alpha = exp(maxScore - newMax);
+      let beta = exp(scores.z - newMax);
+      acc = acc * alpha + beta * v2;
+      sumExp = sumExp * alpha + beta;
+      maxScore = newMax;
+    }
+    {
+      let newMax = max(maxScore, scores.w);
+      let alpha = exp(maxScore - newMax);
+      let beta = exp(scores.w - newMax);
+      acc = acc * alpha + beta * v3;
+      sumExp = sumExp * alpha + beta;
+      maxScore = newMax;
+    }
+
+    s = s + 4u;
+  }
+
   loop {
     if (s > au.t) { break; }
     let kvBase = s * au.kd + kvOff;
@@ -817,6 +964,23 @@ fn gdn_recurrence(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocati
   var eraseVal: f32 = 0.0;
   var kk: u32 = 0u;
   loop {
+    if (kk + 4u > hd) { break; }
+    let a0 = sBase + kk * hd + d;
+    let a1 = a0 + hd;
+    let a2 = a1 + hd;
+    let a3 = a2 + hd;
+    let sd0 = select(state[a0] * wg_decay[kk], 0.0, gu.isDocStart != 0u);
+    let sd1 = select(state[a1] * wg_decay[kk + 1u], 0.0, gu.isDocStart != 0u);
+    let sd2 = select(state[a2] * wg_decay[kk + 2u], 0.0, gu.isDocStart != 0u);
+    let sd3 = select(state[a3] * wg_decay[kk + 3u], 0.0, gu.isDocStart != 0u);
+    state[a0] = sd0;
+    state[a1] = sd1;
+    state[a2] = sd2;
+    state[a3] = sd3;
+    eraseVal = eraseVal + wg_bk[kk] * sd0 + wg_bk[kk + 1u] * sd1 + wg_bk[kk + 2u] * sd2 + wg_bk[kk + 3u] * sd3;
+    kk = kk + 4u;
+  }
+  loop {
     if (kk >= hd) { break; }
     let sAddr = sBase + kk * hd + d;
     let sDecayed = select(state[sAddr] * wg_decay[kk], 0.0, gu.isDocStart != 0u);
@@ -830,6 +994,23 @@ fn gdn_recurrence(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocati
 
   var oVal: f32 = 0.0;
   kk = 0u;
+  loop {
+    if (kk + 4u > hd) { break; }
+    let a0 = sBase + kk * hd + d;
+    let a1 = a0 + hd;
+    let a2 = a1 + hd;
+    let a3 = a2 + hd;
+    let sn0 = state[a0] + wg_knorm[kk] * delta;
+    let sn1 = state[a1] + wg_knorm[kk + 1u] * delta;
+    let sn2 = state[a2] + wg_knorm[kk + 2u] * delta;
+    let sn3 = state[a3] + wg_knorm[kk + 3u] * delta;
+    state[a0] = sn0;
+    state[a1] = sn1;
+    state[a2] = sn2;
+    state[a3] = sn3;
+    oVal = oVal + wg_qnorm[kk] * sn0 + wg_qnorm[kk + 1u] * sn1 + wg_qnorm[kk + 2u] * sn2 + wg_qnorm[kk + 3u] * sn3;
+    kk = kk + 4u;
+  }
   loop {
     if (kk >= hd) { break; }
     let sAddr = sBase + kk * hd + d;
@@ -1094,6 +1275,7 @@ struct ResUniforms {
 @group(0) @binding(6) var<uniform> bsu: KlmBatchStepUniforms;
 
 var<workgroup> wg_sum: array<f32, 256>;
+var<workgroup> wg_sum4: array<vec4<f32>, 256>;
 var<workgroup> wg_logits: array<f32, 32>;
 var<workgroup> wg_weights: array<f32, 32>;
 
@@ -1149,6 +1331,46 @@ fn attn_res_mix_batch(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invo
   let inOff = b * H;
 
   var s: u32 = 0u;
+  loop {
+    if (s + 4u > nSrc) { break; }
+    let sOff0 = bSrcOff + s * H;
+    let sOff1 = sOff0 + H;
+    let sOff2 = sOff1 + H;
+    let sOff3 = sOff2 + H;
+    var dv = vec4<f32>(0.0);
+    var d = tid;
+    loop {
+      if (d >= H) { break; }
+      let qv = queries[qOff + d];
+      dv.x = dv.x + srcNormed[sOff0 + d] * qv;
+      dv.y = dv.y + srcNormed[sOff1 + d] * qv;
+      dv.z = dv.z + srcNormed[sOff2 + d] * qv;
+      dv.w = dv.w + srcNormed[sOff3 + d] * qv;
+      d = d + 256u;
+    }
+    wg_sum4[tid] = dv;
+    workgroupBarrier();
+
+    var stride = 128u;
+    loop {
+      if (stride == 0u) { break; }
+      if (tid < stride) {
+        wg_sum4[tid] = wg_sum4[tid] + wg_sum4[tid + stride];
+      }
+      workgroupBarrier();
+      stride = stride >> 1u;
+    }
+    if (tid == 0u) {
+      let sums = wg_sum4[0];
+      wg_logits[s] = sums.x;
+      wg_logits[s + 1u] = sums.y;
+      wg_logits[s + 2u] = sums.z;
+      wg_logits[s + 3u] = sums.w;
+    }
+    workgroupBarrier();
+    s = s + 4u;
+  }
+
   loop {
     if (s >= nSrc) { break; }
     let sOff = bSrcOff + s * H;
@@ -1261,6 +1483,15 @@ fn attn_res_mix_batch(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invo
     if (d >= H) { break; }
     var acc: f32 = 0.0;
     var i: u32 = 0u;
+    loop {
+      if (i + 4u > nSrc) { break; }
+      acc = acc
+        + wg_weights[i] * srcValues[bSrcOff + i * H + d]
+        + wg_weights[i + 1u] * srcValues[bSrcOff + (i + 1u) * H + d]
+        + wg_weights[i + 2u] * srcValues[bSrcOff + (i + 2u) * H + d]
+        + wg_weights[i + 3u] * srcValues[bSrcOff + (i + 3u) * H + d];
+      i = i + 4u;
+    }
     loop {
       if (i >= nSrc) { break; }
       acc = acc + wg_weights[i] * srcValues[bSrcOff + i * H + d];
@@ -1426,6 +1657,7 @@ const WGSL_KLM_ATTN_STEP_BATCH = WGSL_KLM_BATCH_HDR + /* wgsl */ `
 @group(0) @binding(4) var<storage, read_write> attnOut: array<f32>;
 
 var<workgroup> dot_wg: array<f32, 64>;
+var<workgroup> dot4_wg: array<vec4<f32>, 64>;
 
 @compute @workgroup_size(64)
 fn klm_attention_step_batch(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
@@ -1448,6 +1680,77 @@ fn klm_attention_step_batch(@builtin(workgroup_id) wid: vec3<u32>, @builtin(loca
   var acc: f32 = 0.0;
 
   var s = docStart;
+  loop {
+    if (s + 3u > slotT) { break; }
+    let b0 = kvSlotOff + s * bsu.kd + kvOff + j;
+    let b1 = b0 + bsu.kd;
+    let b2 = b1 + bsu.kd;
+    let b3 = b2 + bsu.kd;
+    dot4_wg[j] = vec4<f32>(
+      qVal * kCache[b0],
+      qVal * kCache[b1],
+      qVal * kCache[b2],
+      qVal * kCache[b3]
+    );
+    workgroupBarrier();
+
+    var stride = 32u;
+    loop {
+      if (stride == 0u) { break; }
+      if (j < stride) {
+        dot4_wg[j] = dot4_wg[j] + dot4_wg[j + stride];
+      }
+      workgroupBarrier();
+      stride = stride >> 1u;
+    }
+
+    let scores = dot4_wg[0] * bsu.attnScale;
+    let v0 = vCache[b0];
+    let v1 = vCache[b1];
+    let v2 = vCache[b2];
+    let v3 = vCache[b3];
+    workgroupBarrier();
+
+    if (s == docStart) {
+      maxScore = scores.x;
+      sumExp = 1.0;
+      acc = v0;
+    } else {
+      let newMax = max(maxScore, scores.x);
+      let alpha = exp(maxScore - newMax);
+      let beta = exp(scores.x - newMax);
+      acc = acc * alpha + beta * v0;
+      sumExp = sumExp * alpha + beta;
+      maxScore = newMax;
+    }
+    {
+      let newMax = max(maxScore, scores.y);
+      let alpha = exp(maxScore - newMax);
+      let beta = exp(scores.y - newMax);
+      acc = acc * alpha + beta * v1;
+      sumExp = sumExp * alpha + beta;
+      maxScore = newMax;
+    }
+    {
+      let newMax = max(maxScore, scores.z);
+      let alpha = exp(maxScore - newMax);
+      let beta = exp(scores.z - newMax);
+      acc = acc * alpha + beta * v2;
+      sumExp = sumExp * alpha + beta;
+      maxScore = newMax;
+    }
+    {
+      let newMax = max(maxScore, scores.w);
+      let alpha = exp(maxScore - newMax);
+      let beta = exp(scores.w - newMax);
+      acc = acc * alpha + beta * v3;
+      sumExp = sumExp * alpha + beta;
+      maxScore = newMax;
+    }
+
+    s = s + 4u;
+  }
+
   loop {
     if (s > slotT) { break; }
     let kvBase = kvSlotOff + s * bsu.kd + kvOff;
@@ -1617,6 +1920,23 @@ fn gdn_recurrence_batch(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_in
   var eraseVal: f32 = 0.0;
   var kk: u32 = 0u;
   loop {
+    if (kk + 4u > hd) { break; }
+    let a0 = sBase + kk * hd + d;
+    let a1 = a0 + hd;
+    let a2 = a1 + hd;
+    let a3 = a2 + hd;
+    let sd0 = select(state[a0] * wg_decay[kk], 0.0, isDocStart != 0u);
+    let sd1 = select(state[a1] * wg_decay[kk + 1u], 0.0, isDocStart != 0u);
+    let sd2 = select(state[a2] * wg_decay[kk + 2u], 0.0, isDocStart != 0u);
+    let sd3 = select(state[a3] * wg_decay[kk + 3u], 0.0, isDocStart != 0u);
+    state[a0] = sd0;
+    state[a1] = sd1;
+    state[a2] = sd2;
+    state[a3] = sd3;
+    eraseVal = eraseVal + wg_bk[kk] * sd0 + wg_bk[kk + 1u] * sd1 + wg_bk[kk + 2u] * sd2 + wg_bk[kk + 3u] * sd3;
+    kk = kk + 4u;
+  }
+  loop {
     if (kk >= hd) { break; }
     let sAddr = sBase + kk * hd + d;
     let sDecayed = select(state[sAddr] * wg_decay[kk], 0.0, isDocStart != 0u);
@@ -1630,6 +1950,23 @@ fn gdn_recurrence_batch(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_in
 
   var oVal: f32 = 0.0;
   kk = 0u;
+  loop {
+    if (kk + 4u > hd) { break; }
+    let a0 = sBase + kk * hd + d;
+    let a1 = a0 + hd;
+    let a2 = a1 + hd;
+    let a3 = a2 + hd;
+    let sn0 = state[a0] + wg_knorm[kk] * delta;
+    let sn1 = state[a1] + wg_knorm[kk + 1u] * delta;
+    let sn2 = state[a2] + wg_knorm[kk + 2u] * delta;
+    let sn3 = state[a3] + wg_knorm[kk + 3u] * delta;
+    state[a0] = sn0;
+    state[a1] = sn1;
+    state[a2] = sn2;
+    state[a3] = sn3;
+    oVal = oVal + wg_qnorm[kk] * sn0 + wg_qnorm[kk + 1u] * sn1 + wg_qnorm[kk + 2u] * sn2 + wg_qnorm[kk + 3u] * sn3;
+    kk = kk + 4u;
+  }
   loop {
     if (kk >= hd) { break; }
     let sAddr = sBase + kk * hd + d;
@@ -1687,27 +2024,19 @@ interface KlmGpuAttentionBlock {
   isAttention: true;
   mixerNorm: GPUBuffer;
   ffnNorm: GPUBuffer;
-  qProj: GPUBuffer;
-  kProj: GPUBuffer;
-  vProj: GPUBuffer;
-  gateProj: GPUBuffer;
+  qkvGateProj: GPUBuffer;
   oProj: GPUBuffer;
   qNorm: GPUBuffer;
   kNorm: GPUBuffer;
   valueMix: GPUBuffer;
-  ffnGate: GPUBuffer;
-  ffnUp: GPUBuffer;
+  ffnGateUp: GPUBuffer;
   ffnDown: GPUBuffer;
   kCache: GPUBuffer;
   vCache: GPUBuffer;
-  uAttnStep: GPUBuffer;
   isFirstAttn: boolean;
   bgResMixMixer: GPUBindGroup;
   bgMixerNorm: GPUBindGroup;
-  bgQ: GPUBindGroup;
-  bgK: GPUBindGroup;
-  bgV: GPUBindGroup;
-  bgGate: GPUBindGroup;
+  bgQkvGate: GPUBindGroup;
   bgAttnPrepQ: GPUBindGroup;
   bgAttnPrepKv: GPUBindGroup;
   bgAttnStep: GPUBindGroup;
@@ -1715,8 +2044,7 @@ interface KlmGpuAttentionBlock {
   bgOProj: GPUBindGroup;
   bgResMixFfn: GPUBindGroup;
   bgFfnNorm: GPUBindGroup;
-  bgFfnGate: GPUBindGroup;
-  bgFfnUp: GPUBindGroup;
+  bgFfnGateUp: GPUBindGroup;
   bgFfnSwiglu: GPUBindGroup;
   bgFfnDown: GPUBindGroup;
   bgBlockSum: GPUBindGroup;
@@ -1727,14 +2055,8 @@ interface KlmGpuGdnBlock {
   isAttention: false;
   mixerNorm: GPUBuffer;
   ffnNorm: GPUBuffer;
-  qProj: GPUBuffer;
-  kProj: GPUBuffer;
-  vProj: GPUBuffer;
-  bProj: GPUBuffer;
-  wProj: GPUBuffer;
-  f0Proj: GPUBuffer;
+  gdnInProj: GPUBuffer;
   f1Proj: GPUBuffer;
-  g0Proj: GPUBuffer;
   g1Proj: GPUBuffer;
   g1Bias: GPUBuffer;
   qConvW: GPUBuffer;
@@ -1744,8 +2066,7 @@ interface KlmGpuGdnBlock {
   dtBias: GPUBuffer;
   oNorm: GPUBuffer;
   oProj: GPUBuffer;
-  ffnGate: GPUBuffer;
-  ffnUp: GPUBuffer;
+  ffnGateUp: GPUBuffer;
   ffnDown: GPUBuffer;
   gdnState: GPUBuffer;
   winQ: GPUBuffer;
@@ -1753,14 +2074,8 @@ interface KlmGpuGdnBlock {
   winV: GPUBuffer;
   bgResMixMixer: GPUBindGroup;
   bgMixerNorm: GPUBindGroup;
-  bgQ: GPUBindGroup;
-  bgK: GPUBindGroup;
-  bgV: GPUBindGroup;
-  bgB: GPUBindGroup;
-  bgW: GPUBindGroup;
-  bgF0: GPUBindGroup;
+  bgGdnIn: GPUBindGroup;
   bgF1: GPUBindGroup;
-  bgG0: GPUBindGroup;
   bgG1: GPUBindGroup;
   bgConvQ: GPUBindGroup;
   bgConvK: GPUBindGroup;
@@ -1771,8 +2086,7 @@ interface KlmGpuGdnBlock {
   bgOProj: GPUBindGroup;
   bgResMixFfn: GPUBindGroup;
   bgFfnNorm: GPUBindGroup;
-  bgFfnGate: GPUBindGroup;
-  bgFfnUp: GPUBindGroup;
+  bgFfnGateUp: GPUBindGroup;
   bgFfnSwiglu: GPUBindGroup;
   bgFfnDown: GPUBindGroup;
   bgBlockSum: GPUBindGroup;
@@ -1837,31 +2151,21 @@ export class KlmWebGpuEngine implements InferenceEngine {
   private mixerOutBuf: GPUBuffer | null = null;
   private blockSumBuf: GPUBuffer | null = null;
 
-  private qAttnBuf: GPUBuffer | null = null;
-  private kAttnBuf: GPUBuffer | null = null;
-  private vAttnBuf: GPUBuffer | null = null;
+  private attnProjOutBuf: GPUBuffer | null = null;
   private vFirstBuf: GPUBuffer | null = null;
   private qVecBuf: GPUBuffer | null = null;
   private attnOutBuf: GPUBuffer | null = null;
-  private attnGateBuf: GPUBuffer | null = null;
 
-  private gdnQBuf: GPUBuffer | null = null;
-  private gdnKBuf: GPUBuffer | null = null;
-  private gdnVBuf: GPUBuffer | null = null;
+  private gdnInOutBuf: GPUBuffer | null = null;
   private gdnQConvBuf: GPUBuffer | null = null;
   private gdnKConvBuf: GPUBuffer | null = null;
   private gdnVConvBuf: GPUBuffer | null = null;
-  private gdnBBuf: GPUBuffer | null = null;
-  private gdnWBuf: GPUBuffer | null = null;
-  private gdnF0Buf: GPUBuffer | null = null;
   private gdnFBuf: GPUBuffer | null = null;
   private gdnGBuf: GPUBuffer | null = null;
-  private gdnG0Buf: GPUBuffer | null = null;
   private gdnGateBuf: GPUBuffer | null = null;
   private gdnOBuf: GPUBuffer | null = null;
 
-  private ffnGateBuf: GPUBuffer | null = null;
-  private ffnUpBuf: GPUBuffer | null = null;
+  private ffnGateUpBuf: GPUBuffer | null = null;
   private ffnActBuf: GPUBuffer | null = null;
   private ffnDownBuf: GPUBuffer | null = null;
 
@@ -1874,7 +2178,17 @@ export class KlmWebGpuEngine implements InferenceEngine {
   private suppressCount = 0;
 
   private gdnStepUniformBuf: GPUBuffer | null = null;
+  private attnStepFirstUniformBuf: GPUBuffer | null = null;
+  private attnStepOtherUniformBuf: GPUBuffer | null = null;
   private paramUniforms: GPUBuffer[] = [];
+
+  private gdnStepAb = new ArrayBuffer(32);
+  private gdnStepU32 = new Uint32Array(this.gdnStepAb);
+  private gdnStepF32 = new Float32Array(this.gdnStepAb);
+  private attnStepAb = new ArrayBuffer(64);
+  private attnStepU32 = new Uint32Array(this.attnStepAb);
+  private attnStepF32 = new Float32Array(this.attnStepAb);
+  private ngramHostScratch = new Float32Array(0);
 
   private bgResAddEmbed: GPUBindGroup | null = null;
   private bgResAddNgram: GPUBindGroup | null = null;
@@ -1888,7 +2202,7 @@ export class KlmWebGpuEngine implements InferenceEngine {
   // Single-stream Pipelines
   private pRmsnorm!: GPUComputePipeline;
   private pMatvec!: GPUComputePipeline;
-  private pSwigluSep!: GPUComputePipeline;
+  private pSwigluPacked!: GPUComputePipeline;
   private pAddTwo!: GPUComputePipeline;
   private pMulSigmoidGate!: GPUComputePipeline;
   private pSuppressLogits!: GPUComputePipeline;
@@ -1962,6 +2276,26 @@ export class KlmWebGpuEngine implements InferenceEngine {
     return buf;
   }
 
+  private createConcatBufferFromF32(arrays: Float32Array[], usage: GPUBufferUsageFlags): GPUBuffer {
+    if (!this.device) throw new Error('No GPUDevice');
+    let totalFloats = 0;
+    for (const a of arrays) totalFloats += a.length;
+    const alignedSize = Math.max(4, (totalFloats * 4 + 3) & ~3);
+    const buf = this.device.createBuffer({
+      size: alignedSize,
+      usage: usage | GPUBufferUsage.COPY_DST,
+      mappedAtCreation: true,
+    });
+    const dst = new Float32Array(buf.getMappedRange());
+    let off = 0;
+    for (const a of arrays) {
+      dst.set(a, off);
+      off += a.length;
+    }
+    buf.unmap();
+    return buf;
+  }
+
   private createBufferFromU32(data: Uint32Array, usage: GPUBufferUsageFlags): GPUBuffer {
     if (!this.device) throw new Error('No GPUDevice');
     const alignedSize = Math.max(4, (data.byteLength + 3) & ~3);
@@ -2027,9 +2361,9 @@ export class KlmWebGpuEngine implements InferenceEngine {
       layout: 'auto',
       compute: { module: mMatvec, entryPoint: 'matvec' },
     });
-    this.pSwigluSep = await dev.createComputePipelineAsync({
+    this.pSwigluPacked = await dev.createComputePipelineAsync({
       layout: 'auto',
-      compute: { module: mCommon, entryPoint: 'swiglu_sep' },
+      compute: { module: mCommon, entryPoint: 'swiglu_packed' },
     });
     this.pAddTwo = await dev.createComputePipelineAsync({
       layout: 'auto',
@@ -2278,31 +2612,21 @@ export class KlmWebGpuEngine implements InferenceEngine {
       this.mixerOutBuf = this.createEmptyBuffer(H * 4, S);
       this.blockSumBuf = this.createEmptyBuffer(H * 4, S);
 
-      this.qAttnBuf = this.createEmptyBuffer(qd * 4, S);
-      this.kAttnBuf = this.createEmptyBuffer(kd * 4, S);
-      this.vAttnBuf = this.createEmptyBuffer(kd * 4, S);
+      this.attnProjOutBuf = this.createEmptyBuffer((qd + 2 * kd + H) * 4, S);
       this.vFirstBuf = this.createEmptyBuffer(kd * 4, S);
       this.qVecBuf = this.createEmptyBuffer(qd * 4, S);
       this.attnOutBuf = this.createEmptyBuffer(qd * 4, S);
-      this.attnGateBuf = this.createEmptyBuffer(H * 4, S);
 
-      this.gdnQBuf = this.createEmptyBuffer(inner * 4, S);
-      this.gdnKBuf = this.createEmptyBuffer(inner * 4, S);
-      this.gdnVBuf = this.createEmptyBuffer(inner * 4, S);
+      this.gdnInOutBuf = this.createEmptyBuffer((5 * inner + 2 * cfg.gdnHeadDim) * 4, S);
       this.gdnQConvBuf = this.createEmptyBuffer(inner * 4, S);
       this.gdnKConvBuf = this.createEmptyBuffer(inner * 4, S);
       this.gdnVConvBuf = this.createEmptyBuffer(inner * 4, S);
-      this.gdnBBuf = this.createEmptyBuffer(inner * 4, S);
-      this.gdnWBuf = this.createEmptyBuffer(inner * 4, S);
-      this.gdnF0Buf = this.createEmptyBuffer(cfg.gdnHeadDim * 4, S);
       this.gdnFBuf = this.createEmptyBuffer(inner * 4, S);
       this.gdnGBuf = this.createEmptyBuffer(inner * 4, S);
-      this.gdnG0Buf = this.createEmptyBuffer(cfg.gdnHeadDim * 4, S);
       this.gdnGateBuf = this.createEmptyBuffer(inner * 4, S);
       this.gdnOBuf = this.createEmptyBuffer(inner * 4, S);
 
-      this.ffnGateBuf = this.createEmptyBuffer(inter * 4, S);
-      this.ffnUpBuf = this.createEmptyBuffer(inter * 4, S);
+      this.ffnGateUpBuf = this.createEmptyBuffer(2 * inter * 4, S);
       this.ffnActBuf = this.createEmptyBuffer(inter * 4, S);
       this.ffnDownBuf = this.createEmptyBuffer(H * 4, S);
 
@@ -2320,6 +2644,8 @@ export class KlmWebGpuEngine implements InferenceEngine {
       );
 
       this.gdnStepUniformBuf = this.createEmptyBuffer(32, GPUBufferUsage.UNIFORM | CD);
+      this.attnStepFirstUniformBuf = this.createEmptyBuffer(64, GPUBufferUsage.UNIFORM | CD);
+      this.attnStepOtherUniformBuf = this.createEmptyBuffer(64, GPUBufferUsage.UNIFORM | CD);
 
       const dev = this.device!;
       const makeUniform = (
@@ -2354,14 +2680,23 @@ export class KlmWebGpuEngine implements InferenceEngine {
         return buf;
       };
 
-      const makeMatvec = (rows: number, cols: number, mat: GPUBuffer, vec: GPUBuffer, dst: GPUBuffer) =>
+      const toRes = (r: GPUBuffer | GPUBufferBinding): GPUBufferBinding =>
+        'buffer' in r ? r : { buffer: r };
+
+      const makeMatvec = (
+        rows: number,
+        cols: number,
+        mat: GPUBuffer | GPUBufferBinding,
+        vec: GPUBuffer | GPUBufferBinding,
+        dst: GPUBuffer | GPUBufferBinding
+      ) =>
         dev.createBindGroup({
           layout: this.pMatvec.getBindGroupLayout(0),
           entries: [
             { binding: 0, resource: { buffer: makeUniform(rows, cols, 0, 0) } },
-            { binding: 1, resource: { buffer: mat } },
-            { binding: 2, resource: { buffer: vec } },
-            { binding: 3, resource: { buffer: dst } },
+            { binding: 1, resource: toRes(mat) },
+            { binding: 2, resource: toRes(vec) },
+            { binding: 3, resource: toRes(dst) },
           ],
         });
 
@@ -2442,6 +2777,51 @@ export class KlmWebGpuEngine implements InferenceEngine {
       this.blocks = [];
       let seenFirstAttn = false;
 
+      const attnQSlice: GPUBufferBinding = { buffer: this.attnProjOutBuf, offset: 0, size: qd * 4 };
+      const attnKSlice: GPUBufferBinding = { buffer: this.attnProjOutBuf, offset: qd * 4, size: kd * 4 };
+      const attnVSlice: GPUBufferBinding = {
+        buffer: this.attnProjOutBuf,
+        offset: (qd + kd) * 4,
+        size: kd * 4,
+      };
+      const attnGateSlice: GPUBufferBinding = {
+        buffer: this.attnProjOutBuf,
+        offset: (qd + 2 * kd) * 4,
+        size: H * 4,
+      };
+
+      const gdnQSlice: GPUBufferBinding = { buffer: this.gdnInOutBuf, offset: 0, size: inner * 4 };
+      const gdnKSlice: GPUBufferBinding = {
+        buffer: this.gdnInOutBuf,
+        offset: inner * 4,
+        size: inner * 4,
+      };
+      const gdnVSlice: GPUBufferBinding = {
+        buffer: this.gdnInOutBuf,
+        offset: 2 * inner * 4,
+        size: inner * 4,
+      };
+      const gdnBSlice: GPUBufferBinding = {
+        buffer: this.gdnInOutBuf,
+        offset: 3 * inner * 4,
+        size: inner * 4,
+      };
+      const gdnWSlice: GPUBufferBinding = {
+        buffer: this.gdnInOutBuf,
+        offset: 4 * inner * 4,
+        size: inner * 4,
+      };
+      const gdnF0Slice: GPUBufferBinding = {
+        buffer: this.gdnInOutBuf,
+        offset: 5 * inner * 4,
+        size: cfg.gdnHeadDim * 4,
+      };
+      const gdnG0Slice: GPUBufferBinding = {
+        buffer: this.gdnInOutBuf,
+        offset: (5 * inner + cfg.gdnHeadDim) * 4,
+        size: cfg.gdnHeadDim * 4,
+      };
+
       for (let i = 0; i < cfg.numHiddenLayers; i++) {
         if (signal?.aborted) throw new Error('Model loading aborted');
         const p = `model.blocks.${i}`;
@@ -2453,8 +2833,13 @@ export class KlmWebGpuEngine implements InferenceEngine {
           S
         );
         const ffnNorm = this.createBufferFromF32(await sf.readFloat32(`${p}.ffn_norm.weight`), S);
-        const ffnGate = this.createBufferFromF32(await sf.readFloat32(`${p}.ffn.gate.weight`), S);
-        const ffnUp = this.createBufferFromF32(await sf.readFloat32(`${p}.ffn.up.weight`), S);
+        const ffnGateUp = this.createConcatBufferFromF32(
+          [
+            await sf.readFloat32(`${p}.ffn.gate.weight`),
+            await sf.readFloat32(`${p}.ffn.up.weight`),
+          ],
+          S
+        );
         const ffnDown = this.createBufferFromF32(await sf.readFloat32(`${p}.ffn.down.weight`), S);
 
         const bgResMixMixer = makeResMixBg(nSrcAtLayer, 2 * i, null);
@@ -2477,14 +2862,12 @@ export class KlmWebGpuEngine implements InferenceEngine {
             { binding: 3, resource: { buffer: this.normBuf } },
           ],
         });
-        const bgFfnGate = makeMatvec(inter, H, ffnGate, this.normBuf, this.ffnGateBuf);
-        const bgFfnUp = makeMatvec(inter, H, ffnUp, this.normBuf, this.ffnUpBuf);
+        const bgFfnGateUp = makeMatvec(2 * inter, H, ffnGateUp, this.normBuf, this.ffnGateUpBuf);
         const bgFfnSwiglu = dev.createBindGroup({
-          layout: this.pSwigluSep.getBindGroupLayout(0),
+          layout: this.pSwigluPacked.getBindGroupLayout(0),
           entries: [
             { binding: 0, resource: { buffer: uSwiglu } },
-            { binding: 1, resource: { buffer: this.ffnGateBuf } },
-            { binding: 2, resource: { buffer: this.ffnUpBuf } },
+            { binding: 1, resource: { buffer: this.ffnGateUpBuf } },
             { binding: 3, resource: { buffer: this.ffnActBuf } },
           ],
         });
@@ -2503,20 +2886,13 @@ export class KlmWebGpuEngine implements InferenceEngine {
         if (isAttn) {
           const isFirstAttn = !seenFirstAttn;
           seenFirstAttn = true;
-          const qProj = this.createBufferFromF32(
-            await sf.readFloat32(`${p}.mixer.q_proj.weight`),
-            S
-          );
-          const kProj = this.createBufferFromF32(
-            await sf.readFloat32(`${p}.mixer.k_proj.weight`),
-            S
-          );
-          const vProj = this.createBufferFromF32(
-            await sf.readFloat32(`${p}.mixer.v_proj.weight`),
-            S
-          );
-          const gateProj = this.createBufferFromF32(
-            await sf.readFloat32(`${p}.mixer.gate_proj.weight`),
+          const qkvGateProj = this.createConcatBufferFromF32(
+            [
+              await sf.readFloat32(`${p}.mixer.q_proj.weight`),
+              await sf.readFloat32(`${p}.mixer.k_proj.weight`),
+              await sf.readFloat32(`${p}.mixer.v_proj.weight`),
+              await sf.readFloat32(`${p}.mixer.gate_proj.weight`),
+            ],
             S
           );
           const oProj = this.createBufferFromF32(
@@ -2537,38 +2913,38 @@ export class KlmWebGpuEngine implements InferenceEngine {
           );
           const kCache = this.createEmptyBuffer(kvCacheBytes, S | CS | CD);
           const vCache = this.createEmptyBuffer(kvCacheBytes, S | CS | CD);
-          const uAttnStep = this.createEmptyBuffer(64, GPUBufferUsage.UNIFORM | CD);
+          const uAttnStep = isFirstAttn
+            ? this.attnStepFirstUniformBuf!
+            : this.attnStepOtherUniformBuf!;
 
           this.blocks.push({
             isAttention: true,
             mixerNorm,
             ffnNorm,
-            qProj,
-            kProj,
-            vProj,
-            gateProj,
+            qkvGateProj,
             oProj,
             qNorm,
             kNorm,
             valueMix,
-            ffnGate,
-            ffnUp,
+            ffnGateUp,
             ffnDown,
             kCache,
             vCache,
-            uAttnStep,
             isFirstAttn,
             bgResMixMixer,
             bgMixerNorm,
-            bgQ: makeMatvec(qd, H, qProj, this.normBuf, this.qAttnBuf),
-            bgK: makeMatvec(kd, H, kProj, this.normBuf, this.kAttnBuf),
-            bgV: makeMatvec(kd, H, vProj, this.normBuf, this.vAttnBuf),
-            bgGate: makeMatvec(H, H, gateProj, this.normBuf, this.attnGateBuf),
+            bgQkvGate: makeMatvec(
+              qd + 2 * kd + H,
+              H,
+              qkvGateProj,
+              this.normBuf,
+              this.attnProjOutBuf
+            ),
             bgAttnPrepQ: dev.createBindGroup({
               layout: this.pAttnPrepQ.getBindGroupLayout(0),
               entries: [
                 { binding: 0, resource: { buffer: uAttnStep } },
-                { binding: 1, resource: { buffer: this.qAttnBuf } },
+                { binding: 1, resource: attnQSlice },
                 { binding: 4, resource: { buffer: qNorm } },
                 { binding: 8, resource: { buffer: this.qVecBuf } },
               ],
@@ -2577,8 +2953,8 @@ export class KlmWebGpuEngine implements InferenceEngine {
               layout: this.pAttnPrepKv.getBindGroupLayout(0),
               entries: [
                 { binding: 0, resource: { buffer: uAttnStep } },
-                { binding: 2, resource: { buffer: this.kAttnBuf } },
-                { binding: 3, resource: { buffer: this.vAttnBuf } },
+                { binding: 2, resource: attnKSlice },
+                { binding: 3, resource: attnVSlice },
                 { binding: 5, resource: { buffer: kNorm } },
                 { binding: 6, resource: { buffer: valueMix } },
                 { binding: 7, resource: { buffer: this.vFirstBuf } },
@@ -2600,52 +2976,35 @@ export class KlmWebGpuEngine implements InferenceEngine {
               layout: this.pMulSigmoidGate.getBindGroupLayout(0),
               entries: [
                 { binding: 0, resource: { buffer: uGateAttn } },
-                { binding: 1, resource: { buffer: this.attnGateBuf } },
-                { binding: 2, resource: { buffer: this.attnGateBuf } },
+                { binding: 1, resource: attnGateSlice },
+                { binding: 2, resource: attnGateSlice },
                 { binding: 3, resource: { buffer: this.attnOutBuf } },
               ],
             }),
             bgOProj: makeMatvec(H, H, oProj, this.attnOutBuf, this.mixerOutBuf),
             bgResMixFfn,
             bgFfnNorm,
-            bgFfnGate,
-            bgFfnUp,
+            bgFfnGateUp,
             bgFfnSwiglu,
             bgFfnDown,
             bgBlockSum,
             bgResAddBlock,
           });
         } else {
-          const qProj = this.createBufferFromF32(
-            await sf.readFloat32(`${p}.mixer.q_proj.weight`),
-            S
-          );
-          const kProj = this.createBufferFromF32(
-            await sf.readFloat32(`${p}.mixer.k_proj.weight`),
-            S
-          );
-          const vProj = this.createBufferFromF32(
-            await sf.readFloat32(`${p}.mixer.v_proj.weight`),
-            S
-          );
-          const bProj = this.createBufferFromF32(
-            await sf.readFloat32(`${p}.mixer.b_proj.weight`),
-            S
-          );
-          const wProj = this.createBufferFromF32(
-            await sf.readFloat32(`${p}.mixer.w_proj.weight`),
-            S
-          );
-          const f0Proj = this.createBufferFromF32(
-            await sf.readFloat32(`${p}.mixer.f_proj.0.weight`),
+          const gdnInProj = this.createConcatBufferFromF32(
+            [
+              await sf.readFloat32(`${p}.mixer.q_proj.weight`),
+              await sf.readFloat32(`${p}.mixer.k_proj.weight`),
+              await sf.readFloat32(`${p}.mixer.v_proj.weight`),
+              await sf.readFloat32(`${p}.mixer.b_proj.weight`),
+              await sf.readFloat32(`${p}.mixer.w_proj.weight`),
+              await sf.readFloat32(`${p}.mixer.f_proj.0.weight`),
+              await sf.readFloat32(`${p}.mixer.g_proj.0.weight`),
+            ],
             S
           );
           const f1Proj = this.createBufferFromF32(
             await sf.readFloat32(`${p}.mixer.f_proj.1.weight`),
-            S
-          );
-          const g0Proj = this.createBufferFromF32(
-            await sf.readFloat32(`${p}.mixer.g_proj.0.weight`),
             S
           );
           const g1Proj = this.createBufferFromF32(
@@ -2684,7 +3043,7 @@ export class KlmWebGpuEngine implements InferenceEngine {
           const winV = this.createEmptyBuffer(gdnWinBytes, S | CS | CD);
 
           const makeConvBg = (
-            projBuf: GPUBuffer,
+            projSlice: GPUBufferBinding,
             weightBuf: GPUBuffer,
             winBuf: GPUBuffer,
             outBuf: GPUBuffer
@@ -2693,7 +3052,7 @@ export class KlmWebGpuEngine implements InferenceEngine {
               layout: this.pShortConv.getBindGroupLayout(0),
               entries: [
                 { binding: 0, resource: { buffer: this.gdnStepUniformBuf! } },
-                { binding: 1, resource: { buffer: projBuf } },
+                { binding: 1, resource: projSlice },
                 { binding: 2, resource: { buffer: weightBuf } },
                 { binding: 3, resource: { buffer: winBuf } },
                 { binding: 4, resource: { buffer: outBuf } },
@@ -2704,14 +3063,8 @@ export class KlmWebGpuEngine implements InferenceEngine {
             isAttention: false,
             mixerNorm,
             ffnNorm,
-            qProj,
-            kProj,
-            vProj,
-            bProj,
-            wProj,
-            f0Proj,
+            gdnInProj,
             f1Proj,
-            g0Proj,
             g1Proj,
             g1Bias,
             qConvW,
@@ -2721,8 +3074,7 @@ export class KlmWebGpuEngine implements InferenceEngine {
             dtBias,
             oNorm,
             oProj,
-            ffnGate,
-            ffnUp,
+            ffnGateUp,
             ffnDown,
             gdnState,
             winQ,
@@ -2730,18 +3082,18 @@ export class KlmWebGpuEngine implements InferenceEngine {
             winV,
             bgResMixMixer,
             bgMixerNorm,
-            bgQ: makeMatvec(inner, H, qProj, this.normBuf, this.gdnQBuf),
-            bgK: makeMatvec(inner, H, kProj, this.normBuf, this.gdnKBuf),
-            bgV: makeMatvec(inner, H, vProj, this.normBuf, this.gdnVBuf),
-            bgB: makeMatvec(inner, H, bProj, this.normBuf, this.gdnBBuf),
-            bgW: makeMatvec(inner, H, wProj, this.normBuf, this.gdnWBuf),
-            bgF0: makeMatvec(cfg.gdnHeadDim, H, f0Proj, this.normBuf, this.gdnF0Buf),
-            bgF1: makeMatvec(inner, cfg.gdnHeadDim, f1Proj, this.gdnF0Buf, this.gdnFBuf),
-            bgG0: makeMatvec(cfg.gdnHeadDim, H, g0Proj, this.normBuf, this.gdnG0Buf),
-            bgG1: makeMatvec(inner, cfg.gdnHeadDim, g1Proj, this.gdnG0Buf, this.gdnGateBuf),
-            bgConvQ: makeConvBg(this.gdnQBuf, qConvW, winQ, this.gdnQConvBuf),
-            bgConvK: makeConvBg(this.gdnKBuf, kConvW, winK, this.gdnKConvBuf),
-            bgConvV: makeConvBg(this.gdnVBuf, vConvW, winV, this.gdnVConvBuf),
+            bgGdnIn: makeMatvec(
+              5 * inner + 2 * cfg.gdnHeadDim,
+              H,
+              gdnInProj,
+              this.normBuf,
+              this.gdnInOutBuf
+            ),
+            bgF1: makeMatvec(inner, cfg.gdnHeadDim, f1Proj, gdnF0Slice, this.gdnFBuf),
+            bgG1: makeMatvec(inner, cfg.gdnHeadDim, g1Proj, gdnG0Slice, this.gdnGateBuf),
+            bgConvQ: makeConvBg(gdnQSlice, qConvW, winQ, this.gdnQConvBuf),
+            bgConvK: makeConvBg(gdnKSlice, kConvW, winK, this.gdnKConvBuf),
+            bgConvV: makeConvBg(gdnVSlice, vConvW, winV, this.gdnVConvBuf),
             bgLogDecay: dev.createBindGroup({
               layout: this.pGdnLogDecay.getBindGroupLayout(0),
               entries: [
@@ -2760,8 +3112,8 @@ export class KlmWebGpuEngine implements InferenceEngine {
                 { binding: 2, resource: { buffer: this.gdnKConvBuf } },
                 { binding: 3, resource: { buffer: this.gdnVConvBuf } },
                 { binding: 4, resource: { buffer: this.gdnGBuf } },
-                { binding: 5, resource: { buffer: this.gdnBBuf } },
-                { binding: 6, resource: { buffer: this.gdnWBuf } },
+                { binding: 5, resource: gdnBSlice },
+                { binding: 6, resource: gdnWSlice },
                 { binding: 7, resource: { buffer: gdnState } },
                 { binding: 8, resource: { buffer: this.gdnOBuf } },
               ],
@@ -2779,8 +3131,7 @@ export class KlmWebGpuEngine implements InferenceEngine {
             bgOProj: makeMatvec(H, inner, oProj, this.gdnOBuf, this.mixerOutBuf),
             bgResMixFfn,
             bgFfnNorm,
-            bgFfnGate,
-            bgFfnUp,
+            bgFfnGateUp,
             bgFfnSwiglu,
             bgFfnDown,
             bgBlockSum,
@@ -2835,7 +3186,10 @@ export class KlmWebGpuEngine implements InferenceEngine {
     const dim = cfg.ngramDim;
     const biOff = biRow * dim;
     const triOff = triRow * dim;
-    const out = new Float32Array(cfg.hiddenSize);
+    if (this.ngramHostScratch.length !== cfg.hiddenSize) {
+      this.ngramHostScratch = new Float32Array(cfg.hiddenSize);
+    }
+    const out = this.ngramHostScratch;
     for (let d = 0; d < cfg.hiddenSize; d++) {
       let sum = 0;
       const pOff = d * dim;
@@ -2850,6 +3204,7 @@ export class KlmWebGpuEngine implements InferenceEngine {
   private async ensureKvCacheCapacity(neededLen: number): Promise<void> {
     if (!this.device || neededLen <= this.kvCacheCapacity) return;
     const dev = this.device;
+    const qd = this.cfg.numAttentionHeads * this.cfg.headDim;
     const kd = this.cfg.numKeyValueHeads * this.cfg.headDim;
     const clampedTarget = Math.min(this.cfg.maxPositionEmbeddings, neededLen);
     if (clampedTarget <= this.kvCacheCapacity) return;
@@ -2866,6 +3221,17 @@ export class KlmWebGpuEngine implements InferenceEngine {
 
     const oldBuffers: GPUBuffer[] = [];
     const enc = dev.createCommandEncoder();
+    const attnQSlice: GPUBufferBinding = { buffer: this.attnProjOutBuf!, offset: 0, size: qd * 4 };
+    const attnKSlice: GPUBufferBinding = {
+      buffer: this.attnProjOutBuf!,
+      offset: qd * 4,
+      size: kd * 4,
+    };
+    const attnVSlice: GPUBufferBinding = {
+      buffer: this.attnProjOutBuf!,
+      offset: (qd + kd) * 4,
+      size: kd * 4,
+    };
 
     for (const blk of this.blocks) {
       if (!blk.isAttention) continue;
@@ -2878,11 +3244,14 @@ export class KlmWebGpuEngine implements InferenceEngine {
       oldBuffers.push(blk.kCache, blk.vCache);
       blk.kCache = newK;
       blk.vCache = newV;
+      const uAttnStep = blk.isFirstAttn
+        ? this.attnStepFirstUniformBuf!
+        : this.attnStepOtherUniformBuf!;
       blk.bgAttnPrepQ = dev.createBindGroup({
         layout: this.pAttnPrepQ.getBindGroupLayout(0),
         entries: [
-          { binding: 0, resource: { buffer: blk.uAttnStep } },
-          { binding: 1, resource: { buffer: this.qAttnBuf! } },
+          { binding: 0, resource: { buffer: uAttnStep } },
+          { binding: 1, resource: attnQSlice },
           { binding: 4, resource: { buffer: blk.qNorm } },
           { binding: 8, resource: { buffer: this.qVecBuf! } },
         ],
@@ -2890,9 +3259,9 @@ export class KlmWebGpuEngine implements InferenceEngine {
       blk.bgAttnPrepKv = dev.createBindGroup({
         layout: this.pAttnPrepKv.getBindGroupLayout(0),
         entries: [
-          { binding: 0, resource: { buffer: blk.uAttnStep } },
-          { binding: 2, resource: { buffer: this.kAttnBuf! } },
-          { binding: 3, resource: { buffer: this.vAttnBuf! } },
+          { binding: 0, resource: { buffer: uAttnStep } },
+          { binding: 2, resource: attnKSlice },
+          { binding: 3, resource: attnVSlice },
           { binding: 5, resource: { buffer: blk.kNorm } },
           { binding: 6, resource: { buffer: blk.valueMix } },
           { binding: 7, resource: { buffer: this.vFirstBuf! } },
@@ -2903,7 +3272,7 @@ export class KlmWebGpuEngine implements InferenceEngine {
       blk.bgAttnStep = dev.createBindGroup({
         layout: this.pAttnStep.getBindGroupLayout(0),
         entries: [
-          { binding: 0, resource: { buffer: blk.uAttnStep } },
+          { binding: 0, resource: { buffer: uAttnStep } },
           { binding: 8, resource: { buffer: this.qVecBuf! } },
           { binding: 9, resource: { buffer: newK } },
           { binding: 10, resource: { buffer: newV } },
@@ -2924,9 +3293,8 @@ export class KlmWebGpuEngine implements InferenceEngine {
     const inDocPos = t - docStart;
     const isDocStart = t === 0 || inDocPos === 0 ? 1 : 0;
 
-    const gdnAb = new ArrayBuffer(32);
-    const gu32 = new Uint32Array(gdnAb);
-    const gf32 = new Float32Array(gdnAb);
+    const gu32 = this.gdnStepU32;
+    const gf32 = this.gdnStepF32;
     gu32[0] = inDocPos;
     gu32[1] = isDocStart;
     gu32[2] = cfg.gdnHeads * cfg.gdnHeadDim;
@@ -2935,14 +3303,13 @@ export class KlmWebGpuEngine implements InferenceEngine {
     gf32[5] = cfg.decayFloor;
     gf32[6] = cfg.gdnNormEps;
     gf32[7] = 1.0 / Math.sqrt(cfg.gdnHeadDim);
-    dev.queue.writeBuffer(this.gdnStepUniformBuf!, 0, gdnAb);
+    dev.queue.writeBuffer(this.gdnStepUniformBuf!, 0, this.gdnStepAb);
 
     const yarnFactor = cfg.yarnFactor ?? 1.0;
     const yarnOrigMaxPos = cfg.yarnOriginalMaxPositionEmbeddings ?? 2048;
     const yarnMscale = yarnFactor > 1.0 ? 0.1 * Math.log(yarnFactor) + 1.0 : 1.0;
-    const attnAb = new ArrayBuffer(64);
-    const au32 = new Uint32Array(attnAb);
-    const af32 = new Float32Array(attnAb);
+    const au32 = this.attnStepU32;
+    const af32 = this.attnStepF32;
     au32[0] = t;
     au32[1] = docStart;
     au32[2] = inDocPos;
@@ -2959,26 +3326,22 @@ export class KlmWebGpuEngine implements InferenceEngine {
     af32[14] = yarnOrigMaxPos;
     af32[15] = yarnMscale;
 
-    for (const blk of this.blocks) {
-      if (blk.isAttention) {
-        au32[9] = blk.isFirstAttn ? 1 : 0;
-        dev.queue.writeBuffer(blk.uAttnStep, 0, attnAb);
-      }
-    }
+    au32[9] = 1;
+    dev.queue.writeBuffer(this.attnStepFirstUniformBuf!, 0, this.attnStepAb);
+    au32[9] = 0;
+    dev.queue.writeBuffer(this.attnStepOtherUniformBuf!, 0, this.attnStepAb);
   }
 
-  private encodeOp(
-    enc: GPUCommandEncoder,
+  private dispatchOp(
+    pass: GPUComputePassEncoder,
     pipeline: GPUComputePipeline,
     bg: GPUBindGroup,
     wx: number,
     wy = 1
   ): void {
-    const pass = enc.beginComputePass();
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, bg);
     pass.dispatchWorkgroups(wx, wy);
-    pass.end();
   }
 
   public async stepForward(
@@ -3021,63 +3384,60 @@ export class KlmWebGpuEngine implements InferenceEngine {
     this.writeStepUniforms(t, docStart);
 
     const enc = dev.createCommandEncoder();
-    this.encodeOp(enc, this.pResAdd, this.bgResAddEmbed!, 1);
-    this.encodeOp(enc, this.pResAdd, this.bgResAddNgram!, 1);
+    const pass = enc.beginComputePass();
+    this.dispatchOp(pass, this.pResAdd, this.bgResAddEmbed!, 1);
+    this.dispatchOp(pass, this.pResAdd, this.bgResAddNgram!, 1);
 
     const hWg = Math.ceil(H / 256);
     const innerWg = Math.ceil(inner / 256);
     const interWg = Math.ceil(inter / 256);
+    const hMvWg = Math.ceil(H / 4);
+    const innerMvWg = Math.ceil(inner / 4);
+    const attnQkvGateMvWg = Math.ceil((qd + 2 * kd + H) / 4);
+    const gdnInMvWg = Math.ceil((5 * inner + 2 * cfg.gdnHeadDim) / 4);
+    const ffnGateUpMvWg = Math.ceil((2 * inter) / 4);
 
     for (const blk of this.blocks) {
-      this.encodeOp(enc, this.pResMix, blk.bgResMixMixer, 1);
-      this.encodeOp(enc, this.pRmsnorm, blk.bgMixerNorm, 1);
+      this.dispatchOp(pass, this.pResMix, blk.bgResMixMixer, 1);
+      this.dispatchOp(pass, this.pRmsnorm, blk.bgMixerNorm, 1);
 
       if (blk.isAttention) {
-        this.encodeOp(enc, this.pMatvec, blk.bgQ, qd);
-        this.encodeOp(enc, this.pMatvec, blk.bgK, kd);
-        this.encodeOp(enc, this.pMatvec, blk.bgV, kd);
-        this.encodeOp(enc, this.pMatvec, blk.bgGate, H);
-        this.encodeOp(enc, this.pAttnPrepQ, blk.bgAttnPrepQ, cfg.numAttentionHeads);
-        this.encodeOp(enc, this.pAttnPrepKv, blk.bgAttnPrepKv, cfg.numKeyValueHeads);
-        this.encodeOp(enc, this.pAttnStep, blk.bgAttnStep, cfg.numAttentionHeads);
-        this.encodeOp(enc, this.pMulSigmoidGate, blk.bgAttnGate, hWg);
-        this.encodeOp(enc, this.pMatvec, blk.bgOProj, H);
+        this.dispatchOp(pass, this.pMatvec, blk.bgQkvGate, attnQkvGateMvWg);
+        this.dispatchOp(pass, this.pAttnPrepQ, blk.bgAttnPrepQ, cfg.numAttentionHeads);
+        this.dispatchOp(pass, this.pAttnPrepKv, blk.bgAttnPrepKv, cfg.numKeyValueHeads);
+        this.dispatchOp(pass, this.pAttnStep, blk.bgAttnStep, cfg.numAttentionHeads);
+        this.dispatchOp(pass, this.pMulSigmoidGate, blk.bgAttnGate, hWg);
+        this.dispatchOp(pass, this.pMatvec, blk.bgOProj, hMvWg);
       } else {
-        this.encodeOp(enc, this.pMatvec, blk.bgQ, inner);
-        this.encodeOp(enc, this.pMatvec, blk.bgK, inner);
-        this.encodeOp(enc, this.pMatvec, blk.bgV, inner);
-        this.encodeOp(enc, this.pMatvec, blk.bgB, inner);
-        this.encodeOp(enc, this.pMatvec, blk.bgW, inner);
-        this.encodeOp(enc, this.pMatvec, blk.bgF0, cfg.gdnHeadDim);
-        this.encodeOp(enc, this.pMatvec, blk.bgF1, inner);
-        this.encodeOp(enc, this.pMatvec, blk.bgG0, cfg.gdnHeadDim);
-        this.encodeOp(enc, this.pMatvec, blk.bgG1, inner);
+        this.dispatchOp(pass, this.pMatvec, blk.bgGdnIn, gdnInMvWg);
+        this.dispatchOp(pass, this.pMatvec, blk.bgF1, innerMvWg);
+        this.dispatchOp(pass, this.pMatvec, blk.bgG1, innerMvWg);
 
-        this.encodeOp(enc, this.pShortConv, blk.bgConvQ, innerWg);
-        this.encodeOp(enc, this.pShortConv, blk.bgConvK, innerWg);
-        this.encodeOp(enc, this.pShortConv, blk.bgConvV, innerWg);
-        this.encodeOp(enc, this.pGdnLogDecay, blk.bgLogDecay, innerWg);
-        this.encodeOp(enc, this.pGdnRecurrence, blk.bgRecurrence, cfg.gdnHeads);
-        this.encodeOp(enc, this.pGdnONormGate, blk.bgONormGate, cfg.gdnHeads);
-        this.encodeOp(enc, this.pMatvec, blk.bgOProj, H);
+        this.dispatchOp(pass, this.pShortConv, blk.bgConvQ, innerWg);
+        this.dispatchOp(pass, this.pShortConv, blk.bgConvK, innerWg);
+        this.dispatchOp(pass, this.pShortConv, blk.bgConvV, innerWg);
+        this.dispatchOp(pass, this.pGdnLogDecay, blk.bgLogDecay, innerWg);
+        this.dispatchOp(pass, this.pGdnRecurrence, blk.bgRecurrence, cfg.gdnHeads);
+        this.dispatchOp(pass, this.pGdnONormGate, blk.bgONormGate, cfg.gdnHeads);
+        this.dispatchOp(pass, this.pMatvec, blk.bgOProj, hMvWg);
       }
 
-      this.encodeOp(enc, this.pResMix, blk.bgResMixFfn, 1);
-      this.encodeOp(enc, this.pRmsnorm, blk.bgFfnNorm, 1);
-      this.encodeOp(enc, this.pMatvec, blk.bgFfnGate, inter);
-      this.encodeOp(enc, this.pMatvec, blk.bgFfnUp, inter);
-      this.encodeOp(enc, this.pSwigluSep, blk.bgFfnSwiglu, interWg);
-      this.encodeOp(enc, this.pMatvec, blk.bgFfnDown, H);
-      this.encodeOp(enc, this.pAddTwo, blk.bgBlockSum, hWg);
-      this.encodeOp(enc, this.pResAdd, blk.bgResAddBlock, 1);
+      this.dispatchOp(pass, this.pResMix, blk.bgResMixFfn, 1);
+      this.dispatchOp(pass, this.pRmsnorm, blk.bgFfnNorm, 1);
+      this.dispatchOp(pass, this.pMatvec, blk.bgFfnGateUp, ffnGateUpMvWg);
+      this.dispatchOp(pass, this.pSwigluPacked, blk.bgFfnSwiglu, interWg);
+      this.dispatchOp(pass, this.pMatvec, blk.bgFfnDown, hMvWg);
+      this.dispatchOp(pass, this.pAddTwo, blk.bgBlockSum, hWg);
+      this.dispatchOp(pass, this.pResAdd, blk.bgResAddBlock, 1);
     }
 
     if (computeLogits) {
-      this.encodeOp(enc, this.pResMix, this.bgResMixFinal!, 1);
-      this.encodeOp(enc, this.pRmsnorm, this.bgFinalRms!, 1);
-      this.encodeOp(enc, this.pMatvec, this.bgLmHead!, cfg.vocabSize);
+      this.dispatchOp(pass, this.pResMix, this.bgResMixFinal!, 1);
+      this.dispatchOp(pass, this.pRmsnorm, this.bgFinalRms!, 1);
+      this.dispatchOp(pass, this.pMatvec, this.bgLmHead!, Math.ceil(cfg.vocabSize / 4));
     }
 
+    pass.end();
     dev.queue.submit([enc.finish()]);
 
     if (validateThis) {
@@ -3096,11 +3456,13 @@ export class KlmWebGpuEngine implements InferenceEngine {
       throw new Error('KLM WebGPU engine not loaded');
     }
     const enc = dev.createCommandEncoder();
+    const pass = enc.beginComputePass();
     if (applyManifestSuppress && this.suppressCount > 0 && this.bgSuppressLogits) {
-      this.encodeOp(enc, this.pSuppressLogits, this.bgSuppressLogits, Math.ceil(this.suppressCount / 64));
+      this.dispatchOp(pass, this.pSuppressLogits, this.bgSuppressLogits, Math.ceil(this.suppressCount / 64));
     }
-    this.encodeOp(enc, this.pArgmax1, this.bgArgmax1, 128);
-    this.encodeOp(enc, this.pArgmax2, this.bgArgmax2, 1);
+    this.dispatchOp(pass, this.pArgmax1, this.bgArgmax1, 128);
+    this.dispatchOp(pass, this.pArgmax2, this.bgArgmax2, 1);
+    pass.end();
     enc.copyBufferToBuffer(this.argmaxOutBuf, 0, readBuf, 0, 4);
     dev.queue.submit([enc.finish()]);
 
@@ -3542,12 +3904,18 @@ export class KlmWebGpuEngine implements InferenceEngine {
             return u;
           };
 
-          const makeMatmulBatch = (rows: number, cols: number, mat: GPUBuffer, vec: GPUBuffer, dst: GPUBuffer) =>
+          const makeMatmulBatch = (
+            rows: number,
+            cols: number,
+            mat: GPUBuffer | GPUBufferBinding,
+            vec: GPUBuffer,
+            dst: GPUBuffer
+          ) =>
             dev.createBindGroup({
               layout: this.pMatmulBatch.getBindGroupLayout(0),
               entries: [
                 { binding: 0, resource: { buffer: getOpU(rows, cols) } },
-                { binding: 1, resource: { buffer: mat } },
+                { binding: 1, resource: 'buffer' in mat ? mat : { buffer: mat } },
                 { binding: 2, resource: { buffer: vec } },
                 { binding: 3, resource: { buffer: dst } },
                 { binding: 4, resource: { buffer: batchCtrlBuf } },
@@ -3675,8 +4043,20 @@ export class KlmWebGpuEngine implements InferenceEngine {
                 { binding: 3, resource: { buffer: normBatchBuf } },
               ],
             });
-            const bgFfnGate = makeMatmulBatch(inter, H, blk.ffnGate, normBatchBuf, ffnGateBatchBuf);
-            const bgFfnUp = makeMatmulBatch(inter, H, blk.ffnUp, normBatchBuf, ffnUpBatchBuf);
+            const bgFfnGate = makeMatmulBatch(
+              inter,
+              H,
+              { buffer: blk.ffnGateUp, offset: 0, size: inter * H * 4 },
+              normBatchBuf,
+              ffnGateBatchBuf
+            );
+            const bgFfnUp = makeMatmulBatch(
+              inter,
+              H,
+              { buffer: blk.ffnGateUp, offset: inter * H * 4, size: inter * H * 4 },
+              normBatchBuf,
+              ffnUpBatchBuf
+            );
             const bgFfnSwiglu = dev.createBindGroup({
               layout: this.pSwigluSepBatch.getBindGroupLayout(0),
               entries: [
@@ -3707,10 +4087,34 @@ export class KlmWebGpuEngine implements InferenceEngine {
                 vCacheBatch,
                 bgResMixMixer,
                 bgMixerNorm,
-                bgQ: makeMatmulBatch(qd, H, blk.qProj, normBatchBuf, qAttnBatchBuf),
-                bgK: makeMatmulBatch(kd, H, blk.kProj, normBatchBuf, kAttnBatchBuf),
-                bgV: makeMatmulBatch(kd, H, blk.vProj, normBatchBuf, vAttnBatchBuf),
-                bgGate: makeMatmulBatch(H, H, blk.gateProj, normBatchBuf, attnGateBatchBuf),
+                bgQ: makeMatmulBatch(
+                  qd,
+                  H,
+                  { buffer: blk.qkvGateProj, offset: 0, size: qd * H * 4 },
+                  normBatchBuf,
+                  qAttnBatchBuf
+                ),
+                bgK: makeMatmulBatch(
+                  kd,
+                  H,
+                  { buffer: blk.qkvGateProj, offset: qd * H * 4, size: kd * H * 4 },
+                  normBatchBuf,
+                  kAttnBatchBuf
+                ),
+                bgV: makeMatmulBatch(
+                  kd,
+                  H,
+                  { buffer: blk.qkvGateProj, offset: (qd + kd) * H * 4, size: kd * H * 4 },
+                  normBatchBuf,
+                  vAttnBatchBuf
+                ),
+                bgGate: makeMatmulBatch(
+                  H,
+                  H,
+                  { buffer: blk.qkvGateProj, offset: (qd + 2 * kd) * H * 4, size: H * H * 4 },
+                  normBatchBuf,
+                  attnGateBatchBuf
+                ),
                 bgAttnPrepQ: dev.createBindGroup({
                   layout: this.pAttnPrepQBatch.getBindGroupLayout(0),
                   entries: [
@@ -3779,6 +4183,9 @@ export class KlmWebGpuEngine implements InferenceEngine {
                   ],
                 });
 
+              const inRowBytes = inner * H * 4;
+              const hdRowBytes = cfg.gdnHeadDim * H * 4;
+
               return {
                 isAttention: false,
                 gdnStateBatch,
@@ -3787,14 +4194,56 @@ export class KlmWebGpuEngine implements InferenceEngine {
                 winVBatch,
                 bgResMixMixer,
                 bgMixerNorm,
-                bgQ: makeMatmulBatch(inner, H, blk.qProj, normBatchBuf, gdnQBatchBuf),
-                bgK: makeMatmulBatch(inner, H, blk.kProj, normBatchBuf, gdnKBatchBuf),
-                bgV: makeMatmulBatch(inner, H, blk.vProj, normBatchBuf, gdnVBatchBuf),
-                bgB: makeMatmulBatch(inner, H, blk.bProj, normBatchBuf, gdnBBatchBuf),
-                bgW: makeMatmulBatch(inner, H, blk.wProj, normBatchBuf, gdnWBatchBuf),
-                bgF0: makeMatmulBatch(cfg.gdnHeadDim, H, blk.f0Proj, normBatchBuf, gdnF0BatchBuf),
+                bgQ: makeMatmulBatch(
+                  inner,
+                  H,
+                  { buffer: blk.gdnInProj, offset: 0, size: inRowBytes },
+                  normBatchBuf,
+                  gdnQBatchBuf
+                ),
+                bgK: makeMatmulBatch(
+                  inner,
+                  H,
+                  { buffer: blk.gdnInProj, offset: inRowBytes, size: inRowBytes },
+                  normBatchBuf,
+                  gdnKBatchBuf
+                ),
+                bgV: makeMatmulBatch(
+                  inner,
+                  H,
+                  { buffer: blk.gdnInProj, offset: 2 * inRowBytes, size: inRowBytes },
+                  normBatchBuf,
+                  gdnVBatchBuf
+                ),
+                bgB: makeMatmulBatch(
+                  inner,
+                  H,
+                  { buffer: blk.gdnInProj, offset: 3 * inRowBytes, size: inRowBytes },
+                  normBatchBuf,
+                  gdnBBatchBuf
+                ),
+                bgW: makeMatmulBatch(
+                  inner,
+                  H,
+                  { buffer: blk.gdnInProj, offset: 4 * inRowBytes, size: inRowBytes },
+                  normBatchBuf,
+                  gdnWBatchBuf
+                ),
+                bgF0: makeMatmulBatch(
+                  cfg.gdnHeadDim,
+                  H,
+                  { buffer: blk.gdnInProj, offset: 5 * inRowBytes, size: hdRowBytes },
+                  normBatchBuf,
+                  gdnF0BatchBuf
+                ),
                 bgF1: makeMatmulBatch(inner, cfg.gdnHeadDim, blk.f1Proj, gdnF0BatchBuf, gdnFBatchBuf),
-                bgG0: makeMatmulBatch(cfg.gdnHeadDim, H, blk.g0Proj, normBatchBuf, gdnG0BatchBuf),
+                bgG0: makeMatmulBatch(
+                  cfg.gdnHeadDim,
+                  H,
+                  { buffer: blk.gdnInProj, offset: 5 * inRowBytes + hdRowBytes, size: hdRowBytes },
+                  normBatchBuf,
+                  gdnG0BatchBuf
+                ),
                 bgG1: makeMatmulBatch(inner, cfg.gdnHeadDim, blk.g1Proj, gdnG0BatchBuf, gdnGateBatchBuf),
                 bgConvQ: makeConvBatch(gdnQBatchBuf, blk.qConvW, winQBatch, gdnQConvBatchBuf),
                 bgConvK: makeConvBatch(gdnKBatchBuf, blk.kConvW, winKBatch, gdnKConvBatchBuf),
@@ -4083,56 +4532,58 @@ export class KlmWebGpuEngine implements InferenceEngine {
             dev.queue.writeBuffer(ngramInBatchBuf, 0, ngHost);
 
             const enc = dev.createCommandEncoder();
-            this.encodeOp(enc, this.pResAddBatch, bgResAddEmbedBatch, 1, B);
-            this.encodeOp(enc, this.pResAddBatch, bgResAddNgramBatch, 1, B);
+            const pass = enc.beginComputePass();
+            this.dispatchOp(pass, this.pResAddBatch, bgResAddEmbedBatch, 1, B);
+            this.dispatchOp(pass, this.pResAddBatch, bgResAddNgramBatch, 1, B);
 
             for (const blk of batchBlocks) {
-              this.encodeOp(enc, this.pResMixBatch, blk.bgResMixMixer, 1, B);
-              this.encodeOp(enc, this.pRmsnormBatch, blk.bgMixerNorm, 1, B);
+              this.dispatchOp(pass, this.pResMixBatch, blk.bgResMixMixer, 1, B);
+              this.dispatchOp(pass, this.pRmsnormBatch, blk.bgMixerNorm, 1, B);
 
               if (blk.isAttention) {
-                this.encodeOp(enc, this.pMatmulBatch, blk.bgQ, qd, 1);
-                this.encodeOp(enc, this.pMatmulBatch, blk.bgK, kd, 1);
-                this.encodeOp(enc, this.pMatmulBatch, blk.bgV, kd, 1);
-                this.encodeOp(enc, this.pMatmulBatch, blk.bgGate, H, 1);
-                this.encodeOp(enc, this.pAttnPrepQBatch, blk.bgAttnPrepQ, cfg.numAttentionHeads, B);
-                this.encodeOp(enc, this.pAttnPrepKvBatch, blk.bgAttnPrepKv, cfg.numKeyValueHeads, B);
-                this.encodeOp(enc, this.pAttnStepBatch, blk.bgAttnStep, cfg.numAttentionHeads, B);
-                this.encodeOp(enc, this.pMulSigmoidGateBatch, blk.bgAttnGate, hWg, B);
-                this.encodeOp(enc, this.pMatmulBatch, blk.bgOProj, H, 1);
+                this.dispatchOp(pass, this.pMatmulBatch, blk.bgQ, qd, 1);
+                this.dispatchOp(pass, this.pMatmulBatch, blk.bgK, kd, 1);
+                this.dispatchOp(pass, this.pMatmulBatch, blk.bgV, kd, 1);
+                this.dispatchOp(pass, this.pMatmulBatch, blk.bgGate, H, 1);
+                this.dispatchOp(pass, this.pAttnPrepQBatch, blk.bgAttnPrepQ, cfg.numAttentionHeads, B);
+                this.dispatchOp(pass, this.pAttnPrepKvBatch, blk.bgAttnPrepKv, cfg.numKeyValueHeads, B);
+                this.dispatchOp(pass, this.pAttnStepBatch, blk.bgAttnStep, cfg.numAttentionHeads, B);
+                this.dispatchOp(pass, this.pMulSigmoidGateBatch, blk.bgAttnGate, hWg, B);
+                this.dispatchOp(pass, this.pMatmulBatch, blk.bgOProj, H, 1);
               } else {
-                this.encodeOp(enc, this.pMatmulBatch, blk.bgQ, inner, 1);
-                this.encodeOp(enc, this.pMatmulBatch, blk.bgK, inner, 1);
-                this.encodeOp(enc, this.pMatmulBatch, blk.bgV, inner, 1);
-                this.encodeOp(enc, this.pMatmulBatch, blk.bgB, inner, 1);
-                this.encodeOp(enc, this.pMatmulBatch, blk.bgW, inner, 1);
-                this.encodeOp(enc, this.pMatmulBatch, blk.bgF0, cfg.gdnHeadDim, 1);
-                this.encodeOp(enc, this.pMatmulBatch, blk.bgF1, inner, 1);
-                this.encodeOp(enc, this.pMatmulBatch, blk.bgG0, cfg.gdnHeadDim, 1);
-                this.encodeOp(enc, this.pMatmulBatch, blk.bgG1, inner, 1);
+                this.dispatchOp(pass, this.pMatmulBatch, blk.bgQ, inner, 1);
+                this.dispatchOp(pass, this.pMatmulBatch, blk.bgK, inner, 1);
+                this.dispatchOp(pass, this.pMatmulBatch, blk.bgV, inner, 1);
+                this.dispatchOp(pass, this.pMatmulBatch, blk.bgB, inner, 1);
+                this.dispatchOp(pass, this.pMatmulBatch, blk.bgW, inner, 1);
+                this.dispatchOp(pass, this.pMatmulBatch, blk.bgF0, cfg.gdnHeadDim, 1);
+                this.dispatchOp(pass, this.pMatmulBatch, blk.bgF1, inner, 1);
+                this.dispatchOp(pass, this.pMatmulBatch, blk.bgG0, cfg.gdnHeadDim, 1);
+                this.dispatchOp(pass, this.pMatmulBatch, blk.bgG1, inner, 1);
 
-                this.encodeOp(enc, this.pShortConvBatch, blk.bgConvQ, innerWg, B);
-                this.encodeOp(enc, this.pShortConvBatch, blk.bgConvK, innerWg, B);
-                this.encodeOp(enc, this.pShortConvBatch, blk.bgConvV, innerWg, B);
-                this.encodeOp(enc, this.pGdnLogDecayBatch, blk.bgLogDecay, innerWg, B);
-                this.encodeOp(enc, this.pGdnRecurrenceBatch, blk.bgRecurrence, cfg.gdnHeads, B);
-                this.encodeOp(enc, this.pGdnONormGateBatch, blk.bgONormGate, cfg.gdnHeads, B);
-                this.encodeOp(enc, this.pMatmulBatch, blk.bgOProj, H, 1);
+                this.dispatchOp(pass, this.pShortConvBatch, blk.bgConvQ, innerWg, B);
+                this.dispatchOp(pass, this.pShortConvBatch, blk.bgConvK, innerWg, B);
+                this.dispatchOp(pass, this.pShortConvBatch, blk.bgConvV, innerWg, B);
+                this.dispatchOp(pass, this.pGdnLogDecayBatch, blk.bgLogDecay, innerWg, B);
+                this.dispatchOp(pass, this.pGdnRecurrenceBatch, blk.bgRecurrence, cfg.gdnHeads, B);
+                this.dispatchOp(pass, this.pGdnONormGateBatch, blk.bgONormGate, cfg.gdnHeads, B);
+                this.dispatchOp(pass, this.pMatmulBatch, blk.bgOProj, H, 1);
               }
 
-              this.encodeOp(enc, this.pResMixBatch, blk.bgResMixFfn, 1, B);
-              this.encodeOp(enc, this.pRmsnormBatch, blk.bgFfnNorm, 1, B);
-              this.encodeOp(enc, this.pMatmulBatch, blk.bgFfnGate, inter, 1);
-              this.encodeOp(enc, this.pMatmulBatch, blk.bgFfnUp, inter, 1);
-              this.encodeOp(enc, this.pSwigluSepBatch, blk.bgFfnSwiglu, interWg, B);
-              this.encodeOp(enc, this.pMatmulBatch, blk.bgFfnDown, H, 1);
-              this.encodeOp(enc, this.pAddTwoBatch, blk.bgBlockSum, hWg, B);
-              this.encodeOp(enc, this.pResAddBatch, blk.bgResAddBlock, 1, B);
+              this.dispatchOp(pass, this.pResMixBatch, blk.bgResMixFfn, 1, B);
+              this.dispatchOp(pass, this.pRmsnormBatch, blk.bgFfnNorm, 1, B);
+              this.dispatchOp(pass, this.pMatmulBatch, blk.bgFfnGate, inter, 1);
+              this.dispatchOp(pass, this.pMatmulBatch, blk.bgFfnUp, inter, 1);
+              this.dispatchOp(pass, this.pSwigluSepBatch, blk.bgFfnSwiglu, interWg, B);
+              this.dispatchOp(pass, this.pMatmulBatch, blk.bgFfnDown, H, 1);
+              this.dispatchOp(pass, this.pAddTwoBatch, blk.bgBlockSum, hWg, B);
+              this.dispatchOp(pass, this.pResAddBatch, blk.bgResAddBlock, 1, B);
             }
 
-            this.encodeOp(enc, this.pResMixBatch, bgResMixFinalBatch, 1, B);
-            this.encodeOp(enc, this.pRmsnormBatch, bgFinalRmsBatch, 1, B);
-            this.encodeOp(enc, this.pMatmulBatch, bgLmHeadBatch, V, 1);
+            this.dispatchOp(pass, this.pResMixBatch, bgResMixFinalBatch, 1, B);
+            this.dispatchOp(pass, this.pRmsnormBatch, bgFinalRmsBatch, 1, B);
+            this.dispatchOp(pass, this.pMatmulBatch, bgLmHeadBatch, V, 1);
+            pass.end();
             enc.copyBufferToBuffer(logitsBatchBuf, 0, logitsBatchReadBuf, 0, B * V * 4);
             dev.queue.submit([enc.finish()]);
 
@@ -4340,27 +4791,19 @@ export class KlmWebGpuEngine implements InferenceEngine {
     for (const b of this.blocks) {
       b.mixerNorm.destroy();
       b.ffnNorm.destroy();
-      b.ffnGate.destroy();
-      b.ffnUp.destroy();
+      b.ffnGateUp.destroy();
       b.ffnDown.destroy();
-      b.qProj.destroy();
-      b.kProj.destroy();
-      b.vProj.destroy();
       b.oProj.destroy();
       if (b.isAttention) {
-        b.gateProj.destroy();
+        b.qkvGateProj.destroy();
         b.qNorm.destroy();
         b.kNorm.destroy();
         b.valueMix.destroy();
         b.kCache.destroy();
         b.vCache.destroy();
-        b.uAttnStep.destroy();
       } else {
-        b.bProj.destroy();
-        b.wProj.destroy();
-        b.f0Proj.destroy();
+        b.gdnInProj.destroy();
         b.f1Proj.destroy();
-        b.g0Proj.destroy();
         b.g1Proj.destroy();
         b.g1Bias.destroy();
         b.qConvW.destroy();
@@ -4389,29 +4832,19 @@ export class KlmWebGpuEngine implements InferenceEngine {
       this.normBuf,
       this.mixerOutBuf,
       this.blockSumBuf,
-      this.qAttnBuf,
-      this.kAttnBuf,
-      this.vAttnBuf,
+      this.attnProjOutBuf,
       this.vFirstBuf,
       this.qVecBuf,
       this.attnOutBuf,
-      this.attnGateBuf,
-      this.gdnQBuf,
-      this.gdnKBuf,
-      this.gdnVBuf,
+      this.gdnInOutBuf,
       this.gdnQConvBuf,
       this.gdnKConvBuf,
       this.gdnVConvBuf,
-      this.gdnBBuf,
-      this.gdnWBuf,
-      this.gdnF0Buf,
       this.gdnFBuf,
       this.gdnGBuf,
-      this.gdnG0Buf,
       this.gdnGateBuf,
       this.gdnOBuf,
-      this.ffnGateBuf,
-      this.ffnUpBuf,
+      this.ffnGateUpBuf,
       this.ffnActBuf,
       this.ffnDownBuf,
       this.logitsBuf,
@@ -4421,6 +4854,8 @@ export class KlmWebGpuEngine implements InferenceEngine {
       this.logitsReadBuf,
       this.suppressIdsBuf,
       this.gdnStepUniformBuf,
+      this.attnStepFirstUniformBuf,
+      this.attnStepOtherUniformBuf,
       this.lmHeadGpu,
       this.finalNormGpu,
       this.attnResQueriesGpu,
@@ -4435,29 +4870,19 @@ export class KlmWebGpuEngine implements InferenceEngine {
     this.normBuf = null;
     this.mixerOutBuf = null;
     this.blockSumBuf = null;
-    this.qAttnBuf = null;
-    this.kAttnBuf = null;
-    this.vAttnBuf = null;
+    this.attnProjOutBuf = null;
     this.vFirstBuf = null;
     this.qVecBuf = null;
     this.attnOutBuf = null;
-    this.attnGateBuf = null;
-    this.gdnQBuf = null;
-    this.gdnKBuf = null;
-    this.gdnVBuf = null;
+    this.gdnInOutBuf = null;
     this.gdnQConvBuf = null;
     this.gdnKConvBuf = null;
     this.gdnVConvBuf = null;
-    this.gdnBBuf = null;
-    this.gdnWBuf = null;
-    this.gdnF0Buf = null;
     this.gdnFBuf = null;
     this.gdnGBuf = null;
-    this.gdnG0Buf = null;
     this.gdnGateBuf = null;
     this.gdnOBuf = null;
-    this.ffnGateBuf = null;
-    this.ffnUpBuf = null;
+    this.ffnGateUpBuf = null;
     this.ffnActBuf = null;
     this.ffnDownBuf = null;
     this.logitsBuf = null;
@@ -4467,6 +4892,8 @@ export class KlmWebGpuEngine implements InferenceEngine {
     this.logitsReadBuf = null;
     this.suppressIdsBuf = null;
     this.gdnStepUniformBuf = null;
+    this.attnStepFirstUniformBuf = null;
+    this.attnStepOtherUniformBuf = null;
     this.lmHeadGpu = null;
     this.finalNormGpu = null;
     this.attnResQueriesGpu = null;

@@ -1,11 +1,13 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import { getModelManifest, MODEL_LIST, type ModelId } from '../model/manifest';
+import type { BackendKind } from '../inference/types';
 import type { Boris2PromptMode } from './prompt';
 import type { ChatNode, Conversation } from './tree';
 
 export type ThemeMode = 'light' | 'dark' | 'system';
 export type AccentId = 'slate' | 'emerald' | 'indigo' | 'amber';
 export type FontSizeId = 'sm' | 'md' | 'lg';
+export type PreferredBackend = 'auto' | BackendKind;
 
 export interface ModelGenerationConfig {
   useRecommendedSettings: boolean;
@@ -26,6 +28,7 @@ export interface AppSettings {
   fontSize: FontSizeId;
   activeModelId: ModelId;
   compareModelId: ModelId | null;
+  preferredBackend: PreferredBackend;
   // Synced active-model settings mirrors (backward compatible with legacy v1-v3 readers)
   boris2PromptMode: Boris2PromptMode;
   useRecommendedSettings: boolean;
@@ -168,6 +171,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   fontSize: 'md',
   activeModelId: 'boris-2-think',
   compareModelId: null,
+  preferredBackend: 'auto',
   boris2PromptMode: DEFAULT_ACTIVE_CONFIG.promptMode,
   useRecommendedSettings: DEFAULT_ACTIVE_CONFIG.useRecommendedSettings,
   systemPrompt: '',
@@ -285,6 +289,11 @@ export function migrateSettingsRecord(saved?: Partial<AppSettings> | null): AppS
     }
   }
 
+  const preferredBackend: PreferredBackend =
+    saved.preferredBackend === 'webgpu' || saved.preferredBackend === 'wasm-cpu'
+      ? saved.preferredBackend
+      : 'auto';
+
   const base: AppSettings = {
     ...DEFAULT_SETTINGS,
     ...saved,
@@ -293,6 +302,7 @@ export function migrateSettingsRecord(saved?: Partial<AppSettings> | null): AppS
       saved.compareModelId && saved.compareModelId !== activeId
         ? getModelManifest(saved.compareModelId).id
         : null,
+    preferredBackend,
     modelConfigs,
   };
   return syncTopLevelFromModelConfig(base, activeId);

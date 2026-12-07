@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { ArrowLeft, Check, Copy, Play } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
@@ -38,6 +38,7 @@ export default function DiagnosticsPage() {
     cachedModels,
     engineStatus,
     capabilities,
+    preferredBackend,
     loadProgress,
     isDownloadingOrLoading,
     downloadAndStart,
@@ -48,6 +49,7 @@ export default function DiagnosticsPage() {
       cachedModels: s.cachedModels,
       engineStatus: s.engineStatus,
       capabilities: s.capabilities,
+      preferredBackend: s.settings.preferredBackend,
       loadProgress: s.loadProgress,
       isDownloadingOrLoading: s.isDownloadingOrLoading,
       downloadAndStart: s.downloadAndStart,
@@ -63,9 +65,21 @@ export default function DiagnosticsPage() {
   const [copied, setCopied] = useState(false);
   const [selectedBackend, setSelectedBackend] = useState<'auto' | BackendKind>('auto');
   const [selectedModelId, setSelectedModelId] = useState<ModelId>('boris-2-think');
+  const syncedPrefRef = useRef(false);
+
+  useEffect(() => {
+    if (hydrated && !syncedPrefRef.current) {
+      syncedPrefRef.current = true;
+      setSelectedBackend(preferredBackend);
+    }
+  }, [hydrated, preferredBackend]);
 
   const selectedManifest = getModelManifest(selectedModelId);
   const selectedModelCached = Boolean(cachedModels[selectedModelId]?.ready);
+  const supportsSelectedWebGpu = Boolean(
+    capabilities?.hasWebGpu &&
+      (selectedManifest.architecture.modelType === 'klm' || capabilities?.hasFullBorisWebGpu)
+  );
 
   const handleRunDiagnostics = async () => {
     setError(null);
@@ -73,13 +87,22 @@ export default function DiagnosticsPage() {
     setDiagPct(0);
     setRunning(true);
     try {
-      if (selectedBackend === 'webgpu' && capabilities && !capabilities.hasWebGpu) {
-        throw new Error('No WebGPU adapter found.');
+      if (selectedBackend === 'webgpu' && capabilities && !supportsSelectedWebGpu) {
+        throw new Error(
+          !capabilities.hasWebGpu
+            ? 'No WebGPU adapter found.'
+            : `${selectedManifest.displayName} requires >=64 MiB WebGPU storage buffers.`
+        );
       }
 
+      const effectiveTargetBackend: BackendKind =
+        selectedBackend === 'auto'
+          ? supportsSelectedWebGpu
+            ? 'webgpu'
+            : 'wasm-cpu'
+          : selectedBackend;
       const needSwitchModel = engineStatus.modelId !== selectedModelId;
-      const needSwitchBackend =
-        selectedBackend !== 'auto' && engineStatus.backend !== selectedBackend;
+      const needSwitchBackend = engineStatus.backend !== effectiveTargetBackend;
       if (engineStatus.state !== 'ready' || needSwitchModel || needSwitchBackend) {
         setProgressMsg(`Preparing local ${selectedManifest.displayName} engine…`);
         if (selectedModelCached) {

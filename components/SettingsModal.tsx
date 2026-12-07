@@ -9,6 +9,7 @@ import {
   resolveGenerationSettings,
   type AccentId,
   type FontSizeId,
+  type PreferredBackend,
   type ThemeMode,
 } from '../lib/chat/db';
 import {
@@ -32,6 +33,7 @@ export function SettingsModal() {
     setSettingsOpen,
     settings,
     updateSettings,
+    switchBackend,
     resetModelSettingsToRecommended,
     applyGenerationConfigPreset,
     resetSettings,
@@ -40,6 +42,7 @@ export function SettingsModal() {
     capabilities,
     engineStatus,
     isDownloadingOrLoading,
+    isGenerating,
     selectActiveModel,
     downloadAndStart,
     loadCachedModel,
@@ -52,6 +55,7 @@ export function SettingsModal() {
       setSettingsOpen: s.setSettingsOpen,
       settings: s.settings,
       updateSettings: s.updateSettings,
+      switchBackend: s.switchBackend,
       resetModelSettingsToRecommended: s.resetModelSettingsToRecommended,
       applyGenerationConfigPreset: s.applyGenerationConfigPreset,
       resetSettings: s.resetSettings,
@@ -60,6 +64,7 @@ export function SettingsModal() {
       capabilities: s.capabilities,
       engineStatus: s.engineStatus,
       isDownloadingOrLoading: s.isDownloadingOrLoading,
+      isGenerating: s.isGenerating,
       selectActiveModel: s.selectActiveModel,
       downloadAndStart: s.downloadAndStart,
       loadCachedModel: s.loadCachedModel,
@@ -139,6 +144,10 @@ export function SettingsModal() {
     gcDefaults.maxNewTokens !== activeManifest.recommendedSettings.maxNewTokens;
   const anyModelCached = MODEL_LIST.some(
     (m) => cachedModels[m.id]?.ready || (cachedModels[m.id]?.partialBytes ?? 0) > 0
+  );
+  const supportsSelectedWebGpu = Boolean(
+    capabilities?.hasWebGpu &&
+      (activeManifest.architecture.modelType === 'klm' || capabilities?.hasFullBorisWebGpu)
   );
 
   return (
@@ -250,7 +259,7 @@ export function SettingsModal() {
                                   <button
                                     type="button"
                                     disabled={isDownloadingOrLoading}
-                                    onClick={() => void loadCachedModel('auto', m.id)}
+                                    onClick={() => void loadCachedModel(settings.preferredBackend, m.id)}
                                     className="min-h-8 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)]"
                                   >
                                     Load
@@ -277,7 +286,7 @@ export function SettingsModal() {
                               <button
                                 type="button"
                                 disabled={isDownloadingOrLoading}
-                                onClick={() => void downloadAndStart('auto', m.id)}
+                                onClick={() => void downloadAndStart(settings.preferredBackend, m.id)}
                                 className="inline-flex min-h-8 items-center gap-1 rounded bg-[var(--accent)] px-2.5 py-1 font-medium text-[var(--accent-fg)] hover:bg-[var(--accent-hover)] disabled:opacity-40"
                               >
                                 <Download className="h-3 w-3" />
@@ -311,6 +320,56 @@ export function SettingsModal() {
                         </option>
                       ))}
                     </select>
+                  </div>
+
+                  <div className="flex flex-col gap-2 pt-1 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+                    <div>
+                      <span className="text-[var(--text-primary)]">Inference backend</span>
+                      <span className="block text-[11px] text-[var(--text-muted)]">
+                        {supportsSelectedWebGpu
+                          ? `Both WebGPU and CPU / WASM SIMD are available (${
+                              engineStatus.backend
+                                ? `active: ${engineStatus.backend === 'webgpu' ? 'WebGPU' : 'CPU / WASM'}`
+                                : 'idle'
+                            }).`
+                          : capabilities?.hasWebGpu
+                            ? `GPU buffer limit is under 64 MiB; ${activeManifest.displayName} runs on CPU / WASM SIMD (KLM 1.6 supports WebGPU).`
+                            : 'WebGPU unavailable here; running on CPU / WASM SIMD.'}
+                      </span>
+                    </div>
+                    <div
+                      role="group"
+                      aria-label="Inference backend"
+                      className="inline-flex self-start rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 sm:self-auto"
+                    >
+                      {(
+                        [
+                          ['auto', 'Auto', false],
+                          ['webgpu', 'WebGPU', !supportsSelectedWebGpu],
+                          ['wasm-cpu', 'CPU / WASM', false],
+                        ] as Array<[PreferredBackend, string, boolean]>
+                      ).map(([mode, label, unsupported]) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          disabled={isDownloadingOrLoading || isGenerating || unsupported}
+                          aria-pressed={settings.preferredBackend === mode}
+                          title={
+                            unsupported
+                              ? `${activeManifest.displayName} cannot use WebGPU on this device`
+                              : undefined
+                          }
+                          onClick={() => void switchBackend(mode)}
+                          className={`min-h-8 rounded-md px-2.5 text-xs font-medium whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-45 ${
+                            settings.preferredBackend === mode
+                              ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
 
                   <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">

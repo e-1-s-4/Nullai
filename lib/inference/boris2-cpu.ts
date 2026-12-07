@@ -37,7 +37,9 @@ import type {
 
 interface LayerWasmWeights {
   inputNorm: Float32Array;
+  inputNormPtr: number;
   postAttnNorm: Float32Array;
+  postAttnNormPtr: number;
   canon: Float32Array; // [1536, 3]
   qkvPtr: number; // WASM linear memory pointer [1536, 512]
   oPtr: number; // WASM linear memory pointer [512, 512]
@@ -49,6 +51,7 @@ interface Boris2CpuWeights {
   embedTokens: Float32Array; // [32768, 512] (kept in JS for fast row indexing + also copied to WASM for lm_head!)
   lmHeadPtr: number; // WASM pointer to [32768, 512]
   finalNorm: Float32Array; // [512]
+  finalNormPtr: number;
   ngram: {
     bigramKeys: BigInt64Array;
     bigramRows: Uint32Array;
@@ -77,9 +80,28 @@ export interface Boris2CpuContext {
   vMatPtr: number; // [maxPos * kd] WASM attention V buffer
   attnMatPtr: number; // [maxPos * qd] WASM attention output buffer
   scoresPtr: number; // [maxPos] WASM attention scores buffer
+  // Single-step WASM-resident buffers for zero-copy decode
+  hPtr: number; // [H]
+  normPtr: number; // [H]
+  qkvRawPtr: number; // [qkvDim]
+  qStepPtr: number; // [qd]
+  kStepPtr: number; // [kd]
+  vStepPtr: number; // [kd]
+  attnStepPtr: number; // [qd]
+  oOutPtr: number; // [H]
+  gateUpStepPtr: number; // [2 * inter]
+  mlpActPtr: number; // [inter]
+  ngramBufPtr: number; // [H]
+  decodeKvBasePtr: number;
+  decodeKvCap: number;
+  decodeKPtrs: number[];
+  decodeVPtrs: number[];
+  wasmKvCacheRef: CpuKvCache | null;
+  wasmKvDocStart: number;
+  wasmKvNextT: number;
   ropeCos: Float32Array; // [maxPos * (headDim/2)]
   ropeSin: Float32Array; // [maxPos * (headDim/2)]
-  // Reusable JS scratch for single-step forward to avoid per-step GC
+  // Reusable JS scratch for single-step forward / prefill
   scratch: {
     h: Float32Array;
     normBuf: Float32Array;
@@ -157,6 +179,7 @@ export async function loadBoris2CpuContext(
   const embedTokens = await sf.readFloat32('model.embed_tokens.weight');
   const lmHeadPtr = allocAndCopy(embedTokens);
   const finalNorm = await sf.readFloat32('model.norm.weight');
+  const finalNormPtr = allocAndCopy(finalNorm);
   report('embeddings');
 
   if (signal?.aborted) throw new Error('Model loading aborted');
@@ -182,7 +205,9 @@ export async function loadBoris2CpuContext(
 
     layers.push({
       inputNorm,
+      inputNormPtr: allocAndCopy(inputNorm),
       postAttnNorm,
+      postAttnNormPtr: allocAndCopy(postAttnNorm),
       canon,
       qkvPtr: allocAndCopy(qkvW),
       oPtr: allocAndCopy(oW),
@@ -195,18 +220,34 @@ export async function loadBoris2CpuContext(
   const qd = cfg.numAttentionHeads * cfg.headDim;
   const kd = cfg.numKeyValueHeads * cfg.headDim;
   const qkvDim = qd + 2 * kd;
+  const H = cfg.hiddenSize;
+  const inter = cfg.intermediateSize;
 
   // Scratch buffers
-  const xPtr = wasm.allocBytes(Math.max(cfg.intermediateSize * 2, cfg.hiddenSize) * 4, 16);
+  const xPtr = wasm.allocBytes(Math.max(inter * 2, H) * 4, 16);
   const yPtr = wasm.allocBytes(cfg.vocabSize * 4, 16);
-  const xMatPtr = wasm.allocBytes(PREFILL_CHUNK * Math.max(cfg.intermediateSize, cfg.hiddenSize) * 4, 16);
-  const yMatBytes = Math.max(PREFILL_CHUNK * cfg.intermediateSize * 2, LM_CHUNK * cfg.vocabSize) * 4;
+  const xMatPtr = wasm.allocBytes(PREFILL_CHUNK * Math.max(inter, H) * 4, 16);
+  const yMatBytes = Math.max(PREFILL_CHUNK * inter * 2, LM_CHUNK * cfg.vocabSize) * 4;
   const yMatPtr = wasm.allocBytes(yMatBytes, 16);
   const qMatPtr = wasm.allocBytes(cfg.maxPositionEmbeddings * qd * 4, 16);
   const kMatPtr = wasm.allocBytes(cfg.maxPositionEmbeddings * kd * 4, 16);
   const vMatPtr = wasm.allocBytes(cfg.maxPositionEmbeddings * kd * 4, 16);
   const attnMatPtr = wasm.allocBytes(cfg.maxPositionEmbeddings * qd * 4, 16);
   const scoresPtr = wasm.allocBytes(cfg.maxPositionEmbeddings * 4, 16);
+
+  // Single-step WASM buffers
+  const hPtr = wasm.allocBytes(H * 4, 16);
+  const normPtr = wasm.allocBytes(H * 4, 16);
+  const qkvRawPtr = wasm.allocBytes(qkvDim * 4, 16);
+  const qStepPtr = wasm.allocBytes(qd * 4, 16);
+  const kStepPtr = wasm.allocBytes(kd * 4, 16);
+  const vStepPtr = wasm.allocBytes(kd * 4, 16);
+  const attnStepPtr = wasm.allocBytes(qd * 4, 16);
+  const oOutPtr = wasm.allocBytes(H * 4, 16);
+  const gateUpStepPtr = wasm.allocBytes(2 * inter * 4, 16);
+  const mlpActPtr = wasm.allocBytes(inter * 4, 16);
+  const ngramBufPtr = wasm.allocBytes(H * 4, 16);
+  const decodeKvBasePtr = wasm.getHeapTop();
 
   // Precompute RoPE cos/sin table for positions [0..maxPos-1]
   const halfHd = cfg.headDim >>> 1;
@@ -233,6 +274,7 @@ export async function loadBoris2CpuContext(
       embedTokens,
       lmHeadPtr,
       finalNorm,
+      finalNormPtr,
       ngram: { bigramKeys, bigramRows, trigramKeys, trigramRows, table, proj },
       layers,
     },
@@ -246,20 +288,38 @@ export async function loadBoris2CpuContext(
     vMatPtr,
     attnMatPtr,
     scoresPtr,
+    hPtr,
+    normPtr,
+    qkvRawPtr,
+    qStepPtr,
+    kStepPtr,
+    vStepPtr,
+    attnStepPtr,
+    oOutPtr,
+    gateUpStepPtr,
+    mlpActPtr,
+    ngramBufPtr,
+    decodeKvBasePtr,
+    decodeKvCap: 0,
+    decodeKPtrs: [],
+    decodeVPtrs: [],
+    wasmKvCacheRef: null,
+    wasmKvDocStart: -1,
+    wasmKvNextT: -1,
     ropeCos,
     ropeSin,
     scratch: {
-      h: new Float32Array(cfg.hiddenSize),
-      normBuf: new Float32Array(cfg.hiddenSize),
+      h: new Float32Array(H),
+      normBuf: new Float32Array(H),
       qkvRaw: new Float32Array(qkvDim),
       qkvConv: new Float32Array(qkvDim),
       qVec: new Float32Array(qd),
       kVec: new Float32Array(kd),
       vVec: new Float32Array(kd),
       attnOut: new Float32Array(qd),
-      mlpAct: new Float32Array(cfg.intermediateSize),
+      mlpAct: new Float32Array(inter),
       scores: new Float32Array(cfg.maxPositionEmbeddings),
-      ngramBuf: new Float32Array(cfg.hiddenSize),
+      ngramBuf: new Float32Array(H),
     },
   };
 }
@@ -349,6 +409,45 @@ function wasmGemmChunk(
   ctx.wasm.gemm(wPtr, ctx.xMatPtr, ctx.yMatPtr, outDim, inDim, nTokens);
   const yBase = ctx.yMatPtr >>> 2;
   return f32.subarray(yBase, yBase + nTokens * outDim);
+}
+
+function ensureBorisDecodeKvMirror(ctx: Boris2CpuContext, cache: CpuKvCache, t: number): void {
+  const { cfg, wasm } = ctx;
+  const kd = cfg.numKeyValueHeads * cfg.headDim;
+  const reqCap = Math.max(cache.maxLen, t + 1, 64);
+
+  let capacityReallocated = false;
+  if (reqCap > ctx.decodeKvCap || ctx.decodeKPtrs.length !== cfg.numHiddenLayers) {
+    wasm.setHeapTop(ctx.decodeKvBasePtr);
+    ctx.decodeKPtrs = new Array(cfg.numHiddenLayers);
+    ctx.decodeVPtrs = new Array(cfg.numHiddenLayers);
+    for (let li = 0; li < cfg.numHiddenLayers; li++) {
+      ctx.decodeKPtrs[li] = wasm.allocBytes(reqCap * kd * 4, 16);
+      ctx.decodeVPtrs[li] = wasm.allocBytes(reqCap * kd * 4, 16);
+    }
+    ctx.decodeKvCap = reqCap;
+    capacityReallocated = true;
+  }
+
+  const nextDocStart = cache.docStart;
+  if (
+    capacityReallocated ||
+    ctx.wasmKvCacheRef !== cache ||
+    ctx.wasmKvDocStart !== nextDocStart ||
+    ctx.wasmKvNextT !== t
+  ) {
+    if (t > nextDocStart) {
+      const f32 = wasm.f32View();
+      const copyStart = nextDocStart * kd;
+      const copyEnd = t * kd;
+      for (let li = 0; li < cfg.numHiddenLayers; li++) {
+        f32.set(cache.k[li].subarray(copyStart, copyEnd), (ctx.decodeKPtrs[li] >>> 2) + copyStart);
+        f32.set(cache.v[li].subarray(copyStart, copyEnd), (ctx.decodeVPtrs[li] >>> 2) + copyStart);
+      }
+    }
+    ctx.wasmKvCacheRef = cache;
+    ctx.wasmKvDocStart = nextDocStart;
+  }
 }
 
 function applyCanonAndRope(
@@ -464,18 +563,14 @@ function computeNgramResidual(
   }
 }
 
-/**
- * Single-step cached forward pass at sequence position `t` given history `ids[0..t]`.
- * Returns a fresh Float32Array of logits [vocabSize] if `computeLogits` is true (or empty Float32Array).
- */
-export function forwardStepCached(
+function forwardStepCachedToWasm(
   ctx: Boris2CpuContext,
   cache: CpuKvCache,
   ids: ArrayLike<number>,
   t: number,
   computeLogits: boolean
-): Float32Array {
-  const { cfg, weights, scratch } = ctx;
+): void {
+  const { cfg, weights, scratch, wasm } = ctx;
   const H = cfg.hiddenSize;
   const hd = cfg.headDim;
   const qd = cfg.numAttentionHeads * hd;
@@ -483,6 +578,7 @@ export function forwardStepCached(
   const qkvDim = qd + 2 * kd;
   const inter = cfg.intermediateSize;
   const scale = 1.0 / Math.sqrt(hd);
+  const kvRatio = cfg.numAttentionHeads / cfg.numKeyValueHeads;
 
   const tokenId = ids[t];
   if (!Number.isInteger(tokenId) || tokenId < 0 || tokenId >= cfg.vocabSize) {
@@ -497,8 +593,22 @@ export function forwardStepCached(
   const m1 = pos >= 1;
   const m2 = pos >= 2;
 
-  const { h, normBuf, qkvRaw, qkvConv, qVec, kVec, vVec, attnOut, mlpAct, scores, ngramBuf } = scratch;
-  h.set(weights.embedTokens.subarray(tokenId * H, (tokenId + 1) * H));
+  ensureBorisDecodeKvMirror(ctx, cache, t);
+
+  const f32 = wasm.f32View();
+  const hIdx = ctx.hPtr >>> 2;
+  const qkvIdx = ctx.qkvRawPtr >>> 2;
+  const qStepIdx = ctx.qStepPtr >>> 2;
+  const kStepIdx = ctx.kStepPtr >>> 2;
+  const vStepIdx = ctx.vStepPtr >>> 2;
+
+  f32.set(weights.embedTokens.subarray(tokenId * H, (tokenId + 1) * H), hIdx);
+
+  const { qkvConv, ngramBuf } = scratch;
+  const kStrideBytes = kd * 4;
+  const dsByteOff = cache.docStart * kStrideBytes;
+  const winLen = t - cache.docStart + 1;
+  const tKvFloatOff = t * kd;
 
   for (let li = 0; li < cfg.numHiddenLayers; li++) {
     if (li === cfg.ngramInsertAfter) {
@@ -511,23 +621,23 @@ export function forwardStepCached(
         m2,
         ngramBuf
       );
-      for (let d = 0; d < H; d++) h[d] += ngramBuf[d];
+      f32.set(ngramBuf, ctx.ngramBufPtr >>> 2);
+      wasm.vecAdd(ctx.hPtr, ctx.ngramBufPtr, H);
     }
 
     const layer = weights.layers[li];
 
     // 1. Attention
-    rmsnormInto(h, 0, layer.inputNorm, normBuf, 0, H, cfg.rmsNormEps);
-    const qkvRawView = wasmGemv(ctx, layer.qkvPtr, normBuf, 0, H, qkvDim);
-    qkvRaw.set(qkvRawView);
+    wasm.rmsnorm(ctx.hPtr, layer.inputNormPtr, ctx.normPtr, H, cfg.rmsNormEps, true);
+    wasm.gemv(layer.qkvPtr, ctx.normPtr, ctx.qkvRawPtr, qkvDim, H);
 
     const rawPrev = cache.rawPrev[li];
     const prev1 = m1 ? rawPrev : null;
     const prev2 = m2 ? rawPrev : null;
 
     applyCanonAndRope(
-      qkvRaw,
-      0,
+      f32,
+      qkvIdx,
       prev1,
       0,
       prev2,
@@ -538,90 +648,111 @@ export function forwardStepCached(
       pos,
       cfg,
       qkvConv,
-      qVec,
-      0,
-      kVec,
-      0,
-      vVec,
-      0
+      f32,
+      qStepIdx,
+      f32,
+      kStepIdx,
+      f32,
+      vStepIdx
     );
 
     // Shift rawPrev: slot1 <- slot0, slot0 <- qkvRaw
     rawPrev.copyWithin(qkvDim, 0, qkvDim);
-    rawPrev.set(qkvRaw, 0);
+    rawPrev.set(f32.subarray(qkvIdx, qkvIdx + qkvDim), 0);
 
-    // Write K, V into cache at index t
-    const kCache = cache.k[li];
-    const vCache = cache.v[li];
-    kCache.set(kVec, t * kd);
-    vCache.set(vVec, t * kd);
+    // Write K, V to both JS cache (for cloning/branching safety) and WASM decode KV mirror
+    const kSub = f32.subarray(kStepIdx, kStepIdx + kd);
+    const vSub = f32.subarray(vStepIdx, vStepIdx + kd);
+    cache.k[li].set(kSub, tKvFloatOff);
+    cache.v[li].set(vSub, tKvFloatOff);
+    const decodeKPtr = ctx.decodeKPtrs[li];
+    const decodeVPtr = ctx.decodeVPtrs[li];
+    f32.set(kSub, (decodeKPtr >>> 2) + tKvFloatOff);
+    f32.set(vSub, (decodeVPtr >>> 2) + tKvFloatOff);
 
-    // Attend over [docStart .. t]
-    const winLen = t - cache.docStart + 1;
-    const kvRatio = cfg.numAttentionHeads / cfg.numKeyValueHeads;
-
+    // Attend over [docStart .. t] strictly inside WASM SIMD
     for (let head = 0; head < cfg.numAttentionHeads; head++) {
-      const qOff = head * hd;
+      const hByteOff = head * hd * 4;
       const kvHead = Math.floor(head / kvRatio);
-      const kvOff = kvHead * hd;
+      const kvByteOff = dsByteOff + kvHead * hd * 4;
 
-      let maxScore = -Infinity;
-      for (let s = 0; s < winLen; s++) {
-        const kBase = (cache.docStart + s) * kd + kvOff;
-        let dot = 0;
-        for (let j = 0; j < hd; j++) {
-          dot += qVec[qOff + j] * kCache[kBase + j];
-        }
-        const sc = dot * scale;
-        scores[s] = sc;
-        if (sc > maxScore) maxScore = sc;
-      }
-
-      let sumExp = 0;
-      for (let s = 0; s < winLen; s++) {
-        const e = Math.exp(scores[s] - maxScore);
-        scores[s] = e;
-        sumExp += e;
-      }
-      const invSum = 1.0 / sumExp;
-
-      for (let j = 0; j < hd; j++) attnOut[qOff + j] = 0;
-      for (let s = 0; s < winLen; s++) {
-        const w = scores[s] * invSum;
-        const vBase = (cache.docStart + s) * kd + kvOff;
-        for (let j = 0; j < hd; j++) {
-          attnOut[qOff + j] += w * vCache[vBase + j];
-        }
-      }
+      const maxScore = wasm.attnQk(
+        ctx.qStepPtr + hByteOff,
+        decodeKPtr + kvByteOff,
+        kStrideBytes,
+        ctx.scoresPtr,
+        winLen,
+        hd,
+        scale
+      );
+      wasm.softmax(ctx.scoresPtr, winLen, maxScore);
+      wasm.attnVAcc(
+        ctx.scoresPtr,
+        decodeVPtr + kvByteOff,
+        kStrideBytes,
+        ctx.attnStepPtr + hByteOff,
+        winLen,
+        hd
+      );
     }
 
-    const oProj = wasmGemv(ctx, layer.oPtr, attnOut, 0, qd, H);
-    for (let d = 0; d < H; d++) h[d] += oProj[d];
+    wasm.gemv(layer.oPtr, ctx.attnStepPtr, ctx.oOutPtr, H, qd);
+    wasm.vecAdd(ctx.hPtr, ctx.oOutPtr, H);
 
     // 2. MLP (SwiGLU)
-    rmsnormInto(h, 0, layer.postAttnNorm, normBuf, 0, H, cfg.rmsNormEps);
-    const gateUp = wasmGemv(ctx, layer.gateUpPtr, normBuf, 0, H, 2 * inter);
-    for (let j = 0; j < inter; j++) {
-      const g = gateUp[j];
-      const u = gateUp[inter + j];
-      const silu = g / (1.0 + Math.exp(-g));
-      mlpAct[j] = silu * u;
-    }
-    const down = wasmGemv(ctx, layer.downPtr, mlpAct, 0, inter, H);
-    for (let d = 0; d < H; d++) h[d] += down[d];
+    wasm.rmsnorm(ctx.hPtr, layer.postAttnNormPtr, ctx.normPtr, H, cfg.rmsNormEps, true);
+    wasm.gemv(layer.gateUpPtr, ctx.normPtr, ctx.gateUpStepPtr, 2 * inter, H);
+    wasm.swiglu(ctx.gateUpStepPtr, ctx.gateUpStepPtr + inter * 4, ctx.mlpActPtr, inter);
+    wasm.gemv(layer.downPtr, ctx.mlpActPtr, ctx.oOutPtr, H, inter);
+    wasm.vecAdd(ctx.hPtr, ctx.oOutPtr, H);
   }
 
   cache.length = t + 1;
+  ctx.wasmKvNextT = t + 1;
 
+  if (!computeLogits) return;
+
+  wasm.rmsnorm(ctx.hPtr, weights.finalNormPtr, ctx.normPtr, H, cfg.rmsNormEps, true);
+  wasm.gemv(weights.lmHeadPtr, ctx.normPtr, ctx.yPtr, cfg.vocabSize, H);
+}
+
+/**
+ * Single-step cached forward pass at sequence position `t` given history `ids[0..t]`.
+ * Returns a fresh Float32Array of logits [vocabSize] if `computeLogits` is true (or empty Float32Array).
+ */
+export function forwardStepCached(
+  ctx: Boris2CpuContext,
+  cache: CpuKvCache,
+  ids: ArrayLike<number>,
+  t: number,
+  computeLogits: boolean
+): Float32Array {
+  forwardStepCachedToWasm(ctx, cache, ids, t, computeLogits);
   if (!computeLogits) {
     return new Float32Array(0);
   }
-
-  rmsnormInto(h, 0, weights.finalNorm, normBuf, 0, H, cfg.rmsNormEps);
-  const logitsView = wasmGemv(ctx, weights.lmHeadPtr, normBuf, 0, H, cfg.vocabSize);
-  const logits = new Float32Array(cfg.vocabSize);
-  logits.set(logitsView);
+  const yBase = ctx.yPtr >>> 2;
+  const logits = new Float32Array(ctx.cfg.vocabSize);
+  logits.set(ctx.wasm.f32View().subarray(yBase, yBase + ctx.cfg.vocabSize));
   return logits;
+}
+
+function forwardStepCachedGreedy(
+  ctx: Boris2CpuContext,
+  cache: CpuKvCache,
+  ids: ArrayLike<number>,
+  t: number,
+  suppressIds?: number[]
+): number {
+  forwardStepCachedToWasm(ctx, cache, ids, t, true);
+  if (suppressIds && suppressIds.length > 0) {
+    const yBase = ctx.yPtr >>> 2;
+    applySuppressedTokensInPlace(
+      ctx.wasm.f32View().subarray(yBase, yBase + ctx.cfg.vocabSize),
+      suppressIds
+    );
+  }
+  return ctx.wasm.argmax(ctx.yPtr, ctx.cfg.vocabSize);
 }
 
 /**
@@ -762,14 +893,12 @@ export function forwardPrefillBatch(
     const kBaseWasm = ctx.kMatPtr >>> 2;
     const vBaseWasm = ctx.vMatPtr >>> 2;
     const aBaseWasm = ctx.attnMatPtr >>> 2;
-    const sBaseWasm = ctx.scoresPtr >>> 2;
 
     f32.set(qAll, qBaseWasm);
     f32.set(kCache.subarray(0, nTokens * kd), kBaseWasm);
     f32.set(vCache.subarray(0, nTokens * kd), vBaseWasm);
 
     const kStrideBytes = kd * 4;
-    const scoresView = f32.subarray(sBaseWasm, sBaseWasm + nTokens);
 
     for (let t = 0; t < nTokens; t++) {
       const ds = docStarts[t];
@@ -793,16 +922,7 @@ export function forwardPrefillBatch(
           scale
         );
 
-        let sumExp = 0;
-        for (let s = 0; s < winLen; s++) {
-          const e = Math.exp(scoresView[s] - maxScore);
-          scoresView[s] = e;
-          sumExp += e;
-        }
-        const invSum = 1.0 / sumExp;
-        for (let s = 0; s < winLen; s++) {
-          scoresView[s] *= invSum;
-        }
+        ctx.wasm.softmax(ctx.scoresPtr, winLen, maxScore);
 
         ctx.wasm.attnVAcc(
           ctx.scoresPtr,
@@ -1075,16 +1195,7 @@ async function forwardPrefillBatchAsync(
           scale
         );
 
-        let sumExp = 0;
-        for (let s = 0; s < winLen; s++) {
-          const e = Math.exp(scoresView[s] - maxScore);
-          scoresView[s] = e;
-          sumExp += e;
-        }
-        const invSum = 1.0 / sumExp;
-        for (let s = 0; s < winLen; s++) {
-          scoresView[s] *= invSum;
-        }
+        ctx.wasm.softmax(ctx.scoresPtr, winLen, maxScore);
 
         ctx.wasm.attnVAcc(
           ctx.scoresPtr,
@@ -1285,12 +1396,17 @@ export class Boris2CpuEngine implements InferenceEngine {
           ? createSeededRandom(req.seed)
           : Math.random;
 
+      const hasRepPenalty = (req.repetitionPenalty ?? 1.0) > 1.0;
+      const isGreedy =
+        req.doSample === false || req.temperature <= 0 || !Number.isFinite(req.temperature);
+      const fastGreedy = isGreedy && !hasRepPenalty;
+      let precomputedGreedyId = -1;
+
       for (let step = 0; step < maxNew && !this.aborted && finishReason !== 'abort'; step++) {
         let nextId: number;
-        const hasRepPenalty = (req.repetitionPenalty ?? 1.0) > 1.0;
-        const isGreedy =
-          req.doSample === false || req.temperature <= 0 || !Number.isFinite(req.temperature);
-        if (isGreedy && !hasRepPenalty) {
+        if (fastGreedy && precomputedGreedyId >= 0) {
+          nextId = precomputedGreedyId;
+        } else if (fastGreedy) {
           const yBase = this.ctx.yPtr >>> 2;
           const f32 = this.ctx.wasm.f32View();
           f32.set(lastLogits, yBase);
@@ -1372,7 +1488,17 @@ export class Boris2CpuEngine implements InferenceEngine {
           }
         }
 
-        lastLogits = forwardStepCached(this.ctx, cache, ids, ids.length - 1, true);
+        if (fastGreedy) {
+          precomputedGreedyId = forwardStepCachedGreedy(
+            this.ctx,
+            cache,
+            ids,
+            ids.length - 1,
+            suppressIds
+          );
+        } else {
+          lastLogits = forwardStepCached(this.ctx, cache, ids, ids.length - 1, true);
+        }
       }
 
       if (this.aborted) {
@@ -1554,6 +1680,7 @@ export class Boris2CpuEngine implements InferenceEngine {
 
       for (let step = 0; !this.aborted; step++) {
         let activeCount = 0;
+        const decodeSlots: CpuSwarmSlot[] = [];
         for (const slot of slots) {
           if (!slot || slot.done) continue;
           activeCount++;
@@ -1608,13 +1735,7 @@ export class Boris2CpuEngine implements InferenceEngine {
           }
 
           if (!slot.done) {
-            slot.lastLogits = forwardStepCached(
-              this.ctx,
-              slot.cache,
-              slot.ids,
-              slot.ids.length - 1,
-              true
-            );
+            decodeSlots.push(slot);
           } else {
             if (slot.finishReason !== 'stop') {
               const tail = slot.streamDec.flush();
@@ -1628,6 +1749,19 @@ export class Boris2CpuEngine implements InferenceEngine {
         }
 
         if (activeCount === 0) break;
+
+        if (decodeSlots.length === 1) {
+          const onlySlot = decodeSlots[0];
+          onlySlot.lastLogits = forwardStepCached(
+            this.ctx,
+            onlySlot.cache,
+            onlySlot.ids,
+            onlySlot.ids.length - 1,
+            true
+          );
+        } else if (decodeSlots.length > 1) {
+          forwardSwarmStepBatchBoris2(this.ctx, decodeSlots);
+        }
 
         const now = performance.now();
         if (now - lastYieldMs >= 16) {
@@ -1759,5 +1893,251 @@ export class Boris2CpuEngine implements InferenceEngine {
 
   public getStatus(): EngineStatus {
     return { ...this.status };
+  }
+}
+
+export interface Boris2SwarmBatchSlot {
+  ids: number[];
+  cache: CpuKvCache;
+  lastLogits: Float32Array;
+}
+
+export function forwardSwarmStepBatchBoris2(
+  ctx: Boris2CpuContext,
+  slots: Boris2SwarmBatchSlot[]
+): void {
+  const { cfg, weights, scratch, wasm } = ctx;
+  const B = slots.length;
+  const H = cfg.hiddenSize;
+  const hd = cfg.headDim;
+  const qd = cfg.numAttentionHeads * hd;
+  const kd = cfg.numKeyValueHeads * hd;
+  const qkvDim = qd + 2 * kd;
+  const inter = cfg.intermediateSize;
+  const scale = 1.0 / Math.sqrt(hd);
+  const kvRatio = cfg.numAttentionHeads / cfg.numKeyValueHeads;
+
+  ctx.wasmKvNextT = -1;
+
+  const tPos = new Int32Array(B);
+  const docStarts = new Int32Array(B);
+  const inDocPos = new Int32Array(B);
+  const hBatch = new Float32Array(B * H);
+
+  for (let b = 0; b < B; b++) {
+    const slot = slots[b];
+    const t = slot.ids.length - 1;
+    const tokenId = slot.ids[t];
+    if (!Number.isInteger(tokenId) || tokenId < 0 || tokenId >= cfg.vocabSize) {
+      throw new Error(`Token ID out of range (${tokenId}) for vocabSize ${cfg.vocabSize}`);
+    }
+    const isBoundary =
+      t === 0 || (cfg.eosResetsContext && slot.ids[t - 1] === cfg.eosTokenId);
+    if (isBoundary) {
+      slot.cache.docStart = t;
+    }
+    tPos[b] = t;
+    docStarts[b] = slot.cache.docStart;
+    inDocPos[b] = t - slot.cache.docStart;
+    hBatch.set(weights.embedTokens.subarray(tokenId * H, (tokenId + 1) * H), b * H);
+  }
+
+  const normBatch = new Float32Array(B * H);
+  const qkvBatch = new Float32Array(B * qkvDim);
+  const attnBatch = new Float32Array(B * qd);
+  const mlpBatch = new Float32Array(B * inter);
+  const { qkvConv, ngramBuf } = scratch;
+  const kStrideBytes = kd * 4;
+
+  for (let li = 0; li < cfg.numHiddenLayers; li++) {
+    if (li === cfg.ngramInsertAfter) {
+      for (let b = 0; b < B; b++) {
+        const slot = slots[b];
+        const t = tPos[b];
+        const pos = inDocPos[b];
+        computeNgramResidual(
+          ctx,
+          slot.ids[t],
+          t >= 1 ? slot.ids[t - 1] : 0,
+          t >= 2 ? slot.ids[t - 2] : 0,
+          pos >= 1,
+          pos >= 2,
+          ngramBuf
+        );
+        const hBase = b * H;
+        for (let d = 0; d < H; d++) hBatch[hBase + d] += ngramBuf[d];
+      }
+    }
+
+    const layer = weights.layers[li];
+
+    for (let b = 0; b < B; b++) {
+      rmsnormInto(hBatch, b * H, layer.inputNorm, normBatch, b * H, H, cfg.rmsNormEps);
+    }
+
+    for (let off = 0; off < B; off += PREFILL_CHUNK) {
+      const cnt = Math.min(PREFILL_CHUNK, B - off);
+      const view = wasmGemmChunk(
+        ctx,
+        layer.qkvPtr,
+        normBatch.subarray(off * H, (off + cnt) * H),
+        H,
+        qkvDim,
+        cnt
+      );
+      qkvBatch.set(view, off * qkvDim);
+    }
+
+    const f32 = wasm.f32View();
+    const qStepIdx = ctx.qStepPtr >>> 2;
+    const kStepIdx = ctx.kStepPtr >>> 2;
+    const vStepIdx = ctx.vStepPtr >>> 2;
+    const kMatIdx = ctx.kMatPtr >>> 2;
+    const vMatIdx = ctx.vMatPtr >>> 2;
+    const aStepIdx = ctx.attnStepPtr >>> 2;
+
+    for (let b = 0; b < B; b++) {
+      const slot = slots[b];
+      const t = tPos[b];
+      const ds = docStarts[b];
+      const pos = inDocPos[b];
+      const rawPrev = slot.cache.rawPrev[li];
+
+      applyCanonAndRope(
+        qkvBatch,
+        b * qkvDim,
+        pos >= 1 ? rawPrev : null,
+        0,
+        pos >= 2 ? rawPrev : null,
+        qkvDim,
+        layer.canon,
+        ctx.ropeCos,
+        ctx.ropeSin,
+        pos,
+        cfg,
+        qkvConv,
+        f32,
+        qStepIdx,
+        f32,
+        kStepIdx,
+        f32,
+        vStepIdx
+      );
+
+      rawPrev.copyWithin(qkvDim, 0, qkvDim);
+      rawPrev.set(qkvBatch.subarray(b * qkvDim, (b + 1) * qkvDim), 0);
+
+      const kCache = slot.cache.k[li];
+      const vCache = slot.cache.v[li];
+      kCache.set(f32.subarray(kStepIdx, kStepIdx + kd), t * kd);
+      vCache.set(f32.subarray(vStepIdx, vStepIdx + kd), t * kd);
+
+      const winLen = t - ds + 1;
+      const kvStart = ds * kd;
+      const kvEnd = (t + 1) * kd;
+      f32.set(kCache.subarray(kvStart, kvEnd), kMatIdx);
+      f32.set(vCache.subarray(kvStart, kvEnd), vMatIdx);
+
+      for (let head = 0; head < cfg.numAttentionHeads; head++) {
+        const hByteOff = head * hd * 4;
+        const kvHead = Math.floor(head / kvRatio);
+        const kvByteOff = kvHead * hd * 4;
+
+        const maxScore = wasm.attnQk(
+          ctx.qStepPtr + hByteOff,
+          ctx.kMatPtr + kvByteOff,
+          kStrideBytes,
+          ctx.scoresPtr,
+          winLen,
+          hd,
+          scale
+        );
+        wasm.softmax(ctx.scoresPtr, winLen, maxScore);
+        wasm.attnVAcc(
+          ctx.scoresPtr,
+          ctx.vMatPtr + kvByteOff,
+          kStrideBytes,
+          ctx.attnStepPtr + hByteOff,
+          winLen,
+          hd
+        );
+      }
+
+      attnBatch.set(f32.subarray(aStepIdx, aStepIdx + qd), b * qd);
+    }
+
+    for (let off = 0; off < B; off += PREFILL_CHUNK) {
+      const cnt = Math.min(PREFILL_CHUNK, B - off);
+      const oView = wasmGemmChunk(
+        ctx,
+        layer.oPtr,
+        attnBatch.subarray(off * qd, (off + cnt) * qd),
+        qd,
+        H,
+        cnt
+      );
+      const base = off * H;
+      for (let i = 0; i < cnt * H; i++) hBatch[base + i] += oView[i];
+    }
+
+    for (let b = 0; b < B; b++) {
+      rmsnormInto(hBatch, b * H, layer.postAttnNorm, normBatch, b * H, H, cfg.rmsNormEps);
+    }
+
+    const twoInter = 2 * inter;
+    for (let off = 0; off < B; off += PREFILL_CHUNK) {
+      const cnt = Math.min(PREFILL_CHUNK, B - off);
+      const guView = wasmGemmChunk(
+        ctx,
+        layer.gateUpPtr,
+        normBatch.subarray(off * H, (off + cnt) * H),
+        H,
+        twoInter,
+        cnt
+      );
+      for (let b = 0; b < cnt; b++) {
+        const guBase = b * twoInter;
+        const mBase = (off + b) * inter;
+        for (let j = 0; j < inter; j++) {
+          const g = guView[guBase + j];
+          const u = guView[guBase + inter + j];
+          mlpBatch[mBase + j] = (g / (1.0 + Math.exp(-g))) * u;
+        }
+      }
+    }
+
+    for (let off = 0; off < B; off += PREFILL_CHUNK) {
+      const cnt = Math.min(PREFILL_CHUNK, B - off);
+      const dView = wasmGemmChunk(
+        ctx,
+        layer.downPtr,
+        mlpBatch.subarray(off * inter, (off + cnt) * inter),
+        inter,
+        H,
+        cnt
+      );
+      const base = off * H;
+      for (let i = 0; i < cnt * H; i++) hBatch[base + i] += dView[i];
+    }
+  }
+
+  for (let b = 0; b < B; b++) {
+    slots[b].cache.length = tPos[b] + 1;
+    rmsnormInto(hBatch, b * H, weights.finalNorm, normBatch, b * H, H, cfg.rmsNormEps);
+  }
+
+  for (let off = 0; off < B; off += LM_CHUNK) {
+    const cnt = Math.min(LM_CHUNK, B - off);
+    const lv = wasmGemmChunk(
+      ctx,
+      weights.lmHeadPtr,
+      normBatch.subarray(off * H, (off + cnt) * H),
+      H,
+      cfg.vocabSize,
+      cnt
+    );
+    for (let b = 0; b < cnt; b++) {
+      slots[off + b].lastLogits.set(lv.subarray(b * cfg.vocabSize, (b + 1) * cfg.vocabSize));
+    }
   }
 }

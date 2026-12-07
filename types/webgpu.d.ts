@@ -45,6 +45,11 @@ type GPUBufferUsageFlags = number;
 
 interface GPUBindGroupLayout {}
 interface GPUBindGroup {}
+interface GPUBufferBinding {
+  buffer: GPUBuffer;
+  offset?: number;
+  size?: number;
+}
 
 interface GPUComputePipeline {
   getBindGroupLayout(index: number): GPUBindGroupLayout;
@@ -104,7 +109,7 @@ interface GPUDevice {
   }): GPUBuffer;
   createBindGroup(descriptor: {
     layout: GPUBindGroupLayout;
-    entries: Array<{ binding: number; resource: { buffer: GPUBuffer } }>;
+    entries: Array<{ binding: number; resource: GPUBufferBinding }>;
   }): GPUBindGroup;
   createCommandEncoder(): GPUCommandEncoder;
   pushErrorScope(filter: GPUErrorFilter): void;
