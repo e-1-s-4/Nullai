@@ -132,29 +132,42 @@ test('Model manifests configure Boris-2-Think, Boris-2, and KLM 1.6 accurately',
   const baseTok = BORIS2_MANIFEST.files.find((f) => f.id === 'tokenizer')!;
   assert.equal(thinkTok.sha256, baseTok.sha256);
 
-  // HF recommended generation settings & provenance per model
-  assert.equal(getRecommendedSettings('boris-2-think').temperature, 0.7);
-  assert.equal(getRecommendedSettings('boris-2-think').topP, 0.9);
-  assert.equal(getRecommendedSettings('boris-2-think').repetitionPenalty, 1.1);
-  assert.equal(getRecommendedSettings('boris-2-think').maxNewTokens, 512);
+  // HF Model Card defaults, provenance, and generation_config.json profiles per model
+  assert.equal(getRecommendedSettings('boris-2-think').doSample, false);
+  assert.equal(getRecommendedSettings('boris-2-think').temperature, 0);
+  assert.equal(getRecommendedSettings('boris-2-think').topP, 1.0);
+  assert.equal(getRecommendedSettings('boris-2-think').topK, 0);
+  assert.equal(getRecommendedSettings('boris-2-think').repetitionPenalty, 1.0);
+  assert.equal(getRecommendedSettings('boris-2-think').maxNewTokens, 200);
   assert.equal(getRecommendedSettings('boris-2-think').reasoningEnabled, true);
   assert.equal(getRecommendedSettings('boris-2-think').promptMode, 'qa');
-  assert.equal(getRecommendedSettings('boris-2-think').provenance.temperature, 'generation_config');
+  assert.equal(getRecommendedSettings('boris-2-think').provenance.doSample, 'model_card');
+  assert.equal(getRecommendedSettings('boris-2-think').provenance.temperature, 'model_card');
+  assert.equal(getRecommendedSettings('boris-2-think').generationConfigDefaults.temperature, 0.7);
+  assert.equal(getRecommendedSettings('boris-2-think').generationConfigDefaults.maxNewTokens, 512);
 
-  assert.equal(getRecommendedSettings('boris-2').temperature, 0.8);
-  assert.equal(getRecommendedSettings('boris-2').topP, 0.95);
+  assert.equal(getRecommendedSettings('boris-2').doSample, false);
+  assert.equal(getRecommendedSettings('boris-2').temperature, 0);
+  assert.equal(getRecommendedSettings('boris-2').topP, 1.0);
+  assert.equal(getRecommendedSettings('boris-2').topK, 0);
   assert.equal(getRecommendedSettings('boris-2').repetitionPenalty, 1.0);
-  assert.equal(getRecommendedSettings('boris-2').maxNewTokens, 128);
+  assert.equal(getRecommendedSettings('boris-2').maxNewTokens, 40);
   assert.equal(getRecommendedSettings('boris-2').reasoningEnabled, false);
   assert.equal(getRecommendedSettings('boris-2').promptMode, 'completion');
+  assert.equal(getRecommendedSettings('boris-2').provenance.doSample, 'model_card');
   assert.equal(getRecommendedSettings('boris-2').provenance.repetitionPenalty, 'app_default');
+  assert.equal(getRecommendedSettings('boris-2').generationConfigDefaults.temperature, 0.8);
+  assert.equal(getRecommendedSettings('boris-2').generationConfigDefaults.maxNewTokens, 128);
 
+  assert.equal(getRecommendedSettings('klm-1.6').doSample, true);
   assert.equal(getRecommendedSettings('klm-1.6').temperature, 0.7);
   assert.equal(getRecommendedSettings('klm-1.6').topP, 0.9);
+  assert.equal(getRecommendedSettings('klm-1.6').topK, 0);
   assert.equal(getRecommendedSettings('klm-1.6').repetitionPenalty, 1.0);
   assert.equal(getRecommendedSettings('klm-1.6').maxNewTokens, 200);
   assert.equal(getRecommendedSettings('klm-1.6').reasoningEnabled, false);
   assert.equal(getRecommendedSettings('klm-1.6').promptMode, 'completion');
+  assert.equal(getRecommendedSettings('klm-1.6').provenance.doSample, 'generation_config');
   assert.equal(getRecommendedSettings('klm-1.6').provenance.suppressedTokenIds, 'app_default');
 });
 

@@ -4,35 +4,33 @@
 
 | Property | Value |
 |---|---|
+| **Branch** | `fix/nullai-overhaul` |
 | **OS / Kernel** | Linux `4.19.0-gvisor` (`x64`) |
 | **Node.js / npm** | `v22.23.5` / `npm 10.9.9` |
-| **GPU / WebGPU in Container** | No physical GPU adapter (`hasGpu: false`) |
-| **Container Network Access** | Verification runs performed offline against unit/kernel/build suites; HF safetensors cache `.cache/boris2/` not present in container |
+| **Browser Runtime Tested** | Chromium Headless (`chrome-headless-shell`, `wasm-cpu` FP32 backend) |
+| **GPU / WebGPU in Container** | No physical GPU adapter (`hasGpu: false`, `navigator.gpu.requestAdapter() === null`) |
+| **Local Model Caches (`.cache/`)** | All 3 pinned HF models downloaded & verified (`boris2`, `boris2-base`, `klm-1.6`) |
 
 ---
 
-## 2. Overhaul Milestones Completed (`overhaul/nullai`)
+## 2. Milestones Completed (`fix/nullai-overhaul`)
 
-1. **Repository Audit (`docs/AUDIT.md`):** Cataloged Critical, High, Medium, and Low issues across inference shaders, OPFS range resume, model preset inheritance, prompt engineering, DB migrations, UI selector performance, accessibility, repo hygiene, and documentation.
-2. **Inference & Downloader Fixes (`lib/inference/*`, `workers/inference.worker.ts`):**
-   - Fixed KLM 1.6 `WGSL_GDN_ONORM` shader (`g1Bias[d]` -> `g1Bias[idx]`) so zero-centered gated RMSNorm scales all 512 channels across all 4 GDN heads (`tests/klm-model.test.ts`).
-   - Added `vocabSize` bounds validation, `unloading` guards, and `try/finally` `mapAsync` `unmap()` guards across `klm-webgpu.ts`, `boris2-webgpu.ts`, `klm-cpu.ts`, and `boris2-cpu.ts`.
-   - Replaced inline max loops with `NaN`/`Infinity`-safe `argmaxLogits`.
-   - Implemented strict HTTP `206` `Content-Range` parsing (`parseContentRange`) and lazy invalidation of stale `manifest-verified.json` markers in `lib/inference/downloader.ts`.
-3. **Model Presets, DB v3, Continuation & Swarm (`lib/model/manifest.ts`, `lib/chat/*`, `lib/store/app-store.ts`, `lib/inference/agent-swarm.ts`):**
-   - Aligned `boris-2-think`, `boris-2`, and `klm-1.6` HF presets with explicit per-field `provenance` and `limitations`; set `KLM_1_6_MANIFEST.supportsThinkingTokens = false` and defaulted base models to `promptMode: 'completion'`.
-   - Removed synthetic `'Assistant: Let me think step by step.'` prompt filler, clamped `reasoningEnabled` on non-reasoning models, and implemented `buildContinuePrompt` + `continueAssistantNode`.
-   - Upgraded IndexedDB to `DB_VERSION = 3` (`modelConfigs` per `ModelId`, `defaultSettings.enableWebTools = false`, non-destructive `v1/v2 -> v3` migration) with automated migration tests.
-   - Skipped ChatML-dependent Swarm router/judge calls for non-ChatML base models and removed silent `temperature <= 0` overrides.
-4. **UI/UX, Selector Hygiene & Accessibility (`components/*`, `app/about/page.tsx`, `app/diagnostics/page.tsx`):**
-   - Switched Zustand subscriptions to `useShallow` primitives, memoized `MessageItem`, `MarkdownContent`, `LiveTokensPerSecBadge`, and `LiveContextMeter`, and cleaned up copy timer refs.
-   - Added **Continue** button on interrupted/length-capped/completion assistant responses, **HF Preset Provenance** badges and one-click per-model reset in `SettingsModal`, locked `<think>` reasoning toggle on non-reasoning models, separated Local vs Optional Internet Tools, added `SearchModal` keyboard focus trap, removed decorative `border-l-2` stripes, and separated PyTorch Fixture Parity vs Native Browser Self-Check on `/diagnostics`.
-5. **Repo Hygiene, CI & PWA (`package-lock.json`, `.github/workflows/static.yml`, `public/sw.js`):**
-   - Standardized on Node 22 + `npm` (`package-lock.json`), removed `bun.lock`, `.eslintrc.json`, tracked `tsconfig.tsbuildinfo`, duplicate root `favicon.ico`, and unused `firebase-tools`.
-   - Updated `.github/workflows/static.yml` to run `npm ci`, `npm run lint`, `npx tsc --noEmit`, `npm test`, and static export; bumped `public/sw.js` to `null-ai-shell-v8` with trailing-slash offline fallback.
+1. **Full Repository Audit (`docs/AUDIT.md`):** Identified and resolved `C4–C5`, `H5–H6`, `M3–M4`, `L1–L2`, plus four live-E2E bugs (`M5–M8`).
+2. **HF Model Card Preset & Provenance Alignment (`lib/model/manifest.ts`, `components/SettingsModal.tsx`):**
+   - Aligned `BORIS2_THINK_MANIFEST` (`doSample=false, temp=0, max=200`) and `BORIS2_MANIFEST` (`doSample=false, temp=0, max=40`) with HF Model Cards, retained `generation_config.json` profiles behind one-click **Apply HF `generation_config`**, kept `KLM_1_6_MANIFEST` on `doSample=true, temp=0.7, top_p=0.9, max=200`, and updated sliders to `min=16, step=8`.
+3. **Full PyTorch FP32 Reference Parity Across All 3 Models (`scripts/generate-reference.py`, `fixtures/`, `public/fixtures/`, `tests/inference-parity.test.ts`, `workers/inference.worker.ts`, `app/diagnostics/page.tsx`):**
+   - Generated PyTorch FP32 reference JSON bundles and full-vocab logits binaries for `boris-2-think` (12 prompts), `boris-2` (6 prompts), and `klm-1.6` (6 prompts), including `<eos>` boundary resets and near-2048 context limits.
+   - Replaced native self-check fallbacks in `/diagnostics/` and `inference.worker.ts` with real 3-model PyTorch parity checks (including exact length-cap handling via `referenceStoppedEarly`).
+4. **Decoder (`sampling.ts`) & IndexedDB `v4` Per-Model Persistence (`lib/chat/db.ts`, `lib/chat/export-import.ts`, `lib/inference/agent-swarm.ts`):**
+   - Implemented `doSample`, `topK` pre-filtering prior to `topP`, `p > 0` probability support, and Mulberry32 `createSeededRandom(seed)` across all 4 CPU/WebGPU engines and `runAgentSwarm()`.
+   - Upgraded IndexedDB to `DB_VERSION = 4` (`modelConfigs` per model ID, non-destructive `v1/v2/v3 -> v4` migration), fixed async `selectActiveModel()` race vs `downloadAndStart()`, and extended strict `zod` export validation.
+5. **OPFS Download Guards, Service Worker & GitHub Pages `/Nullai/` Fixes (`lib/inference/downloader.ts`, `next.config.ts`, `public/sw.js`):**
+   - Added per-model `navigator.locks`, `written === byteLength` OPFS write/quota guard (catching Chromium's `0xFFFFFFFF` quota failure cleanly), and pre-truncate `actualSize` reporting.
+   - Exported `env: { NEXT_PUBLIC_BASE_PATH: basePath }` in `next.config.ts` so `/Nullai/sw.js` (`null-ai-shell-v9`) and `/Nullai/fixtures/*` resolve properly under GitHub Pages `GITHUB_PAGES=true`.
+6. **UI/UX Polish & Visual Inspection (`components/ChatWorkspace.tsx`, `SearchModal.tsx`, `SettingsModal.tsx`):**
+   - Fixed Send/Stop button React `key` transition flash, improved modal backdrop/border separation, removed duplicate native Chromium `×` clear button on `SearchModal`, and inspected `22` captured screenshots across viewports and themes (`docs/screenshots/`).
 
 ---
 
-## 3. Historical Hardware/Container Limitations
-- Container runtime has no WebGPU adapter (`navigator.gpu` hardware execution cannot execute here) and no `.cache/boris2/model.safetensors` PyTorch download cache.
-- Previously recorded PyTorch FP32 `boris-2-think` parity (`npm run test:parity` 12/12 fixtures) and desktop WebGPU hardware checks must be re-run in an environment with downloaded weights (`npm run test:parity`) and desktop Chrome/Edge (`/diagnostics`, `docs/MANUAL_TESTING.md`).
+## 3. Hardware Environment Scope
+- Headless Chromium inside this Linux container exposes no physical WebGPU adapter (`No available adapters` -> `CPU / WASM (no GPU adapter)`). Therefore all browser E2E, Service Worker offline, and `/diagnostics/` runs executed against **real FP32 `wasm-cpu`**, while **`boris2-webgpu.ts` and `klm-webgpu.ts` hardware GPU shader execution remain UNVERIFIED (ENV)** until executed manually on desktop Chrome/Edge (`docs/MANUAL_TESTING.md`).

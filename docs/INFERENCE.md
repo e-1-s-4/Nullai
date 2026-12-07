@@ -11,7 +11,8 @@
   - `config.json`: `828` B (`2f5a564dfc962d84e0eba44e2cd39858d5723d1037406df0be7ed09f4b626211`)
   - `tokenizer_config.json`: `382` B (`28d766252487e4967c7516480d5b815e8d36aecf6fede2bc27e8edf4a38529a3`)
   - `generation_config.json`: `215` B (`de921794d98098a8dfc912c654c73ad57d7f63ec701e847c2be1e8d5f2433eba`)
-- **HF Preset:** `temperature = 0.7`, `top_p = 0.9`, `repetition_penalty = 1.1`, `max_new_tokens = 512`, `promptMode = 'qa'`, `reasoningEnabled = true`, stop string `['<|im_end|>']`.
+- **Default Preset (HF Model Card):** `doSample = false`, `temperature = 0`, `top_p = 1.0`, `top_k = 0`, `repetition_penalty = 1.0`, `max_new_tokens = 200`, `promptMode = 'qa'`, `reasoningEnabled = true`, stop string `['<|im_end|>']`.
+- **Optional `generation_config.json` Preset:** `doSample = true`, `temperature = 0.7`, `top_p = 0.9`, `repetition_penalty = 1.1`, `max_new_tokens = 512`.
 
 ### 1.2 `opencerebral/Boris-2` (`boris-2`)
 - **Commit:** `118661fe24f6234eaaad7b71324cfb146de46764` (Apache-2.0)
@@ -22,7 +23,8 @@
   - `config.json`: `828` B (`2f5a564dfc962d84e0eba44e2cd39858d5723d1037406df0be7ed09f4b626211`)
   - `tokenizer_config.json`: `194` B (`b02ba3e9c9b655866177c6d4afc15ade0c5d72e02dff585d05988bae8e45995d`)
   - `generation_config.json`: `188` B (`0145b8e6bc5cb4af40c0fbafffcb232b1e4929775bc2aa43e660e15fd6c99701`)
-- **HF Preset:** `temperature = 0.8`, `top_p = 0.95`, `repetition_penalty = 1.0`, `max_new_tokens = 128`, `promptMode = 'completion'`, `reasoningEnabled = false`, stop strings `['<|endoftext|>', '<|im_end|>']`.
+- **Default Preset (HF Model Card):** `doSample = false`, `temperature = 0`, `top_p = 1.0`, `top_k = 0`, `repetition_penalty = 1.0`, `max_new_tokens = 40`, `promptMode = 'completion'`, `reasoningEnabled = false`, stop strings `['<|endoftext|>', '<|im_end|>']`.
+- **Optional `generation_config.json` Preset:** `doSample = true`, `temperature = 0.8`, `top_p = 0.95`, `repetition_penalty = 1.0`, `max_new_tokens = 128`.
 
 ### 1.3 `MinimaLabs/KLM-1.6` (`klm-1.6`)
 - **Commit:** `8fabc98abe194f7450cf19ed743caa7e85a4e5b0` (Apache-2.0)
@@ -33,7 +35,7 @@
   - `config.json`: `773` B (`b656237949276aa56ff7ad6a8902e4037175e52740704d4b02ee839204aa229e`)
   - `tokenizer_config.json`: `418` B (`e95f28f8dd89a2a1fc6efe32546d69666459ab4059b67cc9acbd98a0285574c3`)
   - `generation_config.json`: `798` B (`71a90d83fef081008ff991785f58c4ced3d0eadefdc88986495f94d5885bf2e2`)
-- **HF Preset:** `temperature = 0.7`, `top_p = 0.9`, `repetition_penalty = 1.0`, `max_new_tokens = 200`, `promptMode = 'completion'`, `reasoningEnabled = false`, suppressed token IDs `[0, 1, 4100..4159]`, stop strings `['<eos>', '<|im_end|>']`.
+- **HF Preset (Model Card & `generation_config.json`):** `doSample = true`, `temperature = 0.7`, `top_p = 0.9`, `top_k = 0`, `repetition_penalty = 1.0`, `max_new_tokens = 200`, `promptMode = 'completion'`, `reasoningEnabled = false`, suppressed token IDs `[0, 1, 4100..4159]`, stop strings `['<eos>', '<|im_end|>']`.
 
 ---
 
@@ -54,5 +56,5 @@
 
 ## 3. Runtime Safety, Integrity & Sampling Guards
 - **Bounds & Cleanup:** `boris2-*` and `klm-*` validate `tokenId >= 0 && tokenId < vocabSize`, guard against post-unload buffer reads, and wrap WebGPU `mapAsync` reads in `try/finally` `unmap()`.
-- **Numeric Safety:** `argmaxLogits` and `sampleFromLogits` ignore non-finite logits (`NaN`, `±Infinity`), enforce `suppressedTokenIds`, apply repetition penalty + top-p nucleus filtering, and handle greedy `temperature <= 0`.
+- **Numeric Safety & Deterministic Seed (`lib/inference/sampling.ts`):** `argmaxLogits` and `sampleFromLogits` ignore non-finite logits (`NaN`, `±Infinity`), enforce `suppressedTokenIds`, apply repetition penalty, `topK` pre-filtering prior to `topP` nucleus cutoff (`p > 0`), handle greedy (`doSample === false || temperature <= 0`), and support Mulberry32 `createSeededRandom(seed)`.
 - **Single-Threaded WASM (`wasm-gemv.ts`):** Emits `f32x4` SIMD kernels (`gemv_f32`, `gemm_f32`, `attn_qk_f32`, `attn_v_acc_f32`, `argmax_f32`) with automatic scalar fallback so no `COOP/COEP` headers are needed.

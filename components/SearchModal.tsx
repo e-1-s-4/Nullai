@@ -103,7 +103,7 @@ export function SearchModal() {
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
           transition={{ duration: 0.14 }}
-          className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 p-3 pt-6 sm:p-4 sm:pt-16"
+          className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 p-3 pt-6 backdrop-blur-[1px] sm:p-4 sm:pt-16"
           role="dialog"
           aria-modal="true"
           aria-label="Search conversations"
@@ -117,13 +117,13 @@ export function SearchModal() {
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.98, y: -6 }}
             transition={{ duration: 0.14 }}
-            className="w-full max-w-xl overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]"
+            className="w-full max-w-xl overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-2xl"
           >
             <div className="flex items-center gap-2 border-b border-[var(--border-subtle)] px-4 py-2">
               <Search className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
               <input
                 ref={inputRef}
-                type="search"
+                type="text"
                 role="combobox"
                 aria-autocomplete="list"
                 aria-expanded={hits.length > 0}

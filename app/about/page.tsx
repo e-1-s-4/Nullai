@@ -91,8 +91,14 @@ export default function AboutPage() {
                       <span className="font-mono tabular-nums">{formatBytes(m.totalDownloadBytes)}</span>
                     </div>
                     <div className="mt-2 flex flex-wrap gap-x-2.5 gap-y-0.5 border-t border-[var(--border-subtle)] pt-1.5 font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
-                      <span>HF: temp={rec.temperature}</span>
-                      <span>top_p={rec.topP}</span>
+                      {rec.doSample ? (
+                        <>
+                          <span>HF: temp={rec.temperature}</span>
+                          <span>top_p={rec.topP}</span>
+                        </>
+                      ) : (
+                        <span>HF: do_sample=False (temp=0)</span>
+                      )}
                       <span>rep={rec.repetitionPenalty}</span>
                       <span>max={rec.maxNewTokens}</span>
                       <span>{m.supportsChatML ? 'ChatML' : 'Continue'}</span>

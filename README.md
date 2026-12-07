@@ -21,20 +21,20 @@ All tokenization, neural network inference (`float32` on **WebGPU** primary or *
   - **KLM 1.6 (`lib/inference/klm-webgpu.ts`, `klm-cpu.ts`):** Custom WGSL & WASM F32 engines implementing 24-layer hybrid Gated DeltaNet-2 (18 linear recurrent layers with 4-tap conv1d + delta rule + gated RMSNorm) interleaved with GQA attention (6 layers every 4th block), Attention Residuals (`AttnRes`), and bigram/trigram N-gram memory.
 - **Resumable OPFS Download & Incremental SHA-256 Verification**
   - Streams pinned Hugging Face model files (`resolve/<commit>/...`) directly into the browser's **Origin Private File System (OPFS)**.
-  - Enforces strict HTTP `206 Partial Content` `Content-Range` validation for pause/resume (`lib/inference/downloader.ts`), streaming `hash-wasm` SHA-256 verification, and multi-tab protection via `navigator.locks`.
+  - Enforces strict HTTP `206 Partial Content` `Content-Range` validation for pause/resume (`lib/inference/downloader.ts`), OPFS write-byte verification, streaming `hash-wasm` SHA-256 verification, and multi-tab protection via `navigator.locks`.
 - **Chat Experience, Continuation, Branching & Multi-Model Modes**
   - Streaming `<think>...</think>` parser with collapsible reasoning drawer (`lib/chat/stream-parser.ts`) enabled strictly for `Boris-2-Think` (`isReasoningModel: true`).
   - Honest **Base Continuation** vs optional **Q&A** prompt framing for `Boris-2` and `KLM 1.6`, plus a **Continue** action on interrupted, length-capped, or completion assistant messages (`buildContinuePrompt`).
-  - Per-model Hugging Face preset inheritance with explicit field-level provenance badges (`HF generation_config`, `HF Model Card`, `App Default`, `Custom`) and one-click reset.
+  - Per-model Hugging Face preset inheritance (`DB_VERSION = 4` `modelConfigs`) with explicit `do_sample`, `temperature`, `top_p`, `top_k`, `repetition_penalty`, `max_new_tokens`, deterministic `seed`, field-level provenance (`HF generation_config`, `HF Model Card`, `App Default`, `Custom`), one-click **Apply HF `generation_config`**, and per-model reset.
   - Side-by-side **Compare** mode and **Agent Swarm** candidate drafting (ChatML-aware LLM router/judge on `Boris-2-Think`, deterministic local scoring on base models).
   - Sanitized Markdown, GFM tables, bundled `highlight.js` code blocks, and bundled `KaTeX` math (`components/MarkdownContent.tsx`).
 - **Offline-First Local Tools & Opt-In Internet Tools**
   - **Local Offline Tools (on by default):** Built-in arbitrary expression `Calculator` (`lib/tools/calculator.ts`) and device `Clock / timezone` helper.
   - **Optional Internet Tools (OFF by default):** `Web search` (Wikipedia / DuckDuckGo Instant Answer), `Read web pages` (Wikipedia / browser direct fetch with `lib/tools/ssrf-guard.ts`), and `Weather forecast` (Open-Meteo) require explicit user opt-in in Settings and are subject to browser CORS rules.
 - **Local Persistence, Search, PWA & Diagnostics**
-  - Versioned IndexedDB persistence (`DB_VERSION = 3` in `lib/chat/db.ts`) with non-destructive `v1/v2 -> v3` migration and reload recovery (`streaming -> interrupted`).
+  - Versioned IndexedDB persistence (`DB_VERSION = 4` in `lib/chat/db.ts`) with non-destructive `v1/v2/v3 -> v4` migration and reload recovery (`streaming -> interrupted`).
   - Instant client-side `MiniSearch` full-text search (`Ctrl/Cmd+K`), JSON (`zod`-validated) & Markdown export/import, and complete local wipe.
-  - Offline Service Worker (`public/sw.js`, `null-ai-shell-v8`) and `/diagnostics` hardware/parity benchmark suite.
+  - Offline Service Worker (`public/sw.js`, `null-ai-shell-v9`) with `/Nullai/` GitHub Pages base-path propagation (`next.config.ts`) and `/diagnostics` PyTorch FP32 reference parity suite for all three models.
 
 ---
 
@@ -48,7 +48,8 @@ All tokenization, neural network inference (`float32` on **WebGPU** primary or *
 | **Parameters / Architecture** | 144M · 31L Dense (`H=512`, `canon` + `Boris2NGram`) | 144M · 31L Dense (`H=512`, `canon` + `Boris2NGram`) | 99M · 24L Hybrid (GDN-2 + GQA + AttnRes + N-gram) |
 | **Role / Prompting** | ChatML Instruct + `<think>` reasoning | Pretrained Base (`Continuation` default, optional Q&A) | Pretrained Base (`Continuation` default, optional Q&A) |
 | **Context / Vocab** | `2048` tokens · `32,768` ByteLevel BPE | `2048` tokens · `32,768` ByteLevel BPE | `2048` tokens · `4,160` (`4,100` active) BPE |
-| **HF Preset Defaults** | `temp=0.7`, `top_p=0.9`, `rep=1.1`, `max=512` | `temp=0.8`, `top_p=0.95`, `rep=1.0`, `max=128` | `temp=0.7`, `top_p=0.9`, `rep=1.0`, `max=200` |
+| **Default HF Model Card Preset** | Greedy (`do_sample=False`, `temp=0`, `rep=1.0`, `max=200`) | Greedy (`do_sample=False`, `temp=0`, `rep=1.0`, `max=40`) | Sampling (`do_sample=True`, `temp=0.7`, `top_p=0.9`, `rep=1.0`, `max=200`) |
+| **HF `generation_config.json` Preset** | Sampling (`temp=0.7`, `top_p=0.9`, `rep=1.1`, `max=512`) | Sampling (`temp=0.8`, `top_p=0.95`, `rep=1.0`, `max=128`) | Sampling (`temp=0.7`, `top_p=0.9`, `rep=1.0`, `max=200`) |
 | **Download Size (5 files)** | `580,996,179` B (`581.0 MB`) | `580,995,964` B (`581.0 MB`) | `396,370,780` B (`396.4 MB`) |
 
 ### Important Limitations
@@ -80,16 +81,19 @@ npm ci                 # Install dependencies from package-lock.json
 npm run dev            # Local dev server at http://localhost:3000
 npm run lint           # ESLint check
 npx tsc --noEmit       # TypeScript typecheck
-npm test               # Unit test suite (9 suites)
+npm test               # Unit test suite (10 suites, 37 tests)
 npm run build          # Static production export -> ./out
 npm run build:gh-pages # Static export with GITHUB_PAGES=true (/Nullai base path)
 npm start              # Serve ./out locally via scripts/serve-static.mjs
 ```
 
-### PyTorch Reference Parity Suite (Optional Local Cache)
+### PyTorch Reference Parity Suite (All 3 Models)
 
 ```bash
-npm run test:parity    # Runs Boris-2-Think parity checks against fixtures/ (requires .cache/boris2 or downloads pinned files)
+npm run test:parity         # Runs full PyTorch FP32 parity across Boris-2-Think, Boris-2, and KLM 1.6
+npm run test:parity:think   # Runs Boris-2-Think parity (12 prompts)
+npm run test:parity:boris2  # Runs Boris-2 parity (6 prompts)
+npm run test:parity:klm     # Runs KLM 1.6 parity (6 prompts)
 ```
 
 For real GPU WebGPU verification on desktop Chrome/Edge, follow [`docs/MANUAL_TESTING.md`](docs/MANUAL_TESTING.md) via `/diagnostics`.
@@ -101,7 +105,7 @@ For real GPU WebGPU verification on desktop Chrome/Edge, follow [`docs/MANUAL_TE
 ```text
 app/
   page.tsx                     # Main workspace
-  diagnostics/page.tsx         # Tokenizer, parity & hardware diagnostics suite
+  diagnostics/page.tsx         # Tokenizer, PyTorch FP32 parity & hardware diagnostics suite
   about/page.tsx               # Model manifests, licenses & privacy overview
 components/                    # ChatWorkspace, FirstRunScreen, MessageItem, Sidebar, Modals, Markdown
 workers/
@@ -109,14 +113,14 @@ workers/
 lib/
   model/manifest.ts            # Single source of truth for Boris-2-Think, Boris-2, and KLM 1.6
   inference/                   # WebGPU & WASM CPU engines (boris2-* & klm-*), tokenizer, downloader, swarm
-  chat/                        # DB v3 migrations, tree branching, prompt builder, stream parser, search, export/import
+  chat/                        # DB v4 migrations, tree branching, prompt builder, stream parser, search, export/import
   tools/                       # Local calculator/clock & opt-in CORS web/weather tools + SSRF guard
   store/app-store.ts           # Zustand client state
 public/
   _headers                     # Static host CSP & WASM MIME headers
-  sw.js                        # Offline PWA service worker (null-ai-shell-v8)
+  sw.js                        # Offline PWA service worker (null-ai-shell-v9)
   manifest.json                # Web App Manifest & bundled icons
-  fixtures/                    # Diagnostics reference fixtures
-tests/                         # 9 unit test suites + PyTorch parity test
+  fixtures/                    # PyTorch FP32 diagnostics reference fixtures for all 3 models
+tests/                         # 10 unit test suites + 3-model PyTorch parity test
 docs/                          # Audit, Architecture, Decisions, Inference, Privacy, Progress & Verification
 ```

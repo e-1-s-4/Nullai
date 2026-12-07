@@ -1,13 +1,28 @@
 /**
- * Shared logits sampling utilities for Boris-2-Think CPU/WASM and WebGPU engines.
+ * Shared logits decoding and sampling utilities for CPU/WASM and WebGPU engines.
  */
 
 export interface SampleOptions {
+  doSample?: boolean;
   temperature: number;
   topP: number;
+  topK?: number;
   repetitionPenalty?: number;
   recentTokenIds?: ArrayLike<number>;
   suppressTokenIds?: ArrayLike<number>;
+}
+
+/**
+ * Deterministic Mulberry32 PRNG for reproducible seeded sampling.
+ */
+export function createSeededRandom(seed: number): () => number {
+  let state = (Math.trunc(seed) >>> 0) || 1;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }
 
 export function applySuppressedTokensInPlace(
@@ -69,7 +84,7 @@ export function sampleFromLogits(
     }
   }
 
-  if (opts.temperature <= 0 || !Number.isFinite(opts.temperature)) {
+  if (opts.doSample === false || opts.temperature <= 0 || !Number.isFinite(opts.temperature)) {
     return argmaxLogits(working);
   }
 
@@ -110,7 +125,7 @@ export function sampleFromLogits(
   const indexed: Array<{ id: number; p: number }> = [];
   for (let i = 0; i < V; i++) {
     const p = probs[i] * invSum;
-    if (p > 1e-7) indexed.push({ id: i, p });
+    if (p > 0) indexed.push({ id: i, p });
   }
 
   if (indexed.length === 0) {
@@ -119,11 +134,26 @@ export function sampleFromLogits(
 
   indexed.sort((a, b) => b.p - a.p || a.id - b.id);
 
+  // Top-k truncation (0 disables top-k filtering)
+  if (opts.topK !== undefined && Number.isFinite(opts.topK) && opts.topK >= 1) {
+    const k = Math.max(1, Math.floor(opts.topK));
+    if (indexed.length > k) {
+      indexed.length = k;
+    }
+  }
+
+  // Re-normalize over remaining candidates before applying nucleus top-p cutoff
+  let availSum = 0;
+  for (let i = 0; i < indexed.length; i++) availSum += indexed[i].p;
+  if (!Number.isFinite(availSum) || availSum <= 0) {
+    return indexed[0].id;
+  }
+
   const topP = Math.max(0.01, Math.min(1.0, opts.topP));
   let cum = 0;
   let cutoff = indexed.length;
   for (let i = 0; i < indexed.length; i++) {
-    cum += indexed[i].p;
+    cum += indexed[i].p / availSum;
     if (cum >= topP) {
       cutoff = i + 1;
       break;

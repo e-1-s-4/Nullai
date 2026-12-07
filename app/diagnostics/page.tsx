@@ -17,6 +17,21 @@ import type {
   DiagnosticsReport,
 } from '../../lib/inference/worker-protocol';
 
+const FIXTURE_PATHS: Record<ModelId, { bundle: string; logits: string }> = {
+  'boris-2-think': {
+    bundle: '/fixtures/diagnostics-fixtures.json',
+    logits: '/fixtures/full-logits.bin',
+  },
+  'boris-2': {
+    bundle: '/fixtures/diagnostics-fixtures-boris-2.json',
+    logits: '/fixtures/full-logits-boris-2.bin',
+  },
+  'klm-1.6': {
+    bundle: '/fixtures/diagnostics-fixtures-klm-1.6.json',
+    logits: '/fixtures/full-logits-klm-1.6.bin',
+  },
+};
+
 export default function DiagnosticsPage() {
   const {
     hydrated,
@@ -82,22 +97,17 @@ export default function DiagnosticsPage() {
         }
       }
 
-      let bundle: DiagnosticsBundle | null = null;
-      let fullLogitsBuf: ArrayBuffer | null = null;
-      if (selectedModelId === 'boris-2-think') {
-        setProgressMsg('Loading local reference fixtures…');
-        const [bundleResp, binResp] = await Promise.all([
-          fetch(withBasePath('/fixtures/diagnostics-fixtures.json')),
-          fetch(withBasePath('/fixtures/full-logits.bin')),
-        ]);
-        if (!bundleResp.ok || !binResp.ok) {
-          throw new Error('Failed to load bundled diagnostics fixtures.');
-        }
-        bundle = (await bundleResp.json()) as DiagnosticsBundle;
-        fullLogitsBuf = await binResp.arrayBuffer();
-      } else {
-        setProgressMsg(`Running ${selectedManifest.displayName} native self-diagnostics…`);
+      const fixtureSpec = FIXTURE_PATHS[selectedModelId];
+      setProgressMsg(`Loading ${selectedManifest.displayName} PyTorch FP32 reference fixtures…`);
+      const [bundleResp, binResp] = await Promise.all([
+        fetch(withBasePath(fixtureSpec.bundle)),
+        fetch(withBasePath(fixtureSpec.logits)),
+      ]);
+      if (!bundleResp.ok || !binResp.ok) {
+        throw new Error(`Failed to load bundled ${selectedManifest.displayName} diagnostics fixtures.`);
       }
+      const bundle = (await bundleResp.json()) as DiagnosticsBundle;
+      const fullLogitsBuf = await binResp.arrayBuffer();
 
       const res = await inferenceClient.runDiagnostics(
         bundle,
@@ -164,12 +174,11 @@ export default function DiagnosticsPage() {
           <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-6">
             <h1 className="text-lg font-semibold">Browser Parity &amp; Hardware Verification</h1>
             <p className="mt-1.5 text-sm text-[var(--text-secondary)]">
-              <strong>Boris-2-Think</strong> runs the pinned PyTorch FP32 reference fixture suite
-              (220 tokenizer strings, teacher-forced logits, full-vocab logits, KV-cache
-              equivalence, and greedy generation). <strong>Boris-2</strong> and{' '}
-              <strong>KLM 1.6</strong> run native in-browser self-checks (tokenizer round-trip,
-              cached vs. uncached equivalence across EOS resets, stop, abort, and context limits)
-              because no PyTorch reference binaries are bundled for them in static hosting.
+              All three models (<strong>Boris-2-Think</strong>, <strong>Boris-2</strong>, and{' '}
+              <strong>KLM 1.6</strong>) run pinned PyTorch FP32 reference fixture verification
+              in-browser: tokenizer round-trip parity, teacher-forced logits, full-vocab logits,
+              KV / recurrent cache equivalence, greedy generation exactness, and stop, abort &amp;
+              context-limit checks.
             </p>
 
             <div className="mt-4 grid gap-4 border-t border-[var(--border-subtle)] pt-4 text-xs sm:grid-cols-3">
@@ -247,9 +256,7 @@ export default function DiagnosticsPage() {
                   {running
                     ? 'Running diagnostics…'
                     : selectedModelCached
-                      ? selectedModelId === 'boris-2-think'
-                        ? 'Run full parity suite'
-                        : `Run ${selectedManifest.displayName} self-check`
+                      ? `Run ${selectedManifest.displayName} parity suite`
                       : `Download ${selectedManifest.displayName} & run`}
                 </span>
               </button>
@@ -305,15 +312,16 @@ export default function DiagnosticsPage() {
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-4">
                 <div>
                   <h2 className="text-base font-semibold">
-                    {report.modelId === 'boris-2-think'
-                      ? 'PyTorch Fixture Parity'
-                      : 'Native Browser Self-Check'}
+                    {report.referenceType === 'native_self_check'
+                      ? 'Native Browser Self-Check'
+                      : 'PyTorch Fixture Parity'}
                     : {report.overallPassed ? 'PASSED' : 'CHECK DETAILS'}
                   </h2>
                   <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                    Model: {report.modelId} · Backend: {report.backend} · Precision:{' '}
-                    {report.precision} · Tokenizer: {report.tokenizerCasesPassed}/
-                    {report.tokenizerCasesTotal} · Stop:{' '}
+                    Model: {report.modelId}
+                    {report.commit ? ` (${report.commit.slice(0, 7)})` : ''} · Backend:{' '}
+                    {report.backend} · Precision: {report.precision} · Tokenizer:{' '}
+                    {report.tokenizerCasesPassed}/{report.tokenizerCasesTotal} · Stop:{' '}
                     {report.stopBehaviorPassed ? 'PASS' : 'FAIL'} · Abort:{' '}
                     {report.abortBehaviorPassed ? 'PASS' : 'FAIL'} · Context Limit:{' '}
                     {report.contextLimitBehaviorPassed ? 'PASS' : 'FAIL'}

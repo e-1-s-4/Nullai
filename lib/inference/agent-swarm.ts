@@ -365,8 +365,11 @@ export interface RunSwarmParams {
   keepReasoning: boolean;
   multiTurnEnabled: boolean;
   multiTurnCount: number;
+  doSample?: boolean;
   temperature: number;
   topP: number;
+  topK?: number;
+  seed?: number | null;
   repetitionPenalty: number;
   maxNewTokens: number;
   enabledTools: ToolDefinition[];
@@ -538,8 +541,14 @@ export async function runAgentSwarm(params: RunSwarmParams): Promise<AgentSwarmO
           {
             promptIds,
             maxNewTokens: effectiveMaxNew,
+            doSample: params.doSample,
             temperature: temp,
             topP: params.topP,
+            topK: params.topK,
+            seed:
+              params.seed != null && Number.isFinite(params.seed)
+                ? params.seed + i * 101 + round
+                : null,
             repetitionPenalty: params.repetitionPenalty,
             stopStrings: built.stopStrings,
             eosTokenId: manifest.architecture.eosTokenId,
@@ -728,9 +737,10 @@ export async function runAgentSwarm(params: RunSwarmParams): Promise<AgentSwarmO
   let probs: number[] = groups.map((g) => g.votes / Math.max(1, instances.length));
   let probFwd: number[] | undefined;
   let probRev: number[] | undefined;
-  let deciderName = temp <= 0
-    ? `${manifest.displayName} (greedy consensus)`
-    : `${manifest.displayName} (consensus)`;
+  let deciderName =
+    params.doSample === false || temp <= 0
+      ? `${manifest.displayName} (greedy consensus)`
+      : `${manifest.displayName} (consensus)`;
 
   if (groups.length > 1 && manifest.supportsChatML && !params.isCancelled()) {
     try {

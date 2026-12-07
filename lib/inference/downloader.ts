@@ -87,6 +87,24 @@ async function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+async function openSyncHandleSafe(
+  fh: FileSystemFileHandle,
+  label: string
+): Promise<FileSystemSyncAccessHandle> {
+  try {
+    return await fh.createSyncAccessHandle();
+  } catch (err) {
+    const name = err instanceof Error ? err.name : '';
+    const msg = err instanceof Error ? err.message : String(err);
+    if (name === 'NoModificationAllowedError' || msg.includes('NoModificationAllowedError')) {
+      throw new Error(
+        `MULTI_TAB_LOCK: Cannot access OPFS cache (${label}) while another browser tab holds an exclusive lock.`
+      );
+    }
+    throw err;
+  }
+}
+
 async function downloadSingleFileWithResume(
   dir: FileSystemDirectoryHandle,
   modelDisplayName: string,
@@ -99,7 +117,7 @@ async function downloadSingleFileWithResume(
 ): Promise<boolean> {
   try {
     const existingFh = await dir.getFileHandle(spec.path, { create: false });
-    const access = await existingFh.createSyncAccessHandle();
+    const access = await openSyncHandleSafe(existingFh, spec.path);
     try {
       if (access.getSize() === spec.sizeBytes) {
         onProgress({
@@ -121,6 +139,7 @@ async function downloadSingleFileWithResume(
     await dir.removeEntry(spec.path);
   } catch (err) {
     if (signal.aborted) throw err;
+    if (err instanceof Error && err.message.startsWith('MULTI_TAB_LOCK:')) throw err;
     // Does not exist yet
   }
 
@@ -128,7 +147,7 @@ async function downloadSingleFileWithResume(
 
   const partialName = `${spec.path}.partial`;
   const partialFh = await dir.getFileHandle(partialName, { create: true });
-  const access = await partialFh.createSyncAccessHandle();
+  const access = await openSyncHandleSafe(partialFh, partialName);
 
   try {
     let downloaded = access.getSize();
@@ -215,8 +234,13 @@ async function downloadSingleFileWithResume(
               `Downloaded payload exceeds expected size for ${spec.path} (${downloaded + ab.byteLength} > ${spec.sizeBytes})`
             );
           }
-          access.write(ab, { at: downloaded });
-          downloaded += ab.byteLength;
+          const written = access.write(ab, { at: downloaded });
+          if (written !== ab.byteLength) {
+            throw new Error(
+              `OPFS write quota error for ${spec.path} (wrote ${written} of ${ab.byteLength} bytes).`
+            );
+          }
+          downloaded += written;
         } else {
           while (true) {
             if (signal.aborted) {
@@ -233,8 +257,14 @@ async function downloadSingleFileWithResume(
                   `Downloaded stream exceeds expected size for ${spec.path} (${downloaded + value.byteLength} > ${spec.sizeBytes})`
                 );
               }
-              access.write(value, { at: downloaded });
-              downloaded += value.byteLength;
+              const written = access.write(value, { at: downloaded });
+              if (written !== value.byteLength) {
+                await reader.cancel().catch(() => {});
+                throw new Error(
+                  `OPFS write quota error for ${spec.path} (wrote ${written} of ${value.byteLength} bytes).`
+                );
+              }
+              downloaded += written;
 
               const now = performance.now();
               const dt = (now - lastSampleTime) / 1000;
@@ -277,7 +307,7 @@ async function downloadSingleFileWithResume(
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.includes('QuotaExceededError') || msg.toLowerCase().includes('quota')) {
           throw new Error(
-            `Insufficient browser storage quota for ${modelDisplayName} (${formatBytes(totalManifestBytes)} required). Free disk space or clear other site data.`
+            `Insufficient browser storage quota for ${modelDisplayName} (${formatBytes(totalManifestBytes)} required). Free disk space or clear another cached model in Settings.`
           );
         }
         attempt++;
@@ -296,10 +326,11 @@ async function downloadSingleFileWithResume(
       message: `Verifying SHA-256 for ${modelDisplayName} (${spec.path})…`,
     });
 
-    if (access.getSize() !== spec.sizeBytes) {
+    const actualSize = access.getSize();
+    if (actualSize !== spec.sizeBytes) {
       access.truncate(0);
       throw new Error(
-        `Size mismatch for ${spec.path}: got ${access.getSize()}, expected ${spec.sizeBytes}`
+        `Size mismatch for ${spec.path}: got ${actualSize}, expected ${spec.sizeBytes} (downloaded=${downloaded})`
       );
     }
 
@@ -358,10 +389,10 @@ async function downloadSingleFileWithResume(
   return true;
 }
 
-export async function ensureModelDownloadedAndVerified(
+async function runDownloadAndVerify(
   onProgress: (p: LoadProgress) => void,
   signal: AbortSignal,
-  modelId: ModelId = 'boris-2-think'
+  modelId: ModelId
 ): Promise<void> {
   const manifest = getModelManifest(modelId);
   await requestPersistentStorage();
@@ -429,7 +460,7 @@ export async function ensureModelDownloadedAndVerified(
       files: verifiedFiles,
     };
     const fh = await dir.getFileHandle('manifest-verified.json', { create: true });
-    const access = await fh.createSyncAccessHandle();
+    const access = await openSyncHandleSafe(fh, 'manifest-verified.json');
     try {
       const bytes = new TextEncoder().encode(JSON.stringify(record, null, 2));
       access.truncate(0);
@@ -439,4 +470,25 @@ export async function ensureModelDownloadedAndVerified(
       access.close();
     }
   }
+}
+
+export async function ensureModelDownloadedAndVerified(
+  onProgress: (p: LoadProgress) => void,
+  signal: AbortSignal,
+  modelId: ModelId = 'boris-2-think'
+): Promise<void> {
+  const manifest = getModelManifest(modelId);
+  if (typeof navigator !== 'undefined' && 'locks' in navigator && navigator.locks) {
+    const lockName = `null-ai-opfs-download-${manifest.id}`;
+    await navigator.locks.request(lockName, { ifAvailable: true }, async (lock) => {
+      if (!lock) {
+        throw new Error(
+          `MULTI_TAB_LOCK: ${manifest.displayName} download is already running in another browser tab.`
+        );
+      }
+      await runDownloadAndVerify(onProgress, signal, manifest.id);
+    });
+    return;
+  }
+  await runDownloadAndVerify(onProgress, signal, manifest.id);
 }

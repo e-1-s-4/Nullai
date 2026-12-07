@@ -4,7 +4,7 @@
 const BASE_PATH = self.location.pathname.replace(/\/sw\.js$/, '');
 const withBase = (p) => `${BASE_PATH}${p.startsWith('/') ? p : `/${p}`}`;
 
-const CACHE_NAME = 'null-ai-shell-v8';
+const CACHE_NAME = 'null-ai-shell-v9';
 const APP_SHELL_URLS = [
   withBase('/'),
   withBase('/diagnostics/'),
@@ -20,6 +20,10 @@ const APP_SHELL_URLS = [
   withBase('/favicon.ico'),
   withBase('/fixtures/diagnostics-fixtures.json'),
   withBase('/fixtures/full-logits.bin'),
+  withBase('/fixtures/diagnostics-fixtures-boris-2.json'),
+  withBase('/fixtures/full-logits-boris-2.bin'),
+  withBase('/fixtures/diagnostics-fixtures-klm-1.6.json'),
+  withBase('/fixtures/full-logits-klm-1.6.bin'),
 ];
 
 function isNonHtmlAssetRequest(req, url) {

@@ -30,10 +30,10 @@
 - **Rationale**: Aligns browser output with each model's actual training distribution and Hugging Face `generation_config.json`, while making app-side wrappers (`Q&A`, `Continue`, `Local Tools`) explicit to the user.
 - **Status**: Active.
 
-## D-006: Per-Model Settings Inheritance & IndexedDB v3 Migration
-- **Context**: Flat global generation settings caused one model's temperature, `maxNewTokens`, or `promptMode` (e.g., `Boris-2-Think` `max=512`, `temp=0.7`) to leak onto other models (`Boris-2` `max=128`, `temp=0.8`; `KLM 1.6` `max=200`).
-- **Decision**: Bump IndexedDB to `DB_VERSION = 3` (`lib/chat/db.ts`), store per-model overrides in `settings.modelConfigs[modelId]`, migrate `v1/v2` records cleanly, track setting provenance (`generation_config | model_card | app_default`), and provide one-click reset to each model's HF preset.
-- **Rationale**: Preserves user data across upgrades while guaranteeing accurate HF defaults per model.
+## D-006: Per-Model Settings Inheritance & IndexedDB v4 Migration
+- **Context**: Flat global generation settings caused one model's temperature, `maxNewTokens`, or `promptMode` to leak onto other models, and sliders (`min=64, step=32`) could not represent `Boris-2`'s `40`-token Model Card limit or `doSample`/`topK`/`seed`.
+- **Decision**: Bump IndexedDB to `DB_VERSION = 4` (`lib/chat/db.ts`), store per-model configurations in `settings.modelConfigs[modelId]` (`doSample`, `temperature`, `topP`, `topK`, `repetitionPenalty`, `maxNewTokens`, `seed`, `promptMode`, `reasoningEnabled`), migrate `v1/v2/v3` records non-destructively, clamp bounds (`min=16, step=8` sliders), track setting provenance (`model_card | generation_config | app_default`), and show live `HF Preset` / `Modified` badges with one-click reset.
+- **Rationale**: Preserves user data across upgrades while guaranteeing accurate HF defaults and exact per-model persistence when switching models or reloading.
 - **Status**: Active.
 
 ## D-007: Privacy-Preserving Default for Local vs Network Tools
@@ -43,7 +43,20 @@
 - **Status**: Active.
 
 ## D-008: Client-Side Incremental SHA-256 & Strict HTTP 206 Resume
-- **Context**: `crypto.subtle.digest` buffers full 396–578 MB payloads in JS memory, and naive `Range` resume can corrupt files if a server ignores `Range` with HTTP `200` or returns a misaligned `Content-Range`.
-- **Decision**: Stream into OPFS `FileSystemSyncAccessHandle`, hash incrementally via `hash-wasm`, enforce strict `parseContentRange` checks on HTTP `206` resumes (restarting on `200` or mismatched offsets), and lazily invalidate stale verification markers before load (`lib/inference/downloader.ts`).
-- **Rationale**: Constant low memory footprint and zero silent weight corruption on interrupted/resumed downloads.
+- **Context**: `crypto.subtle.digest` buffers full 396–578 MB payloads in JS memory, naive `Range` resume can corrupt files on HTTP `200` or misaligned `Content-Range`, and constrained OPFS quotas (e.g., incognito RAM limits) can fail `FileSystemSyncAccessHandle.write()` silently (returning `0xFFFFFFFF`).
+- **Decision**: Stream into OPFS `FileSystemSyncAccessHandle` under per-model `navigator.locks` (`null-ai-opfs-download-<modelId>`), hash incrementally via `hash-wasm`, enforce strict `parseContentRange` checks on HTTP `206` resumes, verify `written === byteLength` on every write, read `actualSize` before `truncate(0)` on size mismatches, and lazily invalidate stale verification markers before load (`lib/inference/downloader.ts`).
+- **Rationale**: Constant low memory footprint, deterministic quota failure diagnostics, and zero silent weight corruption on interrupted/resumed downloads.
 - **Status**: Active.
+
+## D-009: HF Model Card Greedy Presets vs. `generation_config.json` Sampling Profiles
+- **Context**: `opencerebral/Boris-2-Think` and `opencerebral/Boris-2` publish greedy defaults (`do_sample=False`, `max_new_tokens=200` and `40`) on their Hugging Face Model Cards while shipping separate sampling profiles (`temp=0.7/512t` and `temp=0.8/128t`) in `generation_config.json`. Meanwhile `MinimaLabs/KLM-1.6` aligns on `do_sample=True, temp=0.7, top_p=0.9, max=200`.
+- **Decision**: Default each model to its HF Model Card recommended profile and provide a one-click **"Apply HF `generation_config`"** action inside Settings for models where `generation_config.json` differs from the Model Card.
+- **Rationale**: Gives deterministic, highest-accuracy short reasoning on `Boris-2-Think` (`<think>` + exact `200`-token budget) and faithful HF Model Card base continuation on `Boris-2` while making the official `generation_config.json` sampling profile immediately accessible.
+- **Status**: Active.
+
+## D-010: Propagate `NEXT_PUBLIC_BASE_PATH` from `next.config.ts` for GitHub Pages (`/Nullai/`)
+- **Context**: Building static exports with `GITHUB_PAGES=true` configured Next.js `basePath: '/Nullai'` at compile time, yet `process.env.NEXT_PUBLIC_BASE_PATH` remained `undefined` inside client-side `withBasePath('/sw.js')` and `/diagnostics/` fixture fetches, breaking SW registration on GitHub Pages.
+- **Decision**: Export `env: { NEXT_PUBLIC_BASE_PATH: basePath }` directly in `next.config.ts` alongside explicit `NEXT_PUBLIC_BASE_PATH=/Nullai` in `build:gh-pages`.
+- **Rationale**: Guarantees Service Worker registration (`/Nullai/sw.js`) and `/Nullai/fixtures/*` fetches succeed cleanly whether callers set `GITHUB_PAGES=true` alone or both env vars.
+- **Status**: Active.
+

@@ -33,6 +33,7 @@ export function SettingsModal() {
     settings,
     updateSettings,
     resetModelSettingsToRecommended,
+    applyGenerationConfigPreset,
     resetSettings,
     cachedModels,
     quotaInfo,
@@ -52,6 +53,7 @@ export function SettingsModal() {
       settings: s.settings,
       updateSettings: s.updateSettings,
       resetModelSettingsToRecommended: s.resetModelSettingsToRecommended,
+      applyGenerationConfigPreset: s.applyGenerationConfigPreset,
       resetSettings: s.resetSettings,
       cachedModels: s.cachedModels,
       quotaInfo: s.quotaInfo,
@@ -70,6 +72,7 @@ export function SettingsModal() {
   const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
   const [cacheNotice, setCacheNotice] = useState<string | null>(null);
   const [multiTurnDraft, setMultiTurnDraft] = useState<string | null>(null);
+  const [seedDraft, setSeedDraft] = useState<string | null>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
   const prevFocusRef = useRef<HTMLElement | null>(null);
@@ -78,6 +81,7 @@ export function SettingsModal() {
     setConfirmDeleteAll(false);
     setCacheNotice(null);
     setMultiTurnDraft(null);
+    setSeedDraft(null);
     setSettingsOpen(false);
   }, [setSettingsOpen]);
 
@@ -125,7 +129,14 @@ export function SettingsModal() {
 
   const activeManifest = getModelManifest(settings.activeModelId);
   const resolvedGen = resolveGenerationSettings(settings, activeManifest.id);
-  const isGreedy = resolvedGen.temperature === 0;
+  const isGreedy = !resolvedGen.doSample || resolvedGen.temperature === 0;
+  const gcDefaults = activeManifest.recommendedSettings.generationConfigDefaults;
+  const hasSeparateGenConfigProfile =
+    gcDefaults.doSample !== activeManifest.recommendedSettings.doSample ||
+    gcDefaults.temperature !== activeManifest.recommendedSettings.temperature ||
+    gcDefaults.topP !== activeManifest.recommendedSettings.topP ||
+    gcDefaults.repetitionPenalty !== activeManifest.recommendedSettings.repetitionPenalty ||
+    gcDefaults.maxNewTokens !== activeManifest.recommendedSettings.maxNewTokens;
   const anyModelCached = MODEL_LIST.some(
     (m) => cachedModels[m.id]?.ready || (cachedModels[m.id]?.partialBytes ?? 0) > 0
   );
@@ -138,7 +149,7 @@ export function SettingsModal() {
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
           transition={{ duration: 0.14 }}
-          className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 p-0 sm:items-center sm:p-4"
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-0 backdrop-blur-[1px] sm:items-center sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-labelledby="settings-title"
@@ -152,7 +163,7 @@ export function SettingsModal() {
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.98, y: 12 }}
             transition={{ duration: 0.14 }}
-            className="flex max-h-[92dvh] w-full max-w-lg flex-col overflow-hidden rounded-t-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] sm:max-h-[88vh] sm:rounded-xl"
+            className="flex max-h-[92dvh] w-full max-w-lg flex-col overflow-hidden rounded-t-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-2xl sm:max-h-[88vh] sm:rounded-xl"
           >
             <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-4 py-3 sm:px-5">
               <h2 id="settings-title" className="text-base font-semibold text-[var(--text-primary)]">
@@ -181,6 +192,7 @@ export function SettingsModal() {
                     const isActive = settings.activeModelId === m.id;
                     const isLoaded =
                       engineStatus.state === 'ready' && engineStatus.modelId === m.id;
+                    const mResolved = resolveGenerationSettings(settings, m.id);
                     return (
                       <div
                         key={m.id}
@@ -192,8 +204,17 @@ export function SettingsModal() {
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div>
-                            <div className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
+                            <div className="flex flex-wrap items-center gap-1.5 font-semibold text-[var(--text-primary)]">
                               <span>{m.displayName}</span>
+                              <span
+                                className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                  mResolved.modified
+                                    ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                                    : 'bg-[var(--bg-muted)] text-[var(--text-muted)]'
+                                }`}
+                              >
+                                {mResolved.modified ? 'Modified' : 'HF Preset'}
+                              </span>
                               {isLoaded && (
                                 <span className="font-mono text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
                                   · Loaded
@@ -204,7 +225,12 @@ export function SettingsModal() {
                               {m.paramLabel} · {formatBytes(m.totalDownloadBytes)}
                             </div>
                             <div className="mt-1 font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
-                              HF: temp {m.recommendedSettings.temperature} · top_p {m.recommendedSettings.topP} · rep {m.recommendedSettings.repetitionPenalty} · max {m.recommendedSettings.maxNewTokens}
+                              HF:{' '}
+                              {m.recommendedSettings.doSample
+                                ? `sample temp ${m.recommendedSettings.temperature} · top_p ${m.recommendedSettings.topP}`
+                                : 'greedy (do_sample=False)'}{' '}
+                              · rep {m.recommendedSettings.repetitionPenalty} · max{' '}
+                              {m.recommendedSettings.maxNewTokens}
                             </div>
                           </div>
                           <div className="flex items-center gap-1.5">
@@ -290,10 +316,12 @@ export function SettingsModal() {
                   <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
                     <div>
                       <span className="text-[var(--text-primary)]">
-                        Base model prompt mode (Boris-2 / KLM 1.6)
+                        Base model prompt mode ({activeManifest.supportsChatML ? 'Boris-2 / KLM 1.6' : activeManifest.displayName})
                       </span>
                       <span className="block text-[11px] text-[var(--text-muted)]">
-                        Continuation is the native HF default; Q&amp;A adds a User/Assistant wrapper.
+                        {activeManifest.supportsChatML
+                          ? 'Applies to base models; select Boris-2 or KLM 1.6 to switch between native Continuation and Q&A.'
+                          : 'Continuation is the native HF default; Q&A adds a User/Assistant wrapper.'}
                       </span>
                     </div>
                     <div className="inline-flex self-start rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 sm:self-auto">
@@ -306,9 +334,10 @@ export function SettingsModal() {
                         <button
                           key={mode}
                           type="button"
+                          disabled={activeManifest.supportsChatML}
                           aria-pressed={resolvedGen.boris2PromptMode === mode}
                           onClick={() => void updateSettings({ boris2PromptMode: mode })}
-                          className={`min-h-8 rounded-md px-2.5 text-xs font-medium whitespace-nowrap ${
+                          className={`min-h-8 rounded-md px-2.5 text-xs font-medium whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-45 ${
                             resolvedGen.boris2PromptMode === mode
                               ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
                               : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
@@ -576,9 +605,20 @@ export function SettingsModal() {
 
               {/* Generation */}
               <section className="border-t border-[var(--border-subtle)] pt-5">
-                <h3 className="text-xs font-semibold text-[var(--text-muted)]">
-                  Generation (FP32)
-                </h3>
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold text-[var(--text-muted)]">
+                    Generation (FP32)
+                  </h3>
+                  <span
+                    className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                      resolvedGen.modified
+                        ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                        : 'bg-[var(--bg-muted)] text-[var(--text-muted)]'
+                    }`}
+                  >
+                    {resolvedGen.modified ? 'Modified' : 'HF Preset'}
+                  </span>
+                </div>
                 <div className="mt-3 space-y-4">
                   <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 text-xs">
                     <label className="flex items-center justify-between gap-3">
@@ -601,25 +641,42 @@ export function SettingsModal() {
                     </label>
                     <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
                       <span className="font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
-                        {settings.useRecommendedSettings ? 'Active' : 'Custom'} ({activeManifest.displayName}): t={resolvedGen.temperature} · p={resolvedGen.topP} · rep={resolvedGen.repetitionPenalty} · max={resolvedGen.maxNewTokens}
+                        {resolvedGen.modified ? 'Custom' : 'HF Preset'} ({activeManifest.shortName}):{' '}
+                        {isGreedy
+                          ? 'greedy'
+                          : `sample t=${resolvedGen.temperature} p=${resolvedGen.topP}`}
+                        {resolvedGen.topK > 0 ? ` k=${resolvedGen.topK}` : ''} · rep=
+                        {resolvedGen.repetitionPenalty} · max={resolvedGen.maxNewTokens}
+                        {resolvedGen.seed !== null ? ` · seed=${resolvedGen.seed}` : ''}
                       </span>
-                      {settings.useRecommendedSettings ? (
-                        <button
-                          type="button"
-                          onClick={() => void updateSettings({ useRecommendedSettings: false })}
-                          className="font-medium text-[var(--accent)] hover:underline"
-                        >
-                          Customize manually
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => void resetModelSettingsToRecommended(activeManifest.id)}
-                          className="font-medium text-[var(--accent)] hover:underline"
-                        >
-                          Reset {activeManifest.shortName} to HF preset
-                        </button>
-                      )}
+                      <div className="flex flex-wrap items-center gap-3">
+                        {hasSeparateGenConfigProfile && (
+                          <button
+                            type="button"
+                            onClick={() => void applyGenerationConfigPreset(activeManifest.id)}
+                            className="font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:underline"
+                          >
+                            Apply HF generation_config (t={gcDefaults.temperature}, max={gcDefaults.maxNewTokens})
+                          </button>
+                        )}
+                        {settings.useRecommendedSettings ? (
+                          <button
+                            type="button"
+                            onClick={() => void updateSettings({ useRecommendedSettings: false })}
+                            className="font-medium text-[var(--accent)] hover:underline"
+                          >
+                            Customize manually
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => void resetModelSettingsToRecommended(activeManifest.id)}
+                            className="font-medium text-[var(--accent)] hover:underline"
+                          >
+                            Reset {activeManifest.shortName} to HF Model Card
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
 
@@ -640,6 +697,65 @@ export function SettingsModal() {
                     />
                   </div>
 
+                  <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+                    <div>
+                      <span className="text-xs font-medium text-[var(--text-primary)]">
+                        Decoding strategy{' '}
+                        <span className="font-mono text-[10px] font-normal text-[var(--text-muted)]">
+                          ({provenanceLabel(activeManifest.recommendedSettings.provenance.doSample, settings.useRecommendedSettings)})
+                        </span>
+                      </span>
+                      <span className="block text-[11px] text-[var(--text-muted)]">
+                        Greedy picks the top token deterministically; Sampling uses temperature, top-p, and top-k.
+                      </span>
+                    </div>
+                    <div className="inline-flex self-start rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 sm:self-auto">
+                      <button
+                        type="button"
+                        disabled={settings.useRecommendedSettings}
+                        aria-pressed={isGreedy}
+                        onClick={() =>
+                          void updateSettings({
+                            useRecommendedSettings: false,
+                            doSample: false,
+                            temperature: 0,
+                          })
+                        }
+                        className={`min-h-8 rounded-md px-2.5 text-xs font-medium whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-45 ${
+                          isGreedy
+                            ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                            : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        Greedy
+                      </button>
+                      <button
+                        type="button"
+                        disabled={settings.useRecommendedSettings}
+                        aria-pressed={!isGreedy}
+                        onClick={() =>
+                          void updateSettings({
+                            useRecommendedSettings: false,
+                            doSample: true,
+                            temperature:
+                              resolvedGen.temperature > 0
+                                ? resolvedGen.temperature
+                                : gcDefaults.temperature > 0
+                                  ? gcDefaults.temperature
+                                  : 0.7,
+                          })
+                        }
+                        className={`min-h-8 rounded-md px-2.5 text-xs font-medium whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-45 ${
+                          !isGreedy
+                            ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                            : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        Sampling
+                      </button>
+                    </div>
+                  </div>
+
                   <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                     <div>
                       <label
@@ -657,9 +773,7 @@ export function SettingsModal() {
                           </span>
                         </span>
                         <span className="font-mono tabular-nums text-[var(--text-muted)]">
-                          {resolvedGen.temperature === 0
-                            ? '0 (greedy)'
-                            : resolvedGen.temperature.toFixed(2)}
+                          {isGreedy ? '0 (greedy)' : resolvedGen.temperature.toFixed(2)}
                         </span>
                       </label>
                       <input
@@ -670,9 +784,13 @@ export function SettingsModal() {
                         step={0.05}
                         disabled={settings.useRecommendedSettings}
                         value={resolvedGen.temperature}
-                        onChange={(e) =>
-                          void updateSettings({ temperature: parseFloat(e.target.value) })
-                        }
+                        onChange={(e) => {
+                          const nextTemp = parseFloat(e.target.value);
+                          void updateSettings({
+                            temperature: nextTemp,
+                            doSample: nextTemp > 0,
+                          });
+                        }}
                         className="mt-1.5 w-full accent-[var(--accent)] disabled:opacity-40"
                       />
                     </div>
@@ -708,6 +826,86 @@ export function SettingsModal() {
                           void updateSettings({ topP: parseFloat(e.target.value) })
                         }
                         className="mt-1.5 w-full accent-[var(--accent)] disabled:opacity-40"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <div>
+                      <label
+                        htmlFor="topk-input"
+                        className={`flex items-center justify-between text-xs ${
+                          isGreedy || settings.useRecommendedSettings
+                            ? 'text-[var(--text-muted)]'
+                            : 'text-[var(--text-primary)]'
+                        }`}
+                      >
+                        <span>
+                          Top-k{' '}
+                          <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                            ({provenanceLabel(activeManifest.recommendedSettings.provenance.topK, settings.useRecommendedSettings)})
+                          </span>
+                        </span>
+                        <span className="font-mono tabular-nums text-[var(--text-muted)]">
+                          {isGreedy
+                            ? 'Disabled (greedy)'
+                            : resolvedGen.topK <= 0
+                              ? '0 (off)'
+                              : resolvedGen.topK}
+                        </span>
+                      </label>
+                      <input
+                        id="topk-input"
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={5}
+                        disabled={isGreedy || settings.useRecommendedSettings}
+                        value={resolvedGen.topK}
+                        onChange={(e) =>
+                          void updateSettings({ topK: parseInt(e.target.value, 10) })
+                        }
+                        className="mt-1.5 w-full accent-[var(--accent)] disabled:opacity-40"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="seed-input"
+                        className={`flex items-center justify-between text-xs ${
+                          isGreedy ? 'text-[var(--text-muted)]' : 'text-[var(--text-primary)]'
+                        }`}
+                      >
+                        <span>Sampling seed</span>
+                        <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                          {isGreedy
+                            ? 'Not used (greedy)'
+                            : resolvedGen.seed === null
+                              ? 'Random'
+                              : `Fixed (${resolvedGen.seed})`}
+                        </span>
+                      </label>
+                      <input
+                        id="seed-input"
+                        type="number"
+                        step={1}
+                        disabled={isGreedy}
+                        placeholder="Random"
+                        value={seedDraft ?? (resolvedGen.seed === null ? '' : String(resolvedGen.seed))}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          setSeedDraft(raw);
+                          if (raw.trim() === '') {
+                            void updateSettings({ seed: null });
+                            return;
+                          }
+                          const parsed = Number.parseInt(raw, 10);
+                          if (!Number.isNaN(parsed)) {
+                            void updateSettings({ seed: parsed });
+                          }
+                        }}
+                        onBlur={() => setSeedDraft(null)}
+                        className="mt-1.5 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 font-mono text-xs tabular-nums text-[var(--text-primary)] disabled:opacity-40"
                       />
                     </div>
                   </div>
@@ -773,9 +971,9 @@ export function SettingsModal() {
                       <input
                         id="max-tokens-input"
                         type="range"
-                        min={64}
+                        min={16}
                         max={1536}
-                        step={32}
+                        step={8}
                         disabled={settings.useRecommendedSettings}
                         value={resolvedGen.maxNewTokens}
                         onChange={(e) =>

@@ -33,6 +33,7 @@ export interface DiagnosticsBundle {
   model: string;
   commit: string;
   dtype: string;
+  suppress_token_ids?: number[];
   tokenizer_cases: Array<{ text: string; ids: number[]; decoded: string }>;
   prompts: DiagnosticsFixturePrompt[];
 }
@@ -57,6 +58,8 @@ export interface DiagnosticsPromptResult {
 export interface DiagnosticsReport {
   timestamp: string;
   modelId: ModelId;
+  commit?: string;
+  referenceType?: 'pytorch_fixture' | 'native_self_check';
   backend: BackendKind;
   precision: 'float32';
   adapterInfo: EngineStatus['adapterInfo'];

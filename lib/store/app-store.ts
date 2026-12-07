@@ -2,16 +2,21 @@
 
 import { create } from 'zustand';
 import {
+  clampModelConfig,
   clearAllIdbData,
+  createDefaultModelConfigs,
   DEFAULT_SETTINGS,
   deleteConversationFromDb,
-  getRecommendedSettingsPatch,
+  getDefaultModelConfig,
+  getGenerationConfigPatch,
   loadAllConversationsAndNodes,
+  migrateSettingsRecord,
   resolveGenerationSettings,
   saveConversationAndNodes,
   saveConversationOnly,
   saveNodeOnly,
   saveSettingsToDb,
+  syncTopLevelFromModelConfig,
   type AppSettings,
 } from '../chat/db';
 import {
@@ -173,6 +178,7 @@ export interface AppState {
 
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
   resetModelSettingsToRecommended: (modelId?: ModelId) => Promise<void>;
+  applyGenerationConfigPreset: (modelId?: ModelId) => Promise<void>;
   resetSettings: () => Promise<void>;
   setSidebarOpen: (open: boolean) => void;
   setSettingsOpen: (open: boolean) => void;
@@ -419,20 +425,23 @@ export const useAppStore = create<AppState>((set, get) => ({
   async selectActiveModel(modelId: ModelId) {
     const curSettings = get().settings;
     const manifest = getModelManifest(modelId);
+    const curConfigs = curSettings.modelConfigs ?? createDefaultModelConfigs();
+    const targetConfig = clampModelConfig(
+      modelId,
+      curConfigs[modelId] ?? getDefaultModelConfig(modelId)
+    );
     const nextCompare = curSettings.compareModelId === modelId ? null : curSettings.compareModelId;
-    const nextSettings: AppSettings = curSettings.useRecommendedSettings
-      ? {
-          ...curSettings,
-          ...getRecommendedSettingsPatch(modelId),
-          activeModelId: modelId,
-          compareModelId: nextCompare,
-        }
-      : {
-          ...curSettings,
-          activeModelId: modelId,
-          compareModelId: nextCompare,
-          reasoningEnabled: manifest.isReasoningModel ? curSettings.reasoningEnabled : false,
-        };
+    const nextSettings = syncTopLevelFromModelConfig(
+      {
+        ...curSettings,
+        compareModelId: nextCompare,
+        modelConfigs: {
+          ...curConfigs,
+          [modelId]: targetConfig,
+        },
+      },
+      modelId
+    );
     const cacheStat = get().cachedModels[modelId];
     set({
       settings: nextSettings,
@@ -444,7 +453,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     });
     await saveSettingsToDb(nextSettings);
 
-    if (get().isGenerating || get().isDownloadingOrLoading) {
+    if (
+      get().isGenerating ||
+      get().isDownloadingOrLoading ||
+      get().settings.activeModelId !== modelId
+    ) {
       return;
     }
     const status = get().engineStatus;
@@ -454,16 +467,22 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
     } else if (status.modelId && status.modelId !== modelId) {
       await inferenceClient.unload();
-      set({
-        engineStatus: {
-          state: 'uninitialized',
-          modelId: null,
-          backend: null,
-          precision: 'float32',
-          kvCacheEnabled: true,
-          adapterInfo: null,
-        },
-      });
+      if (
+        get().settings.activeModelId === modelId &&
+        !get().isDownloadingOrLoading &&
+        !get().isGenerating
+      ) {
+        set({
+          engineStatus: {
+            state: 'uninitialized',
+            modelId: null,
+            backend: null,
+            precision: 'float32',
+            kvCacheEnabled: true,
+            adapterInfo: null,
+          },
+        });
+      }
     }
   },
 
@@ -1020,74 +1039,150 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   async updateSettings(patch: Partial<AppSettings>) {
     if (patch.activeModelId && patch.activeModelId !== get().settings.activeModelId) {
+      const targetModelId = patch.activeModelId;
       const rest = { ...patch };
       delete rest.activeModelId;
       if (Object.keys(rest).length > 0) {
-        const merged = { ...get().settings, ...rest };
-        set({ settings: merged });
-        await saveSettingsToDb(merged);
+        await get().updateSettings(rest);
       }
-      await get().selectActiveModel(patch.activeModelId);
+      await get().selectActiveModel(targetModelId);
       return;
     }
+
     const cur = get().settings;
-    const manifest = getModelManifest(cur.activeModelId);
-    const rec = manifest.recommendedSettings;
-    let next: AppSettings;
+    const activeId = cur.activeModelId;
+    const manifest = getModelManifest(activeId);
+    const curConfigs = cur.modelConfigs ?? createDefaultModelConfigs();
+    const curCfg = curConfigs[activeId] ?? getDefaultModelConfig(activeId);
+    const defCfg = getDefaultModelConfig(activeId);
+
+    const hasGenDelta =
+      patch.useRecommendedSettings !== undefined ||
+      patch.doSample !== undefined ||
+      patch.temperature !== undefined ||
+      patch.topP !== undefined ||
+      patch.topK !== undefined ||
+      patch.repetitionPenalty !== undefined ||
+      patch.maxNewTokens !== undefined ||
+      patch.seed !== undefined ||
+      patch.boris2PromptMode !== undefined ||
+      patch.reasoningEnabled !== undefined;
+
+    let nextCfg = curCfg;
     if (patch.useRecommendedSettings === true) {
-      next = {
-        ...cur,
-        ...getRecommendedSettingsPatch(cur.activeModelId),
-        ...patch,
+      nextCfg = clampModelConfig(activeId, {
+        ...defCfg,
         useRecommendedSettings: true,
-        reasoningEnabled: manifest.isReasoningModel
-          ? (patch.reasoningEnabled ?? rec.reasoningEnabled)
-          : false,
-      };
-    } else if (
-      cur.useRecommendedSettings &&
-      (patch.useRecommendedSettings === false ||
-        (patch.boris2PromptMode !== undefined && patch.boris2PromptMode !== rec.promptMode) ||
-        patch.temperature !== undefined ||
-        patch.topP !== undefined ||
-        patch.repetitionPenalty !== undefined ||
-        patch.maxNewTokens !== undefined)
-    ) {
-      // Seed the active model's recommended numeric presets before applying the custom delta
-      next = {
-        ...cur,
-        ...getRecommendedSettingsPatch(cur.activeModelId),
-        useRecommendedSettings: false,
-        ...patch,
-      };
-      if (!manifest.isReasoningModel) {
-        next.reasoningEnabled = false;
-      }
-    } else {
-      next = { ...cur, ...patch };
-      if (!manifest.isReasoningModel) {
-        next.reasoningEnabled = false;
-      }
+        ...(patch.seed !== undefined ? { seed: patch.seed } : {}),
+        ...(manifest.isReasoningModel && patch.reasoningEnabled !== undefined
+          ? { reasoningEnabled: patch.reasoningEnabled }
+          : {}),
+      });
+    } else if (hasGenDelta) {
+      const baseCfg = curCfg.useRecommendedSettings ? defCfg : curCfg;
+      const nonRecOverride =
+        patch.useRecommendedSettings === false ||
+        (patch.boris2PromptMode !== undefined && patch.boris2PromptMode !== defCfg.promptMode) ||
+        (patch.doSample !== undefined && patch.doSample !== defCfg.doSample) ||
+        (patch.temperature !== undefined && patch.temperature !== defCfg.temperature) ||
+        (patch.topP !== undefined && patch.topP !== defCfg.topP) ||
+        (patch.topK !== undefined && patch.topK !== defCfg.topK) ||
+        (patch.repetitionPenalty !== undefined &&
+          patch.repetitionPenalty !== defCfg.repetitionPenalty) ||
+        (patch.maxNewTokens !== undefined && patch.maxNewTokens !== defCfg.maxNewTokens);
+
+      nextCfg = clampModelConfig(activeId, {
+        ...baseCfg,
+        useRecommendedSettings:
+          patch.useRecommendedSettings === false
+            ? false
+            : nonRecOverride
+              ? false
+              : curCfg.useRecommendedSettings,
+        ...(patch.doSample !== undefined ? { doSample: patch.doSample } : {}),
+        ...(patch.temperature !== undefined ? { temperature: patch.temperature } : {}),
+        ...(patch.topP !== undefined ? { topP: patch.topP } : {}),
+        ...(patch.topK !== undefined ? { topK: patch.topK } : {}),
+        ...(patch.repetitionPenalty !== undefined
+          ? { repetitionPenalty: patch.repetitionPenalty }
+          : {}),
+        ...(patch.maxNewTokens !== undefined ? { maxNewTokens: patch.maxNewTokens } : {}),
+        ...(patch.seed !== undefined ? { seed: patch.seed } : {}),
+        ...(patch.boris2PromptMode !== undefined ? { promptMode: patch.boris2PromptMode } : {}),
+        ...(patch.reasoningEnabled !== undefined
+          ? { reasoningEnabled: patch.reasoningEnabled }
+          : {}),
+      });
     }
+
+    const mergedConfigs = {
+      ...curConfigs,
+      ...(patch.modelConfigs ?? {}),
+      [activeId]: nextCfg,
+    };
+
+    const next = syncTopLevelFromModelConfig(
+      {
+        ...cur,
+        ...patch,
+        compareModelId:
+          patch.compareModelId !== undefined
+            ? patch.compareModelId === activeId
+              ? null
+              : patch.compareModelId
+            : cur.compareModelId,
+        modelConfigs: mergedConfigs,
+      },
+      activeId
+    );
     set({ settings: next });
     await saveSettingsToDb(next);
   },
 
   async resetModelSettingsToRecommended(modelId?: ModelId) {
-    const targetId = modelId ?? get().settings.activeModelId;
     const cur = get().settings;
-    const next: AppSettings = {
-      ...cur,
-      ...getRecommendedSettingsPatch(targetId),
-      activeModelId: targetId,
-      compareModelId: cur.compareModelId === targetId ? null : cur.compareModelId,
+    const targetId = modelId ?? cur.activeModelId;
+    const curConfigs = cur.modelConfigs ?? createDefaultModelConfigs();
+    const nextConfigs = {
+      ...curConfigs,
+      [targetId]: getDefaultModelConfig(targetId),
     };
+    const next = syncTopLevelFromModelConfig(
+      {
+        ...cur,
+        modelConfigs: nextConfigs,
+      },
+      cur.activeModelId
+    );
+    set({ settings: next });
+    await saveSettingsToDb(next);
+  },
+
+  async applyGenerationConfigPreset(modelId?: ModelId) {
+    const cur = get().settings;
+    const targetId = modelId ?? cur.activeModelId;
+    const curConfigs = cur.modelConfigs ?? createDefaultModelConfigs();
+    const gcPatch = getGenerationConfigPatch(targetId);
+    const nextCfg = clampModelConfig(targetId, {
+      ...(curConfigs[targetId] ?? getDefaultModelConfig(targetId)),
+      ...gcPatch,
+    });
+    const next = syncTopLevelFromModelConfig(
+      {
+        ...cur,
+        modelConfigs: {
+          ...curConfigs,
+          [targetId]: nextCfg,
+        },
+      },
+      cur.activeModelId
+    );
     set({ settings: next });
     await saveSettingsToDb(next);
   },
 
   async resetSettings() {
-    const next = { ...DEFAULT_SETTINGS };
+    const next = migrateSettingsRecord(null);
     set({ settings: next });
     await saveSettingsToDb(next);
     await get().selectActiveModel(next.activeModelId);
@@ -1275,8 +1370,11 @@ async function executeSlotTrajectory({
         keepReasoning: settings.keepReasoning,
         multiTurnEnabled: settings.multiTurnEnabled,
         multiTurnCount: settings.multiTurnCount,
+        doSample: resolved.doSample,
         temperature: resolved.temperature,
         topP: resolved.topP,
+        topK: resolved.topK,
+        seed: resolved.seed,
         repetitionPenalty: resolved.repetitionPenalty,
         maxNewTokens: resolved.maxNewTokens,
         enabledTools,
@@ -1302,8 +1400,11 @@ async function executeSlotTrajectory({
         modelRevision: manifest.commit,
         backend: outcome.backend,
         precision: 'float32',
+        doSample: resolved.doSample,
         temperature: resolved.temperature,
         topP: resolved.topP,
+        topK: resolved.topK,
+        seed: resolved.seed,
         repetitionPenalty: resolved.repetitionPenalty,
         maxNewTokens: resolved.maxNewTokens,
         promptTokens: outcome.promptTokens,
@@ -1530,8 +1631,11 @@ async function executeSlotTrajectory({
         {
           promptIds,
           maxNewTokens: effectiveMaxNew,
+          doSample: resolved.doSample,
           temperature: resolved.temperature,
           topP: resolved.topP,
+          topK: resolved.topK,
+          seed: resolved.seed,
           repetitionPenalty: resolved.repetitionPenalty,
           stopStrings: exactBuilt.stopStrings,
           eosTokenId: manifest.architecture.eosTokenId,
@@ -1692,8 +1796,11 @@ async function executeSlotTrajectory({
       modelRevision: manifest.commit,
       backend: lastBackend,
       precision: 'float32',
+      doSample: resolved.doSample,
       temperature: resolved.temperature,
       topP: resolved.topP,
+      topK: resolved.topK,
+      seed: resolved.seed,
       repetitionPenalty: resolved.repetitionPenalty,
       maxNewTokens: effectiveBudgetForMetadata,
       promptTokens: firstRoundPromptTokens,
@@ -2161,8 +2268,11 @@ async function continueExistingAssistantNode(
             modelRevision: manifest.commit,
             backend: get().engineStatus.backend ?? 'wasm-cpu',
             precision: 'float32',
+            doSample: resolved.doSample,
             temperature: resolved.temperature,
             topP: resolved.topP,
+            topK: resolved.topK,
+            seed: resolved.seed,
             repetitionPenalty: resolved.repetitionPenalty,
             maxNewTokens: resolved.maxNewTokens,
             promptTokens: promptIds.length,
@@ -2226,8 +2336,11 @@ async function continueExistingAssistantNode(
       {
         promptIds,
         maxNewTokens: effectiveMaxNew,
+        doSample: resolved.doSample,
         temperature: resolved.temperature,
         topP: resolved.topP,
+        topK: resolved.topK,
+        seed: resolved.seed,
         repetitionPenalty: resolved.repetitionPenalty,
         stopStrings: built.stopStrings,
         eosTokenId: manifest.architecture.eosTokenId,
@@ -2301,8 +2414,11 @@ async function continueExistingAssistantNode(
         modelRevision: manifest.commit,
         backend: genResult.backend,
         precision: 'float32',
+        doSample: resolved.doSample,
         temperature: resolved.temperature,
         topP: resolved.topP,
+        topK: resolved.topK,
+        seed: resolved.seed,
         repetitionPenalty: resolved.repetitionPenalty,
         maxNewTokens: effectiveMaxNew,
         promptTokens: promptIds.length,

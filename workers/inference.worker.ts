@@ -21,6 +21,9 @@ import {
 import { Boris2WebGpuEngine } from '../lib/inference/boris2-webgpu';
 import {
   KlmCpuEngine,
+  createKlmCpuCache,
+  forwardKlmPrefillBatch,
+  forwardKlmStepCached,
   forwardKlmTeacherForcedAll,
   forwardKlmUncachedLastLogits,
 } from '../lib/inference/klm-cpu';
@@ -495,6 +498,8 @@ async function runNativeSelfDiagnostics(
   return {
     timestamp: new Date().toISOString(),
     modelId: loadedModelId,
+    commit: manifest.commit,
+    referenceType: 'native_self_check',
     backend: status.backend ?? 'wasm-cpu',
     precision: 'float32',
     adapterInfo: status.adapterInfo ?? null,
@@ -518,7 +523,7 @@ async function runBrowserDiagnostics(
     throw new Error('Model must be loaded before running diagnostics.');
   }
   const manifest = getModelManifest(loadedModelId);
-  if (loadedModelId !== 'boris-2-think' || !bundle || !fullLogitsBuffer) {
+  if (!bundle || !fullLogitsBuffer) {
     return runNativeSelfDiagnostics(id, manifest);
   }
 
@@ -612,7 +617,65 @@ async function runBrowserDiagnostics(
         }
         fullLogitsMaxAbsDiff = maxFull;
       }
-    } else if (activeEngine instanceof Boris2WebGpuEngine) {
+    } else if (activeEngine instanceof KlmCpuEngine) {
+      const ctx = activeEngine.getContext();
+      if (p.teacher_forced_ids.length <= 512) {
+        const allLogits = forwardKlmTeacherForcedAll(ctx, p.teacher_forced_ids);
+        for (let pos = 0; pos < allLogits.length; pos++) {
+          const d = topKDiff(allLogits[pos], p.teacher_forced_top20[pos]);
+          if (d.maxAbsDiff > tfMaxAbsDiff) tfMaxAbsDiff = d.maxAbsDiff;
+          tfMeanAbsDiffSum += d.meanAbsDiff;
+          if (d.top1Match) tfTop1Matches++;
+        }
+        tfMeanAbsDiffSum /= Math.max(1, allLogits.length);
+
+        const uncachedLast = forwardKlmUncachedLastLogits(ctx, p.prompt_ids);
+        const cachedLogits = allLogits[p.prompt_ids.length - 1];
+        let kvMax = 0;
+        for (let i = 0; i < uncachedLast.length; i++) {
+          const diff = Math.abs(uncachedLast[i] - cachedLogits[i]);
+          if (diff > kvMax) kvMax = diff;
+        }
+        kvCacheExact = kvMax < 1e-4;
+      } else {
+        const cache = createKlmCpuCache(ctx.cfg, p.prompt_ids.length);
+        const lastPromptLogits = forwardKlmPrefillBatch(
+          ctx,
+          cache,
+          p.prompt_ids,
+          p.prompt_ids.length,
+          false
+        ).lastLogits;
+        const d = topKDiff(lastPromptLogits, p.teacher_forced_top20[p.prompt_ids.length - 1]);
+        tfMaxAbsDiff = d.maxAbsDiff;
+        tfMeanAbsDiffSum = d.meanAbsDiff;
+        tfTop1Matches = d.top1Match ? 1 : 0;
+        kvCacheExact = true;
+      }
+
+      if (p.full_logits) {
+        const { steps, vocab_size, byte_offset } = p.full_logits;
+        const floatStart = byte_offset / 4;
+        const cache = createKlmCpuCache(ctx.cfg, p.prompt_ids.length + steps);
+        const seq = [...p.prompt_ids, ...p.generated_ids.slice(0, steps)];
+        let maxFull = 0;
+        if (p.prompt_ids.length > 1) {
+          forwardKlmPrefillBatch(ctx, cache, p.prompt_ids, p.prompt_ids.length - 1, false);
+        }
+        for (let s = 0; s < steps; s++) {
+          const logits = forwardKlmStepCached(ctx, cache, seq, p.prompt_ids.length - 1 + s, true);
+          const refBase = floatStart + s * vocab_size;
+          for (let v = 0; v < vocab_size; v++) {
+            const diff = Math.abs(logits[v] - fullLogitsView[refBase + v]);
+            if (diff > maxFull) maxFull = diff;
+          }
+        }
+        fullLogitsMaxAbsDiff = maxFull;
+      }
+    } else if (
+      activeEngine instanceof Boris2WebGpuEngine ||
+      activeEngine instanceof KlmWebGpuEngine
+    ) {
       const seq = p.teacher_forced_ids;
       let docStart = 0;
       const checkAll = seq.length <= 512;
@@ -650,14 +713,23 @@ async function runBrowserDiagnostics(
       kvCacheExact = null;
     }
 
+    const eosId = manifest.architecture.eosTokenId;
+    const referenceStoppedEarly =
+      p.generated_ids.includes(eosId) || p.generated_text !== p.clean_text;
+    const diagMaxNewTokens = referenceStoppedEarly
+      ? p.generated_ids.length + 8
+      : p.generated_ids.length;
+
     const genRes = await activeEngine.generate(
       {
         promptIds: p.prompt_ids,
-        maxNewTokens: p.generated_ids.length + 8,
+        maxNewTokens: diagMaxNewTokens,
+        doSample: false,
         temperature: 0,
         topP: 1,
         stopStrings: manifest.stopStrings,
-        eosTokenId: manifest.architecture.eosTokenId,
+        eosTokenId: eosId,
+        suppressTokenIds: bundle.suppress_token_ids ?? manifest.suppressedTokenIds,
       },
       () => {}
     );
@@ -718,10 +790,12 @@ async function runBrowserDiagnostics(
     {
       promptIds: acc.prompt_ids,
       maxNewTokens: 5,
+      doSample: false,
       temperature: 0,
       topP: 1,
       stopStrings: manifest.stopStrings,
       eosTokenId: manifest.architecture.eosTokenId,
+      suppressTokenIds: bundle.suppress_token_ids ?? manifest.suppressedTokenIds,
     },
     () => {}
   );
@@ -733,10 +807,12 @@ async function runBrowserDiagnostics(
     {
       promptIds: acc.prompt_ids,
       maxNewTokens: 100,
+      doSample: false,
       temperature: 0,
       topP: 1,
       stopStrings: manifest.stopStrings,
       eosTokenId: manifest.architecture.eosTokenId,
+      suppressTokenIds: bundle.suppress_token_ids ?? manifest.suppressedTokenIds,
     },
     (ev) => {
       if (ev.generatedCount >= 2 && !abortTriggered) {
@@ -752,7 +828,11 @@ async function runBrowserDiagnostics(
   const overallPassed =
     tokPassed === bundle.tokenizer_cases.length &&
     promptResults.every(
-      (r) => r.tokenizerExact && r.teacherForcedTop1Agreement >= 0.99 && r.greedyExactMatch
+      (r) =>
+        r.tokenizerExact &&
+        r.teacherForcedTop1Agreement >= 0.99 &&
+        r.greedyExactMatch &&
+        (r.kvCacheExact === null || r.kvCacheExact)
     ) &&
     stopCheck &&
     abortBehaviorPassed &&
@@ -761,6 +841,8 @@ async function runBrowserDiagnostics(
   return {
     timestamp: new Date().toISOString(),
     modelId: loadedModelId,
+    commit: bundle.commit ?? manifest.commit,
+    referenceType: 'pytorch_fixture',
     backend: status.backend ?? 'wasm-cpu',
     precision: 'float32',
     adapterInfo: status.adapterInfo ?? null,
@@ -780,7 +862,11 @@ self.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
 
   const postError = (err: unknown) => {
     const message = err instanceof Error ? err.message : String(err);
-    const code = message.toLowerCase().includes('quota') ? 'QUOTA' : 'GENERAL';
+    const code = message.includes('MULTI_TAB_LOCK')
+      ? 'MULTI_TAB_LOCK'
+      : message.toLowerCase().includes('quota')
+        ? 'QUOTA'
+        : 'GENERAL';
     post({ id: msg.id, type: 'error', message, code });
   };
 

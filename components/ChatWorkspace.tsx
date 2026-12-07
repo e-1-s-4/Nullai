@@ -248,6 +248,7 @@ export function ChatWorkspace() {
     ? getModelManifest(settings.compareModelId)
     : null;
   const resolvedActive = resolveGenerationSettings(settings, activeManifest.id);
+  const isActiveGreedy = !resolvedActive.doSample || resolvedActive.temperature === 0;
   const usesBasePromptMode =
     !activeManifest.supportsChatML ||
     Boolean(compareManifest && !compareManifest.supportsChatML);
@@ -336,7 +337,11 @@ export function ChatWorkspace() {
     settings.activeModelId,
     settings.boris2PromptMode,
     settings.useRecommendedSettings,
+    settings.doSample,
+    settings.topK,
+    settings.seed,
     settings.maxNewTokens,
+    settings.modelConfigs,
     settings.multiTurnEnabled,
     settings.multiTurnCount,
     settings.reasoningEnabled,
@@ -862,8 +867,16 @@ export function ChatWorkspace() {
                       : 'Single-turn mode.'}
                   </p>
                   <p className="mt-1.5 font-mono text-[11px] text-[var(--text-muted)]">
-                    {resolvedActive.usingRecommended ? 'HF preset' : 'Custom'}: t={resolvedActive.temperature} · p={resolvedActive.topP} · rep={resolvedActive.repetitionPenalty} · max={resolvedActive.maxNewTokens}
-                    {activeManifest.supportsChatML ? ' · ChatML' : ` · ${resolvedActive.boris2PromptMode === 'qa' ? 'Q&A' : 'Continue'}`}
+                    {resolvedActive.modified ? 'Custom' : 'HF preset'}:{' '}
+                    {isActiveGreedy
+                      ? 'greedy (t=0)'
+                      : `t=${resolvedActive.temperature} · p=${resolvedActive.topP}`}
+                    {resolvedActive.topK > 0 ? ` · k=${resolvedActive.topK}` : ''} · rep=
+                    {resolvedActive.repetitionPenalty} · max={resolvedActive.maxNewTokens}
+                    {resolvedActive.seed !== null ? ` · seed=${resolvedActive.seed}` : ''}
+                    {activeManifest.supportsChatML
+                      ? ' · ChatML'
+                      : ` · ${resolvedActive.boris2PromptMode === 'qa' ? 'Q&A' : 'Continue'}`}
                   </p>
                   {engineStatus.backend === 'wasm-cpu' && (
                     <p className="mt-1.5 text-xs text-[var(--text-muted)]">
@@ -1218,7 +1231,12 @@ export function ChatWorkspace() {
                               </label>
                               <div className="mt-1 flex items-center justify-between gap-2 font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
                                 <span>
-                                  {activeManifest.shortName}: t={activeManifest.recommendedSettings.temperature} · p={activeManifest.recommendedSettings.topP} · rep={activeManifest.recommendedSettings.repetitionPenalty} · max={activeManifest.recommendedSettings.maxNewTokens}
+                                  {activeManifest.shortName}:{' '}
+                                  {activeManifest.recommendedSettings.doSample
+                                    ? `t=${activeManifest.recommendedSettings.temperature} · p=${activeManifest.recommendedSettings.topP}`
+                                    : 'greedy'}{' '}
+                                  · rep={activeManifest.recommendedSettings.repetitionPenalty} · max=
+                                  {activeManifest.recommendedSettings.maxNewTokens}
                                 </span>
                                 {settings.useRecommendedSettings ? (
                                   <button
@@ -1268,12 +1286,59 @@ export function ChatWorkspace() {
                               />
                             </label>
 
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[var(--text-secondary)]">Decoding</span>
+                              <div className="inline-flex rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
+                                <button
+                                  type="button"
+                                  disabled={settings.useRecommendedSettings}
+                                  aria-pressed={isActiveGreedy}
+                                  onClick={() =>
+                                    void updateSettings({
+                                      useRecommendedSettings: false,
+                                      doSample: false,
+                                      temperature: 0,
+                                    })
+                                  }
+                                  className={`rounded px-2 py-0.5 text-[11px] font-medium disabled:opacity-45 ${
+                                    isActiveGreedy
+                                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                                      : 'text-[var(--text-secondary)]'
+                                  }`}
+                                >
+                                  Greedy
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={settings.useRecommendedSettings}
+                                  aria-pressed={!isActiveGreedy}
+                                  onClick={() =>
+                                    void updateSettings({
+                                      useRecommendedSettings: false,
+                                      doSample: true,
+                                      temperature:
+                                        resolvedActive.temperature > 0
+                                          ? resolvedActive.temperature
+                                          : activeManifest.recommendedSettings.generationConfigDefaults.temperature || 0.7,
+                                    })
+                                  }
+                                  className={`rounded px-2 py-0.5 text-[11px] font-medium disabled:opacity-45 ${
+                                    !isActiveGreedy
+                                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                                      : 'text-[var(--text-secondary)]'
+                                  }`}
+                                >
+                                  Sample
+                                </button>
+                              </div>
+                            </div>
+
                             <div className="grid grid-cols-2 gap-2.5">
                               <div>
                                 <div className="flex justify-between text-[var(--text-secondary)]">
                                   <span>Temp</span>
                                   <span className="font-mono">
-                                    {resolvedActive.temperature === 0
+                                    {isActiveGreedy
                                       ? '0 (greedy)'
                                       : resolvedActive.temperature.toFixed(2)}
                                   </span>
@@ -1285,11 +1350,13 @@ export function ChatWorkspace() {
                                   step={0.05}
                                   disabled={settings.useRecommendedSettings}
                                   value={resolvedActive.temperature}
-                                  onChange={(e) =>
+                                  onChange={(e) => {
+                                    const val = parseFloat(e.target.value);
                                     void updateSettings({
-                                      temperature: parseFloat(e.target.value),
-                                    })
-                                  }
+                                      temperature: val,
+                                      doSample: val > 0,
+                                    });
+                                  }}
                                   className="mt-1 w-full accent-[var(--accent)] disabled:opacity-45"
                                 />
                               </div>
@@ -1297,7 +1364,7 @@ export function ChatWorkspace() {
                                 <div className="flex justify-between text-[var(--text-secondary)]">
                                   <span>Top-p</span>
                                   <span className="font-mono">
-                                    {resolvedActive.temperature === 0
+                                    {isActiveGreedy
                                       ? 'Off'
                                       : resolvedActive.topP.toFixed(2)}
                                   </span>
@@ -1307,14 +1374,55 @@ export function ChatWorkspace() {
                                   min={0.1}
                                   max={1.0}
                                   step={0.05}
-                                  disabled={
-                                    settings.useRecommendedSettings ||
-                                    resolvedActive.temperature === 0
-                                  }
+                                  disabled={settings.useRecommendedSettings || isActiveGreedy}
                                   value={resolvedActive.topP}
                                   onChange={(e) =>
                                     void updateSettings({
                                       topP: parseFloat(e.target.value),
+                                    })
+                                  }
+                                  className="mt-1 w-full accent-[var(--accent)] disabled:opacity-45"
+                                />
+                              </div>
+                              <div>
+                                <div className="flex justify-between text-[var(--text-secondary)]">
+                                  <span>Top-k</span>
+                                  <span className="font-mono">
+                                    {isActiveGreedy || resolvedActive.topK <= 0
+                                      ? 'Off'
+                                      : resolvedActive.topK}
+                                  </span>
+                                </div>
+                                <input
+                                  type="range"
+                                  min={0}
+                                  max={100}
+                                  step={5}
+                                  disabled={settings.useRecommendedSettings || isActiveGreedy}
+                                  value={resolvedActive.topK}
+                                  onChange={(e) =>
+                                    void updateSettings({
+                                      topK: parseInt(e.target.value, 10),
+                                    })
+                                  }
+                                  className="mt-1 w-full accent-[var(--accent)] disabled:opacity-45"
+                                />
+                              </div>
+                              <div>
+                                <div className="flex justify-between text-[var(--text-secondary)]">
+                                  <span>Max tokens</span>
+                                  <span className="font-mono">{resolvedActive.maxNewTokens}</span>
+                                </div>
+                                <input
+                                  type="range"
+                                  min={16}
+                                  max={1536}
+                                  step={8}
+                                  disabled={settings.useRecommendedSettings}
+                                  value={resolvedActive.maxNewTokens}
+                                  onChange={(e) =>
+                                    void updateSettings({
+                                      maxNewTokens: parseInt(e.target.value, 10),
                                     })
                                   }
                                   className="mt-1 w-full accent-[var(--accent)] disabled:opacity-45"
@@ -1344,22 +1452,33 @@ export function ChatWorkspace() {
                               </div>
                               <div>
                                 <div className="flex justify-between text-[var(--text-secondary)]">
-                                  <span>Max tokens</span>
-                                  <span className="font-mono">{resolvedActive.maxNewTokens}</span>
+                                  <span>Seed</span>
+                                  <span className="font-mono">
+                                    {isActiveGreedy
+                                      ? 'N/A'
+                                      : resolvedActive.seed === null
+                                        ? 'Rand'
+                                        : resolvedActive.seed}
+                                  </span>
                                 </div>
                                 <input
-                                  type="range"
-                                  min={64}
-                                  max={1536}
-                                  step={32}
-                                  disabled={settings.useRecommendedSettings}
-                                  value={resolvedActive.maxNewTokens}
-                                  onChange={(e) =>
-                                    void updateSettings({
-                                      maxNewTokens: parseInt(e.target.value, 10),
-                                    })
-                                  }
-                                  className="mt-1 w-full accent-[var(--accent)] disabled:opacity-45"
+                                  type="number"
+                                  step={1}
+                                  disabled={isActiveGreedy}
+                                  placeholder="Random"
+                                  value={resolvedActive.seed ?? ''}
+                                  onChange={(e) => {
+                                    const raw = e.target.value;
+                                    if (raw.trim() === '') {
+                                      void updateSettings({ seed: null });
+                                      return;
+                                    }
+                                    const parsed = Number.parseInt(raw, 10);
+                                    if (!Number.isNaN(parsed)) {
+                                      void updateSettings({ seed: parsed });
+                                    }
+                                  }}
+                                  className="mt-1 w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)] disabled:opacity-45"
                                 />
                               </div>
                             </div>
@@ -1459,6 +1578,7 @@ export function ChatWorkspace() {
 
                 {isGenerating ? (
                   <button
+                    key="stop-generation-btn"
                     type="button"
                     onClick={() => void abortLoadOrGeneration()}
                     aria-label="Stop generation"
@@ -1469,6 +1589,7 @@ export function ChatWorkspace() {
                   </button>
                 ) : (
                   <button
+                    key="send-message-btn"
                     type="submit"
                     disabled={!canSubmitPrompt || !composerText.trim()}
                     aria-label="Send message"

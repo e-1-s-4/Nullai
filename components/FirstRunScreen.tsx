@@ -150,7 +150,11 @@ export function FirstRunScreen() {
                   {m.description}
                 </p>
                 <div className="mt-2.5 border-t border-[var(--border-subtle)] pt-2 font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
-                  HF: temp {rec.temperature} · top_p {rec.topP} · max {rec.maxNewTokens}
+                  HF:{' '}
+                  {rec.doSample
+                    ? `temp ${rec.temperature} · p ${rec.topP}`
+                    : 'greedy (do_sample=False)'}{' '}
+                  · max {rec.maxNewTokens}
                 </div>
               </button>
             );

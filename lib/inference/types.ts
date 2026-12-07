@@ -16,8 +16,11 @@ export interface LoadProgress {
 export interface GenerateRequest {
   promptIds: number[];
   maxNewTokens: number;
+  doSample?: boolean; // false = greedy argmax regardless of temperature
   temperature: number; // 0 = greedy argmax
   topP: number;
+  topK?: number; // 0 = disabled
+  seed?: number | null;
   repetitionPenalty?: number;
   stopStrings: string[];
   eosTokenId: number;

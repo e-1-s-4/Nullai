@@ -18,7 +18,12 @@ import {
 import type { SafetensorsFile } from './safetensors';
 import { Boris2Tokenizer } from './tokenizer';
 import { StopStringMatcher } from './stop-matcher';
-import { applySuppressedTokensInPlace, argmaxLogits, sampleFromLogits } from './sampling';
+import {
+  applySuppressedTokensInPlace,
+  argmaxLogits,
+  createSeededRandom,
+  sampleFromLogits,
+} from './sampling';
 import type {
   AdapterDetails,
   EngineStatus,
@@ -1192,25 +1197,37 @@ export class Boris2WebGpuEngine implements InferenceEngine {
         req.suppressTokenIds && req.suppressTokenIds.length > 0
           ? req.suppressTokenIds
           : this.manifest.suppressedTokenIds;
+      const randomFn =
+        req.seed != null && Number.isFinite(req.seed)
+          ? createSeededRandom(req.seed)
+          : Math.random;
 
       for (let step = 0; step < maxNew && !this.aborted && finishReason !== 'abort'; step++) {
         let nextId: number;
         const hasRepPenalty = (req.repetitionPenalty ?? 1.0) > 1.0;
-        if (req.temperature <= 0 && !hasRepPenalty && (!suppressIds || suppressIds.length === 0)) {
+        const isGreedy =
+          req.doSample === false || req.temperature <= 0 || !Number.isFinite(req.temperature);
+        if (isGreedy && !hasRepPenalty && (!suppressIds || suppressIds.length === 0)) {
           nextId = await this.readArgmaxTokenId();
-        } else if (req.temperature <= 0 && !hasRepPenalty) {
+        } else if (isGreedy && !hasRepPenalty) {
           const logits = await this.readLastLogits();
           applySuppressedTokensInPlace(logits, suppressIds);
           nextId = argmaxLogits(logits);
         } else {
           const logits = await this.readLastLogits();
-          nextId = sampleFromLogits(logits, {
-            temperature: req.temperature,
-            topP: req.topP,
-            repetitionPenalty: req.repetitionPenalty,
-            recentTokenIds: ids,
-            suppressTokenIds: suppressIds,
-          });
+          nextId = sampleFromLogits(
+            logits,
+            {
+              doSample: req.doSample,
+              temperature: req.temperature,
+              topP: req.topP,
+              topK: req.topK,
+              repetitionPenalty: req.repetitionPenalty,
+              recentTokenIds: ids,
+              suppressTokenIds: suppressIds,
+            },
+            randomFn
+          );
         }
 
         if (step === 0) ttftMs = performance.now() - tStart;

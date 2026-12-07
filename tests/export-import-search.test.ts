@@ -46,6 +46,26 @@ function sampleTree() {
       answer: '18',
       status: 'complete',
       createdAt: 1002,
+      metadata: {
+        modelId: 'boris-2-think',
+        modelName: 'Boris-2-Think',
+        modelRepo: 'opencerebral/Boris-2-Think',
+        modelRevision: '4342d623a1c00fa62fbe86ced96cf384c2b4c876',
+        backend: 'wasm-cpu',
+        precision: 'float32',
+        doSample: true,
+        temperature: 0.7,
+        topP: 0.9,
+        topK: 40,
+        repetitionPenalty: 1.1,
+        maxNewTokens: 512,
+        promptTokens: 24,
+        generatedTokens: 12,
+        tokensPerSec: 18.5,
+        ttftMs: 120,
+        totalMs: 650,
+        seed: 42,
+      },
     })
   );
   return { conv, nodes };
@@ -67,6 +87,9 @@ test('JSON export/import round-trip and collision ID regeneration', () => {
   assert.notEqual(imported.nodes[0].id, 'n1');
   assert.equal(imported.nodes[1].parentId, imported.nodes[0].id);
   assert.equal(imported.conversations[0].activeLeafId, imported.nodes[1].id);
+  assert.equal(imported.nodes[1].metadata?.doSample, true);
+  assert.equal(imported.nodes[1].metadata?.topK, 40);
+  assert.equal(imported.nodes[1].metadata?.seed, 42);
 });
 
 test('JSON import rejects prototype pollution, cycles, and broken references', () => {

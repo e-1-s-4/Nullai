@@ -14,8 +14,11 @@ export interface AssistantMetadata {
   modelRevision: string;
   backend: BackendKind;
   precision: PrecisionKind;
+  doSample?: boolean;
   temperature: number;
   topP: number;
+  topK?: number;
+  seed?: number | null;
   repetitionPenalty?: number;
   maxNewTokens: number;
   promptTokens: number;

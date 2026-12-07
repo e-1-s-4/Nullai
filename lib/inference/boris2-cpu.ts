@@ -13,7 +13,11 @@ import {
 import type { SafetensorsFile } from './safetensors';
 import { Boris2Tokenizer } from './tokenizer';
 import { StopStringMatcher } from './stop-matcher';
-import { applySuppressedTokensInPlace, sampleFromLogits } from './sampling';
+import {
+  applySuppressedTokensInPlace,
+  createSeededRandom,
+  sampleFromLogits,
+} from './sampling';
 import { createWasmGemvRuntime, type WasmGemvRuntime } from './wasm-gemv';
 import type {
   EngineStatus,
@@ -1238,11 +1242,17 @@ export class Boris2CpuEngine implements InferenceEngine {
         req.suppressTokenIds && req.suppressTokenIds.length > 0
           ? req.suppressTokenIds
           : this.manifest.suppressedTokenIds;
+      const randomFn =
+        req.seed != null && Number.isFinite(req.seed)
+          ? createSeededRandom(req.seed)
+          : Math.random;
 
       for (let step = 0; step < maxNew && !this.aborted && finishReason !== 'abort'; step++) {
         let nextId: number;
         const hasRepPenalty = (req.repetitionPenalty ?? 1.0) > 1.0;
-        if (req.temperature <= 0 && !hasRepPenalty) {
+        const isGreedy =
+          req.doSample === false || req.temperature <= 0 || !Number.isFinite(req.temperature);
+        if (isGreedy && !hasRepPenalty) {
           const yBase = this.ctx.yPtr >>> 2;
           const f32 = this.ctx.wasm.f32View();
           if (suppressIds && suppressIds.length > 0) {
@@ -1254,13 +1264,19 @@ export class Boris2CpuEngine implements InferenceEngine {
           }
           nextId = this.ctx.wasm.argmax(this.ctx.yPtr, cfg.vocabSize);
         } else {
-          nextId = sampleFromLogits(lastLogits, {
-            temperature: req.temperature,
-            topP: req.topP,
-            repetitionPenalty: req.repetitionPenalty,
-            recentTokenIds: ids,
-            suppressTokenIds: suppressIds,
-          });
+          nextId = sampleFromLogits(
+            lastLogits,
+            {
+              doSample: req.doSample,
+              temperature: req.temperature,
+              topP: req.topP,
+              topK: req.topK,
+              repetitionPenalty: req.repetitionPenalty,
+              recentTokenIds: ids,
+              suppressTokenIds: suppressIds,
+            },
+            randomFn
+          );
         }
 
         if (step === 0) {

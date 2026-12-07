@@ -24,6 +24,9 @@ export default function createNextConfig(phase: string): NextConfig {
     },
     output: 'export',
     trailingSlash: true,
+    env: {
+      NEXT_PUBLIC_BASE_PATH: basePath,
+    },
     ...(basePath ? { basePath, assetPrefix: basePath } : {}),
     transpilePackages: ['motion'],
     webpack: (config, { dev }) => {

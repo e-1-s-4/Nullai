@@ -5,11 +5,14 @@
   "scripts": {
     "dev": "next dev -p 3000 -H 0.0.0.0",
     "build": "NODE_ENV=production next build",
-    "build:gh-pages": "GITHUB_PAGES=true NODE_ENV=production next build",
+    "build:gh-pages": "GITHUB_PAGES=true NEXT_PUBLIC_BASE_PATH=/Nullai NODE_ENV=production next build",
     "start": "node scripts/serve-static.mjs",
     "lint": "eslint .",
     "test": "tsx --test tests/db-migration.test.ts tests/tokenizer.test.ts tests/wasm-gemv.test.ts tests/prompt-and-stream.test.ts tests/tree.test.ts tests/export-import-search.test.ts tests/sampling.test.ts tests/tools-and-swarm.test.ts tests/klm-model.test.ts",
     "test:parity": "tsx --test tests/inference-parity.test.ts",
+    "test:parity:think": "tsx --test --test-name-pattern=\"Boris-2-Think\" tests/inference-parity.test.ts",
+    "test:parity:boris2": "tsx --test --test-name-pattern=\"Boris2CpuEngine \\(Boris-2\\)\" tests/inference-parity.test.ts",
+    "test:parity:klm": "tsx --test --test-name-pattern=\"KlmCpuEngine\" tests/inference-parity.test.ts",
     "clean": "next clean"
   },
   "dependencies": {

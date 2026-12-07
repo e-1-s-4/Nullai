@@ -69,8 +69,10 @@ export type ModelArchitectureConfig = Boris2ArchitectureConfig | KlmArchitecture
 export type SettingProvenance = 'generation_config' | 'model_card' | 'app_default';
 
 export interface RecommendedSettingsProvenance {
+  doSample: SettingProvenance;
   temperature: SettingProvenance;
   topP: SettingProvenance;
+  topK: SettingProvenance;
   repetitionPenalty: SettingProvenance;
   maxNewTokens: SettingProvenance;
   promptMode: SettingProvenance;
@@ -79,16 +81,28 @@ export interface RecommendedSettingsProvenance {
   stopStrings: SettingProvenance;
 }
 
-export interface RecommendedGenerationSettings {
+export interface GenerationConfigProfile {
+  doSample: boolean;
   temperature: number;
   topP: number;
+  topK: number;
   repetitionPenalty: number;
   maxNewTokens: number;
+}
+
+export interface RecommendedGenerationSettings {
+  doSample: boolean;
+  temperature: number;
+  topP: number;
+  topK: number;
+  repetitionPenalty: number;
+  maxNewTokens: number;
+  seed: number | null;
   reasoningEnabled: boolean;
   promptMode: 'qa' | 'completion';
-  doSample: boolean;
   notes: string;
   provenance: RecommendedSettingsProvenance;
+  generationConfigDefaults: GenerationConfigProfile;
 }
 
 export interface ModelManifest {
@@ -236,10 +250,10 @@ export const BORIS2_THINK_MANIFEST: ModelManifest = {
   displayName: 'Boris-2-Think',
   shortName: 'Boris-2-Think',
   paramLabel: '144M · Thinking',
-  description: 'ChatML instruct & step-by-step reasoning model (<think>…</think>).',
+  description: 'ChatML Q&A and short reasoning model (<think>…</think>).',
   limitations: [
-    '144M-parameter local model with a 2,048-token context window; long multi-turn history or large tool outputs can drop older messages.',
-    'Trained for ChatML reasoning; factual accuracy on live or obscure topics requires optional tools.',
+    '144M-parameter local Q&A model with a 2,048-token context window; greedy decoding works best for short reasoning, while harder deduction can miss steps.',
+    'Trained for question-answering rather than open-ended multi-turn chat; factual accuracy on live or obscure topics requires optional tools.',
   ],
   isReasoningModel: true,
   supportsChatML: true,
@@ -249,25 +263,38 @@ export const BORIS2_THINK_MANIFEST: ModelManifest = {
   license: 'Apache-2.0',
   author: 'OpenCerebral',
   contextLength: 2048,
-  defaultMaxNewTokens: 512,
+  defaultMaxNewTokens: 200,
   recommendedSettings: {
-    temperature: 0.7,
-    topP: 0.9,
-    repetitionPenalty: 1.1,
-    maxNewTokens: 512,
+    doSample: false,
+    temperature: 0,
+    topP: 1.0,
+    topK: 0,
+    repetitionPenalty: 1.0,
+    maxNewTokens: 200,
+    seed: null,
     reasoningEnabled: true,
     promptMode: 'qa',
-    doSample: true,
-    notes: 'HF generation_config.json: sample at temp 0.7, top_p 0.9, rep_penalty 1.1, max 512 with ChatML <think> reasoning.',
+    notes:
+      'HF Model Card: greedy decoding (do_sample=False, temp=0, max=200) works best for short ChatML <think> reasoning. HF generation_config.json also ships a sampling fallback (temp=0.7, top_p=0.9, rep=1.1, max=512).',
     provenance: {
-      temperature: 'generation_config',
-      topP: 'generation_config',
-      repetitionPenalty: 'generation_config',
-      maxNewTokens: 'generation_config',
+      doSample: 'model_card',
+      temperature: 'model_card',
+      topP: 'app_default',
+      topK: 'app_default',
+      repetitionPenalty: 'app_default',
+      maxNewTokens: 'model_card',
       promptMode: 'model_card',
       reasoningEnabled: 'model_card',
       suppressedTokenIds: 'app_default',
       stopStrings: 'model_card',
+    },
+    generationConfigDefaults: {
+      doSample: true,
+      temperature: 0.7,
+      topP: 0.9,
+      topK: 0,
+      repetitionPenalty: 1.1,
+      maxNewTokens: 512,
     },
   },
   stopStrings: ['<|im_end|>'],
@@ -341,10 +368,10 @@ export const BORIS2_MANIFEST: ModelManifest = {
   displayName: 'Boris-2',
   shortName: 'Boris-2',
   paramLabel: '144M · Base',
-  description: 'Foundation pretrained base model for text continuation, Q&A framing, and comparison.',
+  description: 'Foundation pretrained base model for raw text continuation and comparison.',
   limitations: [
     'Base continuation model without instruction or chat alignment; native mode is raw text completion.',
-    'Not trained for <think> reasoning or JSON <tool_call> schemas; Q&A framing and tool use are app-side wrappers.',
+    'May repeat itself under greedy decoding (max_new_tokens=40 default from Model Card; switch to HF generation_config sampling temp=0.8, top_p=0.95, max=128 for longer creative continuations).',
   ],
   isReasoningModel: false,
   supportsChatML: false,
@@ -354,25 +381,38 @@ export const BORIS2_MANIFEST: ModelManifest = {
   license: 'Apache-2.0',
   author: 'OpenCerebral',
   contextLength: 2048,
-  defaultMaxNewTokens: 128,
+  defaultMaxNewTokens: 40,
   recommendedSettings: {
-    temperature: 0.8,
-    topP: 0.95,
+    doSample: false,
+    temperature: 0,
+    topP: 1.0,
+    topK: 0,
     repetitionPenalty: 1.0,
-    maxNewTokens: 128,
+    maxNewTokens: 40,
+    seed: null,
     reasoningEnabled: false,
     promptMode: 'completion',
-    doSample: true,
-    notes: 'HF generation_config.json: base continuation model (temp 0.8, top_p 0.95, max 128; avoid greedy temp 0). Q&A wrapper is an optional app preset.',
+    notes:
+      'HF Model Card usage: raw continuation with do_sample=False, temp=0, max=40 (note: greedy may repeat on longer runs). HF generation_config.json specifies sampling at temp=0.8, top_p=0.95, max=128.',
     provenance: {
-      temperature: 'generation_config',
-      topP: 'generation_config',
+      doSample: 'model_card',
+      temperature: 'model_card',
+      topP: 'app_default',
+      topK: 'app_default',
       repetitionPenalty: 'app_default',
-      maxNewTokens: 'generation_config',
+      maxNewTokens: 'model_card',
       promptMode: 'model_card',
       reasoningEnabled: 'model_card',
       suppressedTokenIds: 'app_default',
       stopStrings: 'generation_config',
+    },
+    generationConfigDefaults: {
+      doSample: true,
+      temperature: 0.8,
+      topP: 0.95,
+      topK: 0,
+      repetitionPenalty: 1.0,
+      maxNewTokens: 128,
     },
   },
   stopStrings: ['<|endoftext|>', '<|im_end|>'],
@@ -468,23 +508,36 @@ export const KLM_1_6_MANIFEST: ModelManifest = {
   contextLength: 2048,
   defaultMaxNewTokens: 200,
   recommendedSettings: {
+    doSample: true,
     temperature: 0.7,
     topP: 0.9,
+    topK: 0,
     repetitionPenalty: 1.0,
     maxNewTokens: 200,
+    seed: null,
     reasoningEnabled: false,
     promptMode: 'completion',
-    doSample: true,
-    notes: 'HF generation_config.json: hybrid GDN-2 + GQA base model (temp 0.7, top_p 0.9, max 200, padded tokens suppressed). App also suppresses <pad>/<bos> [0, 1].',
+    notes:
+      'HF Model Card & generation_config.json: hybrid GDN-2 + GQA base continuation (do_sample=True, temp=0.7, top_p=0.9, max=200, padded tokens 4100..4159 suppressed). App also suppresses <pad>/<bos> [0, 1].',
     provenance: {
+      doSample: 'generation_config',
       temperature: 'generation_config',
       topP: 'generation_config',
+      topK: 'app_default',
       repetitionPenalty: 'app_default',
       maxNewTokens: 'generation_config',
       promptMode: 'model_card',
       reasoningEnabled: 'model_card',
       suppressedTokenIds: 'app_default',
       stopStrings: 'generation_config',
+    },
+    generationConfigDefaults: {
+      doSample: true,
+      temperature: 0.7,
+      topP: 0.9,
+      topK: 0,
+      repetitionPenalty: 1.0,
+      maxNewTokens: 200,
     },
   },
   stopStrings: ['<eos>', '<|im_end|>'],
