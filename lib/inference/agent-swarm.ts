@@ -296,13 +296,17 @@ function buildDecisionPromptText(
   )}\n\nAnswer letter:`;
   const manifest = getModelManifest(modelId);
   if (manifest.supportsChatML) {
+    const isKlmChat = manifest.id === 'klm-1.6-chat';
     return serializeChatML(
       [
-        { role: 'system', content: DECIDER_SYSTEM },
+        {
+          role: 'system',
+          content: isKlmChat ? `${DECIDER_SYSTEM}\n\n/no_think` : DECIDER_SYSTEM,
+        },
         { role: 'user', content: userContent },
       ],
       true,
-      ''
+      isKlmChat ? EMPTY_THINK_PREFIX : ''
     );
   }
   return `${DECIDER_SYSTEM}\n\n${userContent} `;
@@ -551,6 +555,7 @@ export async function runAgentSwarm(params: RunSwarmParams): Promise<AgentSwarmO
                 : null,
             repetitionPenalty: params.repetitionPenalty,
             stopStrings: built.stopStrings,
+            stopTokenIds: manifest.stopTokenIds,
             eosTokenId: manifest.architecture.eosTokenId,
             suppressTokenIds: manifest.suppressedTokenIds,
           },

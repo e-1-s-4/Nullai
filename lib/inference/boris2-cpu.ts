@@ -1286,7 +1286,10 @@ export class Boris2CpuEngine implements InferenceEngine {
         generatedIds.push(nextId);
         ids.push(nextId);
 
-        if (nextId === req.eosTokenId) {
+        if (
+          nextId === req.eosTokenId ||
+          (req.stopTokenIds && req.stopTokenIds.includes(nextId))
+        ) {
           rawText = this.tokenizer.decode(generatedIds, { skipSpecialTokens: false });
           finishReason = 'stop';
           break;

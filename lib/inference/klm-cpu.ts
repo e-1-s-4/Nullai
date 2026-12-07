@@ -118,6 +118,7 @@ export interface KlmCpuContext {
   vMatPtr: number;
   attnMatPtr: number;
   scoresPtr: number;
+  attnCap: number;
   ropeCos: Float32Array;
   ropeSin: Float32Array;
   maxSources: number;
@@ -310,6 +311,67 @@ function wasmGemmChunk(
   return f32.subarray(yBase, yBase + nTokens * outDim);
 }
 
+export function computeYarnRopeTables(cfg: KlmArchitectureConfig): {
+  ropeCos: Float32Array;
+  ropeSin: Float32Array;
+} {
+  const halfHd = cfg.headDim >>> 1;
+  const ropeCos = new Float32Array(cfg.maxPositionEmbeddings * halfHd);
+  const ropeSin = new Float32Array(cfg.maxPositionEmbeddings * halfHd);
+  const invFreq = new Float32Array(halfHd);
+  const yarnFactor = cfg.yarnFactor ?? 1.0;
+  const origMaxPos = cfg.yarnOriginalMaxPositionEmbeddings ?? 2048;
+
+  for (let j = 0; j < halfHd; j++) {
+    invFreq[j] = 1.0 / Math.pow(cfg.ropeTheta, (2 * j) / cfg.headDim);
+  }
+
+  let mscale = 1.0;
+  if (yarnFactor > 1.0) {
+    const twoPi = 2 * Math.PI;
+    const denom = 2 * Math.log(cfg.ropeTheta);
+    const findCorrectionDim = (numRotations: number) =>
+      (cfg.headDim * Math.log(origMaxPos / (numRotations * twoPi))) / denom;
+    const low = Math.max(Math.floor(findCorrectionDim(32)), 0);
+    const high = Math.min(Math.ceil(findCorrectionDim(1)), cfg.headDim - 1);
+    const span = Math.max(high - low, 1e-3);
+    for (let j = 0; j < halfHd; j++) {
+      const ramp = Math.max(0, Math.min(1, (j - low) / span));
+      invFreq[j] = (invFreq[j] / yarnFactor) * ramp + invFreq[j] * (1 - ramp);
+    }
+    mscale = 0.1 * Math.log(yarnFactor) + 1.0;
+  }
+
+  for (let pos = 0; pos < cfg.maxPositionEmbeddings; pos++) {
+    const base = pos * halfHd;
+    for (let j = 0; j < halfHd; j++) {
+      const ang = pos * invFreq[j];
+      ropeCos[base + j] = Math.fround(Math.cos(ang) * mscale);
+      ropeSin[base + j] = Math.fround(Math.sin(ang) * mscale);
+    }
+  }
+  return { ropeCos, ropeSin };
+}
+
+function ensureKlmCpuPrefillScratch(ctx: KlmCpuContext, neededTokens: number): void {
+  if (neededTokens <= ctx.attnCap) return;
+  const nextCap = Math.min(
+    ctx.cfg.maxPositionEmbeddings,
+    Math.max(neededTokens, ctx.attnCap * 2)
+  );
+  const qd = ctx.cfg.numAttentionHeads * ctx.cfg.headDim;
+  const kd = ctx.cfg.numKeyValueHeads * ctx.cfg.headDim;
+  ctx.qMatPtr = ctx.wasm.allocBytes(nextCap * qd * 4, 16);
+  ctx.kMatPtr = ctx.wasm.allocBytes(nextCap * kd * 4, 16);
+  ctx.vMatPtr = ctx.wasm.allocBytes(nextCap * kd * 4, 16);
+  ctx.attnMatPtr = ctx.wasm.allocBytes(nextCap * qd * 4, 16);
+  ctx.scoresPtr = ctx.wasm.allocBytes(nextCap * 4, 16);
+  if (ctx.scratch.scores.length < nextCap) {
+    ctx.scratch.scores = new Float32Array(nextCap);
+  }
+  ctx.attnCap = nextCap;
+}
+
 export async function loadKlmCpuContext(
   sf: SafetensorsFile,
   cfg: KlmArchitectureConfig = KLM_1_6_MANIFEST.architecture as KlmArchitectureConfig,
@@ -317,7 +379,7 @@ export async function loadKlmCpuContext(
   signal?: AbortSignal
 ): Promise<KlmCpuContext> {
   if (signal?.aborted) throw new Error('Model loading aborted');
-  const wasm = await createWasmGemvRuntime(480 * 1024 * 1024);
+  const wasm = await createWasmGemvRuntime(440 * 1024 * 1024);
 
   const allocAndCopy = (arr: Float32Array): number => {
     const ptr = wasm.allocBytes(arr.byteLength, 16);
@@ -425,28 +487,15 @@ export async function loadKlmCpuContext(
   const yMatBytes =
     Math.max(PREFILL_CHUNK * Math.max(cfg.intermediateSize, inner), LM_CHUNK * cfg.vocabSize) * 4;
   const yMatPtr = wasm.allocBytes(yMatBytes, 16);
-  const qMatPtr = wasm.allocBytes(cfg.maxPositionEmbeddings * qd * 4, 16);
-  const kMatPtr = wasm.allocBytes(cfg.maxPositionEmbeddings * kd * 4, 16);
-  const vMatPtr = wasm.allocBytes(cfg.maxPositionEmbeddings * kd * 4, 16);
-  const attnMatPtr = wasm.allocBytes(cfg.maxPositionEmbeddings * qd * 4, 16);
-  const scoresPtr = wasm.allocBytes(cfg.maxPositionEmbeddings * 4, 16);
+  const initialAttnCap = Math.min(cfg.maxPositionEmbeddings, 2048);
+  const qMatPtr = wasm.allocBytes(initialAttnCap * qd * 4, 16);
+  const kMatPtr = wasm.allocBytes(initialAttnCap * kd * 4, 16);
+  const vMatPtr = wasm.allocBytes(initialAttnCap * kd * 4, 16);
+  const attnMatPtr = wasm.allocBytes(initialAttnCap * qd * 4, 16);
+  const scoresPtr = wasm.allocBytes(initialAttnCap * 4, 16);
 
-  // Precompute half-rotation RoPE tables for absolute positions [0..maxPos-1]
-  const halfHd = cfg.headDim >>> 1;
-  const ropeCos = new Float32Array(cfg.maxPositionEmbeddings * halfHd);
-  const ropeSin = new Float32Array(cfg.maxPositionEmbeddings * halfHd);
-  const invFreq = new Float32Array(halfHd);
-  for (let j = 0; j < halfHd; j++) {
-    invFreq[j] = 1.0 / Math.pow(cfg.ropeTheta, (2 * j) / cfg.headDim);
-  }
-  for (let pos = 0; pos < cfg.maxPositionEmbeddings; pos++) {
-    const base = pos * halfHd;
-    for (let j = 0; j < halfHd; j++) {
-      const ang = pos * invFreq[j];
-      ropeCos[base + j] = Math.fround(Math.cos(ang));
-      ropeSin[base + j] = Math.fround(Math.sin(ang));
-    }
-  }
+  // Precompute half-rotation RoPE tables (with YaRN scaling if configured)
+  const { ropeCos, ropeSin } = computeYarnRopeTables(cfg);
 
   report('ready');
 
@@ -470,6 +519,7 @@ export async function loadKlmCpuContext(
     vMatPtr,
     attnMatPtr,
     scoresPtr,
+    attnCap: initialAttnCap,
     ropeCos,
     ropeSin,
     maxSources,
@@ -489,7 +539,7 @@ export async function loadKlmCpuContext(
       vAttn: new Float32Array(kd),
       attnOut: new Float32Array(qd),
       attnGate: new Float32Array(cfg.hiddenSize),
-      scores: new Float32Array(cfg.maxPositionEmbeddings),
+      scores: new Float32Array(initialAttnCap),
       gdnQ: new Float32Array(inner),
       gdnK: new Float32Array(inner),
       gdnV: new Float32Array(inner),
@@ -880,7 +930,7 @@ export function forwardKlmStepCached(
         cfg.rmsNormEps,
         ctx.ropeCos,
         ctx.ropeSin,
-        t
+        inDocPos
       );
       applyHeadNormAndRope(
         scratch.kAttn,
@@ -891,11 +941,14 @@ export function forwardKlmStepCached(
         cfg.rmsNormEps,
         ctx.ropeCos,
         ctx.ropeSin,
-        t
+        inDocPos
       );
       kCache.set(scratch.kAttn, kvDst);
 
       const winLen = t - cache.docStart + 1;
+      if (ctx.scratch.scores.length < winLen) {
+        ctx.scratch.scores = new Float32Array(winLen);
+      }
       for (let head = 0; head < cfg.numAttentionHeads; head++) {
         const qOff = head * hd;
         const kvOff = Math.floor(head / kvRatio) * hd;
@@ -1072,6 +1125,7 @@ export function forwardKlmPrefillBatch(
   const inter = cfg.intermediateSize;
   const kvRatio = cfg.numAttentionHeads / cfg.numKeyValueHeads;
   const attnScale = 1.0 / Math.sqrt(hd);
+  ensureKlmCpuPrefillScratch(ctx, nTokens);
 
   const docStarts = new Int32Array(nTokens);
   const inDocPositions = new Int32Array(nTokens);
@@ -1244,7 +1298,7 @@ export function forwardKlmPrefillBatch(
           cfg.rmsNormEps,
           ctx.ropeCos,
           ctx.ropeSin,
-          t
+          inDocPositions[t]
         );
         applyHeadNormAndRope(
           kCache,
@@ -1255,7 +1309,7 @@ export function forwardKlmPrefillBatch(
           cfg.rmsNormEps,
           ctx.ropeCos,
           ctx.ropeSin,
-          t
+          inDocPositions[t]
         );
       }
 
@@ -1482,6 +1536,7 @@ export async function forwardKlmPrefillBatchAsync(
   const inter = cfg.intermediateSize;
   const kvRatio = cfg.numAttentionHeads / cfg.numKeyValueHeads;
   const attnScale = 1.0 / Math.sqrt(hd);
+  ensureKlmCpuPrefillScratch(ctx, nTokens);
 
   const docStarts = new Int32Array(nTokens);
   const inDocPositions = new Int32Array(nTokens);
@@ -1654,7 +1709,7 @@ export async function forwardKlmPrefillBatchAsync(
           cfg.rmsNormEps,
           ctx.ropeCos,
           ctx.ropeSin,
-          t
+          inDocPositions[t]
         );
         applyHeadNormAndRope(
           kCache,
@@ -1665,7 +1720,7 @@ export async function forwardKlmPrefillBatchAsync(
           cfg.rmsNormEps,
           ctx.ropeCos,
           ctx.ropeSin,
-          t
+          inDocPositions[t]
         );
       }
 
@@ -2011,7 +2066,10 @@ export class KlmCpuEngine implements InferenceEngine {
         generatedIds.push(nextId);
         ids.push(nextId);
 
-        if (nextId === req.eosTokenId) {
+        if (
+          nextId === req.eosTokenId ||
+          (req.stopTokenIds && req.stopTokenIds.includes(nextId))
+        ) {
           rawText = this.tokenizer.decode(generatedIds, { skipSpecialTokens: false });
           finishReason = 'stop';
           break;

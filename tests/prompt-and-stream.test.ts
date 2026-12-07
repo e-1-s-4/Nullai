@@ -339,3 +339,74 @@ test('buildContinuePrompt appends partial assistant output cleanly for ChatML, b
   assert.ok(clamped.effectiveMaxNewTokens >= 16);
 });
 
+test('KLM 1.6 Chat prompt serialization emits /think vs /no_think directives, <think> opening prefix, and clean history', () => {
+  const tok = loadTok();
+  const countTokens = (s: string) => tok.countTokens(s);
+
+  // Reasoning enabled (/think) emits <think>\n opening prefix
+  const thinkPrompt = buildPrompt({
+    currentUserMessage: 'What is 7 * 8?',
+    historyOnActiveBranch: [
+      { role: 'user', text: 'Hi' },
+      { role: 'assistant', text: 'Hello!', thinking: 'Greet back' },
+    ],
+    modelId: 'klm-1.6-chat',
+    reasoningEnabled: true,
+    keepReasoning: true,
+    multiTurnEnabled: true,
+    multiTurnCount: 4,
+    maxNewTokens: 1024,
+    countTokens,
+  });
+  assert.equal(thinkPrompt.assistantOpeningPrefix, '<think>\n');
+  assert.equal(thinkPrompt.messages[0].role, 'system');
+  assert.equal(thinkPrompt.messages[0].content, '/think');
+  assert.equal(thinkPrompt.messages[2].content, '<think>\nGreet back\n</think>\n\nHello!');
+  assert.ok(!thinkPrompt.messages[2].content.includes('Final answer:'));
+  assert.ok(thinkPrompt.serialized.endsWith('<|im_start|>assistant\n<think>\n'));
+
+  // Reasoning disabled (/no_think) emits EMPTY_THINK_PREFIX and preserves user system prompt
+  const noThinkPrompt = buildPrompt({
+    currentUserMessage: 'Capital of Japan?',
+    historyOnActiveBranch: [
+      { role: 'user', text: 'First?' },
+      { role: 'assistant', text: 'Paris', thinking: 'france' },
+    ],
+    systemPrompt: 'Be concise.',
+    modelId: 'klm-1.6-chat',
+    reasoningEnabled: false,
+    keepReasoning: false,
+    multiTurnEnabled: true,
+    multiTurnCount: 4,
+    maxNewTokens: 512,
+    countTokens,
+  });
+  assert.equal(noThinkPrompt.messages[0].content, 'Be concise.\n\n/no_think');
+  assert.equal(noThinkPrompt.messages[2].content, 'Paris');
+  assert.ok(noThinkPrompt.serialized.endsWith('<|im_start|>assistant\n<think>\n\n</think>\n\n'));
+
+  // ThinkingStreamParser seeded with klm-1.6-chat assistantOpeningPrefix parses streamed trace + answer cleanly
+  const parser = new ThinkingStreamParser();
+  parser.push(thinkPrompt.assistantOpeningPrefix);
+  parser.push('7 * 8 = 56\n</think>\n\n56');
+  const parsed = parser.finalize();
+  assert.equal(parsed.thinking, '7 * 8 = 56');
+  assert.equal(parsed.answer, '56');
+
+  // Continue prompt avoids duplicating <think>\n
+  const klmChatCont = buildContinuePrompt({
+    currentUserMessage: 'Compute 9*9.',
+    historyOnActiveBranch: [],
+    modelId: 'klm-1.6-chat',
+    reasoningEnabled: true,
+    multiTurnEnabled: false,
+    multiTurnCount: 4,
+    maxNewTokens: 512,
+    existingRawContent: '<think>\n9 * 9 =',
+    countTokens,
+  });
+  assert.equal(klmChatCont.serialized.match(/<think>\n/g)?.length ?? 0, 1);
+  assert.ok(klmChatCont.serialized.endsWith('<|im_start|>assistant\n<think>\n9 * 9 ='));
+});
+
+

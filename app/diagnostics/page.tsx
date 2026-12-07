@@ -17,7 +17,7 @@ import type {
   DiagnosticsReport,
 } from '../../lib/inference/worker-protocol';
 
-const FIXTURE_PATHS: Record<ModelId, { bundle: string; logits: string }> = {
+const FIXTURE_PATHS: Partial<Record<ModelId, { bundle: string; logits: string }>> = {
   'boris-2-think': {
     bundle: '/fixtures/diagnostics-fixtures.json',
     logits: '/fixtures/full-logits.bin',
@@ -98,16 +98,22 @@ export default function DiagnosticsPage() {
       }
 
       const fixtureSpec = FIXTURE_PATHS[selectedModelId];
-      setProgressMsg(`Loading ${selectedManifest.displayName} PyTorch FP32 reference fixtures…`);
-      const [bundleResp, binResp] = await Promise.all([
-        fetch(withBasePath(fixtureSpec.bundle)),
-        fetch(withBasePath(fixtureSpec.logits)),
-      ]);
-      if (!bundleResp.ok || !binResp.ok) {
-        throw new Error(`Failed to load bundled ${selectedManifest.displayName} diagnostics fixtures.`);
+      let bundle: DiagnosticsBundle | null = null;
+      let fullLogitsBuf: ArrayBuffer | null = null;
+      if (fixtureSpec) {
+        setProgressMsg(`Loading ${selectedManifest.displayName} PyTorch FP32 reference fixtures…`);
+        const [bundleResp, binResp] = await Promise.all([
+          fetch(withBasePath(fixtureSpec.bundle)),
+          fetch(withBasePath(fixtureSpec.logits)),
+        ]);
+        if (!bundleResp.ok || !binResp.ok) {
+          throw new Error(`Failed to load bundled ${selectedManifest.displayName} diagnostics fixtures.`);
+        }
+        bundle = (await bundleResp.json()) as DiagnosticsBundle;
+        fullLogitsBuf = await binResp.arrayBuffer();
+      } else {
+        setProgressMsg(`Running ${selectedManifest.displayName} native browser self-check…`);
       }
-      const bundle = (await bundleResp.json()) as DiagnosticsBundle;
-      const fullLogitsBuf = await binResp.arrayBuffer();
 
       const res = await inferenceClient.runDiagnostics(
         bundle,
@@ -174,11 +180,12 @@ export default function DiagnosticsPage() {
           <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-6">
             <h1 className="text-lg font-semibold">Browser Parity &amp; Hardware Verification</h1>
             <p className="mt-1.5 text-sm text-[var(--text-secondary)]">
-              All three models (<strong>Boris-2-Think</strong>, <strong>Boris-2</strong>, and{' '}
-              <strong>KLM 1.6</strong>) run pinned PyTorch FP32 reference fixture verification
-              in-browser: tokenizer round-trip parity, teacher-forced logits, full-vocab logits,
-              KV / recurrent cache equivalence, greedy generation exactness, and stop, abort &amp;
-              context-limit checks.
+              <strong>Boris-2-Think</strong>, <strong>Boris-2</strong>, and{' '}
+              <strong>KLM 1.6</strong> run pinned PyTorch FP32 reference fixture verification
+              in-browser, and <strong>KLM 1.6 Chat</strong> runs a native browser ChatML &amp;
+              cache equivalence self-check: tokenizer round-trip parity, teacher-forced logits,
+              full-vocab logits, KV / recurrent cache equivalence, greedy generation, and stop,
+              abort &amp; context-limit checks.
             </p>
 
             <div className="mt-4 grid gap-4 border-t border-[var(--border-subtle)] pt-4 text-xs sm:grid-cols-3">
@@ -256,7 +263,9 @@ export default function DiagnosticsPage() {
                   {running
                     ? 'Running diagnostics…'
                     : selectedModelCached
-                      ? `Run ${selectedManifest.displayName} parity suite`
+                      ? FIXTURE_PATHS[selectedModelId]
+                        ? `Run ${selectedManifest.displayName} parity suite`
+                        : `Run ${selectedManifest.displayName} self-check`
                       : `Download ${selectedManifest.displayName} & run`}
                 </span>
               </button>

@@ -883,7 +883,7 @@ export function ChatWorkspace() {
                       {capabilities?.hasWebGpu &&
                       !capabilities.hasFullBorisWebGpu &&
                       activeManifest.architecture.modelType === 'boris2'
-                        ? 'GPU buffer limit is under 64 MiB; Boris-2 uses CPU/WASM while KLM 1.6 supports WebGPU.'
+                        ? 'GPU buffer limit is under 64 MiB; Boris-2 uses CPU/WASM while KLM 1.6 models support WebGPU.'
                         : 'Running locally on CPU/WASM fallback.'}
                     </p>
                   )}
@@ -1258,7 +1258,7 @@ export function ChatWorkspace() {
                               </div>
                               {activeToolCount > 0 && !activeManifest.supportsChatML && (
                                 <p className="mt-1.5 border-t border-[var(--border-subtle)] pt-1.5 text-[11px] leading-snug text-[var(--text-secondary)]">
-                                  Tool-calling is tuned for ChatML (Boris-2-Think); base models ({activeManifest.shortName}) use prompt wrappers and may omit tool tags.
+                                  Tool-calling is tuned for ChatML models (Boris-2-Think, KLM 1.6 Chat); base models ({activeManifest.shortName}) use prompt wrappers and may omit tool tags.
                                 </p>
                               )}
                             </div>
@@ -1416,8 +1416,8 @@ export function ChatWorkspace() {
                                 <input
                                   type="range"
                                   min={16}
-                                  max={1536}
-                                  step={8}
+                                  max={activeManifest.contextLength > 2048 ? Math.min(activeManifest.contextLength, 16384) : 1536}
+                                  step={activeManifest.contextLength > 2048 ? 64 : 8}
                                   disabled={settings.useRecommendedSettings}
                                   value={resolvedActive.maxNewTokens}
                                   onChange={(e) =>

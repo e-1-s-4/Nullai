@@ -470,9 +470,9 @@ struct AttnStepUniforms {
   eps: f32,
   ropeTheta: f32,
   attnScale: f32,
-  pad0: u32,
-  pad1: u32,
-  pad2: u32,
+  yarnFactor: f32,
+  yarnOrigMaxPos: f32,
+  yarnMscale: f32,
 };
 
 @group(0) @binding(0) var<uniform> au: AttnStepUniforms;
@@ -521,10 +521,21 @@ fn klm_attn_prep(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocatio
     workgroupBarrier();
 
     let pairIdx = j % halfHd;
-    let inv = 1.0 / pow(au.ropeTheta, f32(2u * pairIdx) / f32(hd));
-    let ang = f32(au.t) * inv;
-    let cs = cos(ang);
-    let sn = sin(ang);
+    var freq = 1.0 / pow(au.ropeTheta, f32(2u * pairIdx) / f32(hd));
+    if (au.yarnFactor > 1.0) {
+      let twoPi = 6.283185307179586;
+      let denom = 2.0 * log(au.ropeTheta);
+      let lowF = f32(hd) * log(au.yarnOrigMaxPos / (32.0 * twoPi)) / denom;
+      let highF = f32(hd) * log(au.yarnOrigMaxPos / twoPi) / denom;
+      let low = max(floor(lowF), 0.0);
+      let high = min(ceil(highF), f32(hd - 1u));
+      let span = max(high - low, 1e-3);
+      let ramp = clamp((f32(pairIdx) - low) / span, 0.0, 1.0);
+      freq = (freq / au.yarnFactor) * ramp + freq * (1.0 - ramp);
+    }
+    let ang = f32(au.inDocPos) * freq;
+    let cs = cos(ang) * au.yarnMscale;
+    let sn = sin(ang) * au.yarnMscale;
     let a = wg_head[pairIdx];
     let b = wg_head[pairIdx + halfHd];
     qVec[hOff + j] = select(a * sn + b * cs, a * cs - b * sn, j < halfHd);
@@ -551,10 +562,21 @@ fn klm_attn_prep(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocatio
     workgroupBarrier();
 
     let pairIdx = j % halfHd;
-    let inv = 1.0 / pow(au.ropeTheta, f32(2u * pairIdx) / f32(hd));
-    let ang = f32(au.t) * inv;
-    let cs = cos(ang);
-    let sn = sin(ang);
+    var freq = 1.0 / pow(au.ropeTheta, f32(2u * pairIdx) / f32(hd));
+    if (au.yarnFactor > 1.0) {
+      let twoPi = 6.283185307179586;
+      let denom = 2.0 * log(au.ropeTheta);
+      let lowF = f32(hd) * log(au.yarnOrigMaxPos / (32.0 * twoPi)) / denom;
+      let highF = f32(hd) * log(au.yarnOrigMaxPos / twoPi) / denom;
+      let low = max(floor(lowF), 0.0);
+      let high = min(ceil(highF), f32(hd - 1u));
+      let span = max(high - low, 1e-3);
+      let ramp = clamp((f32(pairIdx) - low) / span, 0.0, 1.0);
+      freq = (freq / au.yarnFactor) * ramp + freq * (1.0 - ramp);
+    }
+    let ang = f32(au.inDocPos) * freq;
+    let cs = cos(ang) * au.yarnMscale;
+    let sn = sin(ang) * au.yarnMscale;
     let a = wg_head[pairIdx];
     let b = wg_head[pairIdx + halfHd];
     let dst = au.t * au.kd + kvOff + j;
@@ -1042,6 +1064,7 @@ export class KlmWebGpuEngine implements InferenceEngine {
 
   private aborted = false;
   private unloading = false;
+  private kvCacheCapacity = 0;
   private deviceLostCallback?: (reason: string) => void;
   private status: EngineStatus = {
     state: 'uninitialized',
@@ -1302,7 +1325,8 @@ export class KlmWebGpuEngine implements InferenceEngine {
       const inner = cfg.gdnHeads * cfg.gdnHeadDim;
       const inter = cfg.intermediateSize;
       const maxSources = cfg.numHiddenLayers + 2;
-      const kvCacheBytes = cfg.maxPositionEmbeddings * kd * 4;
+      this.kvCacheCapacity = Math.min(cfg.maxPositionEmbeddings, 4096);
+      const kvCacheBytes = this.kvCacheCapacity * kd * 4;
       const gdnStateBytes = cfg.gdnHeads * cfg.gdnHeadDim * cfg.gdnHeadDim * 4;
       const gdnWinBytes = (cfg.gdnConvKernel - 1) * inner * 4;
 
@@ -1576,8 +1600,8 @@ export class KlmWebGpuEngine implements InferenceEngine {
             await sf.readFloat32(`${p}.mixer.value_mix`),
             S
           );
-          const kCache = this.createEmptyBuffer(kvCacheBytes, S);
-          const vCache = this.createEmptyBuffer(kvCacheBytes, S);
+          const kCache = this.createEmptyBuffer(kvCacheBytes, S | CS | CD);
+          const vCache = this.createEmptyBuffer(kvCacheBytes, S | CS | CD);
           const uAttnStep = this.createEmptyBuffer(64, GPUBufferUsage.UNIFORM | CD);
 
           this.blocks.push({
@@ -1877,6 +1901,71 @@ export class KlmWebGpuEngine implements InferenceEngine {
     return out;
   }
 
+  private async ensureKvCacheCapacity(neededLen: number): Promise<void> {
+    if (!this.device || neededLen <= this.kvCacheCapacity) return;
+    const dev = this.device;
+    const kd = this.cfg.numKeyValueHeads * this.cfg.headDim;
+    const clampedTarget = Math.min(this.cfg.maxPositionEmbeddings, neededLen);
+    if (clampedTarget <= this.kvCacheCapacity) return;
+
+    const newCap = Math.min(
+      this.cfg.maxPositionEmbeddings,
+      Math.max(clampedTarget, Math.max(4096, this.kvCacheCapacity * 2))
+    );
+    const oldBytes = this.kvCacheCapacity * kd * 4;
+    const newBytes = newCap * kd * 4;
+    const S = GPUBufferUsage.STORAGE;
+    const CD = GPUBufferUsage.COPY_DST;
+    const CS = GPUBufferUsage.COPY_SRC;
+
+    const oldBuffers: GPUBuffer[] = [];
+    const enc = dev.createCommandEncoder();
+
+    for (const blk of this.blocks) {
+      if (!blk.isAttention) continue;
+      const newK = this.createEmptyBuffer(newBytes, S | CS | CD);
+      const newV = this.createEmptyBuffer(newBytes, S | CS | CD);
+      if (oldBytes > 0) {
+        enc.copyBufferToBuffer(blk.kCache, 0, newK, 0, oldBytes);
+        enc.copyBufferToBuffer(blk.vCache, 0, newV, 0, oldBytes);
+      }
+      oldBuffers.push(blk.kCache, blk.vCache);
+      blk.kCache = newK;
+      blk.vCache = newV;
+      blk.bgAttnPrep = dev.createBindGroup({
+        layout: this.pAttnPrep.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: blk.uAttnStep } },
+          { binding: 1, resource: { buffer: this.qAttnBuf! } },
+          { binding: 2, resource: { buffer: this.kAttnBuf! } },
+          { binding: 3, resource: { buffer: this.vAttnBuf! } },
+          { binding: 4, resource: { buffer: blk.qNorm } },
+          { binding: 5, resource: { buffer: blk.kNorm } },
+          { binding: 6, resource: { buffer: blk.valueMix } },
+          { binding: 7, resource: { buffer: this.vFirstBuf! } },
+          { binding: 8, resource: { buffer: this.qVecBuf! } },
+          { binding: 9, resource: { buffer: newK } },
+          { binding: 10, resource: { buffer: newV } },
+        ],
+      });
+      blk.bgAttnStep = dev.createBindGroup({
+        layout: this.pAttnStep.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: blk.uAttnStep } },
+          { binding: 8, resource: { buffer: this.qVecBuf! } },
+          { binding: 9, resource: { buffer: newK } },
+          { binding: 10, resource: { buffer: newV } },
+          { binding: 11, resource: { buffer: this.attnOutBuf! } },
+        ],
+      });
+    }
+
+    dev.queue.submit([enc.finish()]);
+    await dev.queue.onSubmittedWorkDone();
+    for (const b of oldBuffers) b.destroy();
+    this.kvCacheCapacity = newCap;
+  }
+
   private writeStepUniforms(t: number, docStart: number): void {
     const dev = this.device!;
     const cfg = this.cfg;
@@ -1898,6 +1987,9 @@ export class KlmWebGpuEngine implements InferenceEngine {
     dev.queue.writeBuffer(this.gdnStepUniformBuf!, 0, gdnAb);
 
     // Attention step uniforms (64 bytes per attention layer)
+    const yarnFactor = cfg.yarnFactor ?? 1.0;
+    const yarnOrigMaxPos = cfg.yarnOriginalMaxPositionEmbeddings ?? 2048;
+    const yarnMscale = yarnFactor > 1.0 ? 0.1 * Math.log(yarnFactor) + 1.0 : 1.0;
     const attnAb = new ArrayBuffer(64);
     const au32 = new Uint32Array(attnAb);
     const af32 = new Float32Array(attnAb);
@@ -1913,6 +2005,9 @@ export class KlmWebGpuEngine implements InferenceEngine {
     af32[10] = cfg.rmsNormEps;
     af32[11] = cfg.ropeTheta;
     af32[12] = 1.0 / Math.sqrt(cfg.headDim);
+    af32[13] = yarnFactor;
+    af32[14] = yarnOrigMaxPos;
+    af32[15] = yarnMscale;
 
     for (const blk of this.blocks) {
       if (blk.isAttention) {
@@ -1944,6 +2039,9 @@ export class KlmWebGpuEngine implements InferenceEngine {
     const dev = this.device;
     if (!dev || !this.embedInBuf || !this.ngramInBuf || !this.embedTokensCpu) {
       throw new Error('KLM WebGPU engine not loaded');
+    }
+    if (t >= this.kvCacheCapacity) {
+      await this.ensureKvCacheCapacity(t + 1);
     }
     const cfg = this.cfg;
     const H = cfg.hiddenSize;
@@ -2126,6 +2224,7 @@ export class KlmWebGpuEngine implements InferenceEngine {
     let docStart = 0;
 
     try {
+      await this.ensureKvCacheCapacity(maxTotal);
       for (let t = 0; t < req.promptIds.length; t++) {
         if (this.aborted) {
           finishReason = 'abort';
@@ -2182,7 +2281,10 @@ export class KlmWebGpuEngine implements InferenceEngine {
         generatedIds.push(nextId);
         ids.push(nextId);
 
-        if (nextId === req.eosTokenId) {
+        if (
+          nextId === req.eosTokenId ||
+          (req.stopTokenIds && req.stopTokenIds.includes(nextId))
+        ) {
           rawText = this.tokenizer.decode(generatedIds, { skipSpecialTokens: false });
           finishReason = 'stop';
           break;
@@ -2301,6 +2403,7 @@ export class KlmWebGpuEngine implements InferenceEngine {
       req.promptIds.length > cfg.maxPositionEmbeddings
         ? req.promptIds.slice(req.promptIds.length - cfg.maxPositionEmbeddings)
         : req.promptIds;
+    await this.ensureKvCacheCapacity(clampedIds.length);
     let docStart = 0;
     for (let t = 0; t < clampedIds.length; t++) {
       if (this.aborted) {
@@ -2334,6 +2437,7 @@ export class KlmWebGpuEngine implements InferenceEngine {
   public async unload(): Promise<void> {
     this.unloading = true;
     this.aborted = false;
+    this.kvCacheCapacity = 0;
 
     for (const b of this.blocks) {
       b.mixerNorm.destroy();

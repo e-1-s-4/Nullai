@@ -24,6 +24,7 @@ export interface GenerateRequest {
   repetitionPenalty?: number;
   stopStrings: string[];
   eosTokenId: number;
+  stopTokenIds?: number[];
   suppressTokenIds?: number[];
 }
 

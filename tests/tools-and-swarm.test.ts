@@ -16,6 +16,7 @@ import {
   BORIS2_THINK_MANIFEST,
   getModelManifest,
   getRecommendedSettings,
+  KLM_1_6_CHAT_MANIFEST,
   KLM_1_6_MANIFEST,
   MODEL_LIST,
 } from '../lib/model/manifest';
@@ -103,11 +104,12 @@ test('Tool parser extracts strict and truncated <tool_call> tags while ignoring 
   );
 });
 
-test('Model manifests configure Boris-2-Think, Boris-2, and KLM 1.6 accurately', () => {
-  assert.equal(MODEL_LIST.length, 3);
+test('Model manifests configure Boris-2-Think, Boris-2, KLM 1.6, and KLM 1.6 Chat accurately', () => {
+  assert.equal(MODEL_LIST.length, 4);
   assert.equal(getModelManifest('boris-2-think').id, 'boris-2-think');
   assert.equal(getModelManifest('boris-2').id, 'boris-2');
   assert.equal(getModelManifest('klm-1.6').id, 'klm-1.6');
+  assert.equal(getModelManifest('klm-1.6-chat').id, 'klm-1.6-chat');
   assert.equal(BORIS2_THINK_MANIFEST.supportsChatML, true);
   assert.equal(BORIS2_THINK_MANIFEST.isReasoningModel, true);
   assert.equal(BORIS2_MANIFEST.supportsChatML, false);
@@ -127,6 +129,20 @@ test('Model manifests configure Boris-2-Think, Boris-2, and KLM 1.6 accurately',
   assert.ok(KLM_1_6_MANIFEST.suppressedTokenIds?.includes(1));
   assert.ok(KLM_1_6_MANIFEST.suppressedTokenIds?.includes(4100));
   assert.ok(KLM_1_6_MANIFEST.suppressedTokenIds?.includes(4159));
+
+  assert.equal(KLM_1_6_CHAT_MANIFEST.supportsChatML, true);
+  assert.equal(KLM_1_6_CHAT_MANIFEST.isReasoningModel, true);
+  assert.equal(KLM_1_6_CHAT_MANIFEST.supportsThinkingTokens, true);
+  assert.equal(KLM_1_6_CHAT_MANIFEST.architecture.modelType, 'klm');
+  assert.equal(KLM_1_6_CHAT_MANIFEST.repo, 'MinimaLabs/KLM-1.6-Chat');
+  assert.equal(KLM_1_6_CHAT_MANIFEST.contextLength, 32768);
+  assert.equal(KLM_1_6_CHAT_MANIFEST.architecture.yarnFactor, 16.0);
+  assert.equal(KLM_1_6_CHAT_MANIFEST.architecture.yarnOriginalMaxPositionEmbeddings, 2048);
+  assert.deepEqual(KLM_1_6_CHAT_MANIFEST.stopTokenIds, [4097, 2]);
+  assert.equal(
+    KLM_1_6_CHAT_MANIFEST.files.find((f) => f.id === 'weights')?.sha256,
+    '1f71a9a82b27e72b84f557492e4dc16f6f234b8aca93e521590fbc258013f27e'
+  );
   // Shared tokenizer hash across both Boris-2 models
   const thinkTok = BORIS2_THINK_MANIFEST.files.find((f) => f.id === 'tokenizer')!;
   const baseTok = BORIS2_MANIFEST.files.find((f) => f.id === 'tokenizer')!;
@@ -169,6 +185,16 @@ test('Model manifests configure Boris-2-Think, Boris-2, and KLM 1.6 accurately',
   assert.equal(getRecommendedSettings('klm-1.6').promptMode, 'completion');
   assert.equal(getRecommendedSettings('klm-1.6').provenance.doSample, 'generation_config');
   assert.equal(getRecommendedSettings('klm-1.6').provenance.suppressedTokenIds, 'app_default');
+
+  assert.equal(getRecommendedSettings('klm-1.6-chat').doSample, true);
+  assert.equal(getRecommendedSettings('klm-1.6-chat').temperature, 0.7);
+  assert.equal(getRecommendedSettings('klm-1.6-chat').topP, 0.9);
+  assert.equal(getRecommendedSettings('klm-1.6-chat').topK, 0);
+  assert.equal(getRecommendedSettings('klm-1.6-chat').repetitionPenalty, 1.0);
+  assert.equal(getRecommendedSettings('klm-1.6-chat').maxNewTokens, 4096);
+  assert.equal(getRecommendedSettings('klm-1.6-chat').reasoningEnabled, true);
+  assert.equal(getRecommendedSettings('klm-1.6-chat').promptMode, 'qa');
+  assert.equal(getRecommendedSettings('klm-1.6-chat').provenance.doSample, 'generation_config');
 });
 
 test('buildPrompt supports Boris-2 Q&A/completion, reasoning toggle, keepReasoning, and tool turns', () => {
@@ -416,8 +442,8 @@ test('Export/import round-trips nodes with ToolSteps, AgentSwarmMeta, and Compar
       ],
     },
     compareResult: {
-      modelId: 'klm-1.6',
-      modelName: 'KLM 1.6',
+      modelId: 'klm-1.6-chat',
+      modelName: 'KLM 1.6 Chat',
       rawContent: '144',
       thinking: '',
       answer: '144',
@@ -434,7 +460,7 @@ test('Export/import round-trips nodes with ToolSteps, AgentSwarmMeta, and Compar
   assert.equal(parsed.nodes[1].agent?.toolMode, 'on');
   assert.equal(parsed.nodes[1].agent?.totalToolCalls, 1);
   assert.equal(parsed.nodes[1].agent?.trace?.length, 1);
-  assert.equal(parsed.nodes[1].compareResult?.modelId, 'klm-1.6');
+  assert.equal(parsed.nodes[1].compareResult?.modelId, 'klm-1.6-chat');
 });
 
 test('SSRF guards block local/private hosts and IPv4-mapped IPv6 forms while allowing public domains', () => {

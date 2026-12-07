@@ -362,7 +362,8 @@ export function SettingsModal() {
                       Enable reasoning (&lt;think&gt;)
                       {!activeManifest.isReasoningModel && (
                         <span className="block text-[11px] text-[var(--text-muted)]">
-                          Only supported on Boris-2-Think ({activeManifest.displayName} is a base continuation model).
+                          Supported on reasoning models (Boris-2-Think, KLM 1.6 Chat);{' '}
+                          {activeManifest.displayName} is a base continuation model.
                         </span>
                       )}
                     </span>
@@ -972,8 +973,8 @@ export function SettingsModal() {
                         id="max-tokens-input"
                         type="range"
                         min={16}
-                        max={1536}
-                        step={8}
+                        max={activeManifest.contextLength > 2048 ? Math.min(activeManifest.contextLength, 16384) : 1536}
+                        step={activeManifest.contextLength > 2048 ? 64 : 8}
                         disabled={settings.useRecommendedSettings}
                         value={resolvedGen.maxNewTokens}
                         onChange={(e) =>
@@ -1006,7 +1007,8 @@ export function SettingsModal() {
                 </div>
 
                 <p className="mt-1.5 text-xs leading-relaxed text-[var(--text-secondary)]">
-                  Includes prior turns on the active branch up to the 2048-token context window.
+                  Includes prior turns on the active branch up to the{' '}
+                  {activeManifest.contextLength.toLocaleString()}-token context window.
                 </p>
 
                 <div className="mt-3 flex items-center justify-between gap-4">

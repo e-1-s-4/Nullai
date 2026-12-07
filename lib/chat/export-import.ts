@@ -97,7 +97,7 @@ const AgentSwarmSchema = z
 
 const MetadataSchema = z
   .object({
-    modelId: z.enum(['boris-2-think', 'boris-2', 'klm-1.6']).optional(),
+    modelId: z.enum(['boris-2-think', 'boris-2', 'klm-1.6', 'klm-1.6-chat']).optional(),
     modelName: z.string().optional(),
     modelRepo: z.string(),
     modelRevision: z.string(),
@@ -126,7 +126,7 @@ const MetadataSchema = z
 
 const CompareResultSchema = z
   .object({
-    modelId: z.enum(['boris-2-think', 'boris-2', 'klm-1.6']),
+    modelId: z.enum(['boris-2-think', 'boris-2', 'klm-1.6', 'klm-1.6-chat']),
     modelName: z.string(),
     rawContent: z.string(),
     thinking: z.string(),

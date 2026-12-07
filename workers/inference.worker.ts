@@ -279,6 +279,9 @@ async function runNativeSelfDiagnostics(
     '<think>reasoning</think>',
     `${manifest.eosToken}Next document segment`,
     'αβγ → ∑ 1234567890',
+    ...(manifest.supportsChatML
+      ? ['<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n']
+      : []),
   ];
 
   let tokPassed = 0;
@@ -290,15 +293,51 @@ async function runNativeSelfDiagnostics(
     }
   }
 
-  const probePrompts = [
-    { id: 'self_arithmetic', category: 'math', text: 'Question: What is 12 + 30?\n\nAnswer:' },
-    { id: 'self_reasoning', category: 'reasoning', text: 'Question: Name one primary color.\n\nAnswer:' },
-    {
-      id: 'self_eos_reset',
-      category: 'document_boundary',
-      text: `Earlier context.${manifest.eosToken}Question: What is 2 + 2?\n\nAnswer:`,
-    },
-  ];
+  const probePrompts = manifest.supportsChatML
+    ? manifest.id === 'klm-1.6-chat'
+      ? [
+          {
+            id: 'self_arithmetic_chatml',
+            category: 'math',
+            text: '<|im_start|>system\n/no_think<|im_end|>\n<|im_start|>user\nWhat is 12 + 30?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n',
+          },
+          {
+            id: 'self_reasoning_chatml',
+            category: 'reasoning',
+            text: '<|im_start|>system\n/think<|im_end|>\n<|im_start|>user\nName one primary color.<|im_end|>\n<|im_start|>assistant\n<think>\n',
+          },
+          {
+            id: 'self_eos_reset',
+            category: 'document_boundary',
+            text: `Earlier context.${manifest.eosToken}<|im_start|>system\n/no_think<|im_end|>\n<|im_start|>user\nWhat is 2 + 2?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n`,
+          },
+        ]
+      : [
+          {
+            id: 'self_arithmetic_chatml',
+            category: 'math',
+            text: '<|im_start|>user\nWhat is 12 + 30?<|im_end|>\n<|im_start|>assistant\n',
+          },
+          {
+            id: 'self_reasoning_chatml',
+            category: 'reasoning',
+            text: '<|im_start|>user\nName one primary color.<|im_end|>\n<|im_start|>assistant\n',
+          },
+          {
+            id: 'self_eos_reset',
+            category: 'document_boundary',
+            text: `Earlier context.${manifest.eosToken}<|im_start|>user\nWhat is 2 + 2?<|im_end|>\n<|im_start|>assistant\n`,
+          },
+        ]
+    : [
+        { id: 'self_arithmetic', category: 'math', text: 'Question: What is 12 + 30?\n\nAnswer:' },
+        { id: 'self_reasoning', category: 'reasoning', text: 'Question: Name one primary color.\n\nAnswer:' },
+        {
+          id: 'self_eos_reset',
+          category: 'document_boundary',
+          text: `Earlier context.${manifest.eosToken}Question: What is 2 + 2?\n\nAnswer:`,
+        },
+      ];
 
   const totalSteps = probePrompts.length + 2;
   const promptResults: DiagnosticsPromptResult[] = [];
@@ -377,6 +416,7 @@ async function runNativeSelfDiagnostics(
         topP: 1,
         stopStrings: manifest.stopStrings,
         eosTokenId: eos,
+        stopTokenIds: manifest.stopTokenIds,
         suppressTokenIds: manifest.suppressedTokenIds,
       },
       () => {}
@@ -389,6 +429,7 @@ async function runNativeSelfDiagnostics(
         topP: 1,
         stopStrings: manifest.stopStrings,
         eosTokenId: eos,
+        stopTokenIds: manifest.stopTokenIds,
         suppressTokenIds: manifest.suppressedTokenIds,
       },
       () => {}
@@ -432,6 +473,7 @@ async function runNativeSelfDiagnostics(
       topP: 1,
       stopStrings: [],
       eosTokenId: -1,
+      stopTokenIds: [],
       suppressTokenIds: manifest.suppressedTokenIds,
     },
     () => {}
@@ -447,6 +489,7 @@ async function runNativeSelfDiagnostics(
       topP: 1,
       stopStrings: [' ', '\n', ...manifest.stopStrings],
       eosTokenId: eos,
+      stopTokenIds: manifest.stopTokenIds,
       suppressTokenIds: manifest.suppressedTokenIds,
     },
     () => {}
@@ -462,6 +505,7 @@ async function runNativeSelfDiagnostics(
       topP: 1,
       stopStrings: manifest.stopStrings,
       eosTokenId: eos,
+      stopTokenIds: manifest.stopTokenIds,
       suppressTokenIds: manifest.suppressedTokenIds,
     },
     (ev) => {
@@ -729,6 +773,7 @@ async function runBrowserDiagnostics(
         topP: 1,
         stopStrings: manifest.stopStrings,
         eosTokenId: eosId,
+        stopTokenIds: manifest.stopTokenIds,
         suppressTokenIds: bundle.suppress_token_ids ?? manifest.suppressedTokenIds,
       },
       () => {}

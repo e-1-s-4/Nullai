@@ -216,5 +216,22 @@ test('Per-model modelConfigs persist independently across model switches and upg
   // Other models keep their clean HF Model Card defaults
   assert.deepEqual(migrated.modelConfigs['boris-2-think'], getDefaultModelConfig('boris-2-think'));
   assert.deepEqual(migrated.modelConfigs['klm-1.6'], getDefaultModelConfig('klm-1.6'));
+  assert.deepEqual(migrated.modelConfigs['klm-1.6-chat'], getDefaultModelConfig('klm-1.6-chat'));
+
+  // KLM 1.6 Chat defaults & 32K context clamping
+  const klmChatRec = resolveGenerationSettings(DEFAULT_SETTINGS, 'klm-1.6-chat');
+  assert.equal(klmChatRec.usingRecommended, true);
+  assert.equal(klmChatRec.doSample, true);
+  assert.equal(klmChatRec.temperature, 0.7);
+  assert.equal(klmChatRec.topP, 0.9);
+  assert.equal(klmChatRec.maxNewTokens, 4096);
+  assert.equal(klmChatRec.reasoningEnabled, true);
+  assert.equal(klmChatRec.boris2PromptMode, 'qa');
+
+  const clamped8k = clampModelConfig('klm-1.6-chat', { maxNewTokens: 8192 });
+  assert.equal(clamped8k.maxNewTokens, 8192);
+  const clampedMax = clampModelConfig('klm-1.6-chat', { maxNewTokens: 50000 });
+  assert.equal(clampedMax.maxNewTokens, 32768);
 });
+
 

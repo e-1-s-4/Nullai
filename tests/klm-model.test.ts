@@ -7,6 +7,7 @@ import { Boris2Tokenizer, type TokenizerJson } from '../lib/inference/tokenizer'
 import { parseContentRange } from '../lib/inference/downloader';
 import { applySuppressedTokensInPlace, sampleFromLogits } from '../lib/inference/sampling';
 import {
+  computeYarnRopeTables,
   createKlmCpuCache,
   forwardKlmPrefillBatch,
   forwardKlmStepCached,
@@ -375,4 +376,50 @@ test('parseContentRange strictly validates HTTP 206 byte ranges', () => {
   assert.equal(parseContentRange('items 0-10/20'), null);
   assert.equal(parseContentRange('bytes 500-400/1000'), null);
   assert.equal(parseContentRange('bytes 0-1000/1000'), null);
+});
+
+test('computeYarnRopeTables applies YaRN mscale and interpolation factor accurately for KLM 1.6 Chat', () => {
+  const baseCfg: KlmArchitectureConfig = {
+    modelType: 'klm',
+    vocabSize: 64,
+    activeVocabSize: 56,
+    hiddenSize: 16,
+    intermediateSize: 32,
+    numHiddenLayers: 4,
+    attentionEvery: 4,
+    numAttentionHeads: 2,
+    numKeyValueHeads: 1,
+    headDim: 8,
+    gdnHeads: 2,
+    gdnHeadDim: 8,
+    gdnConvKernel: 4,
+    rmsNormEps: 1e-6,
+    gdnNormEps: 1e-5,
+    decayFloor: -20.0,
+    ropeTheta: 10000.0,
+    maxPositionEmbeddings: 64,
+    nBigrams: 8,
+    nTrigrams: 4,
+    ngramDim: 4,
+    ngramOovRow: 0,
+    eosResetsContext: true,
+    bosTokenId: 1,
+    eosTokenId: 2,
+    padTokenId: 0,
+    tieWordEmbeddings: true,
+  };
+
+  const baseTables = computeYarnRopeTables(baseCfg);
+  assert.ok(Math.abs(baseTables.ropeCos[0] - 1.0) < 1e-6);
+  assert.ok(Math.abs(baseTables.ropeSin[0]) < 1e-6);
+
+  const yarnCfg: KlmArchitectureConfig = {
+    ...baseCfg,
+    yarnFactor: 16.0,
+    yarnOriginalMaxPositionEmbeddings: 2048,
+  };
+  const yarnTables = computeYarnRopeTables(yarnCfg);
+  const expectedMscale = 0.1 * Math.log(16.0) + 1.0;
+  assert.ok(Math.abs(yarnTables.ropeCos[0] - expectedMscale) < 1e-5);
+  assert.ok(Math.abs(yarnTables.ropeSin[0]) < 1e-6);
 });

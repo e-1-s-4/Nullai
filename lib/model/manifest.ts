@@ -1,4 +1,4 @@
-export type ModelId = 'boris-2-think' | 'boris-2' | 'klm-1.6';
+export type ModelId = 'boris-2-think' | 'boris-2' | 'klm-1.6' | 'klm-1.6-chat';
 
 export interface ModelFileSpec {
   id: 'weights' | 'tokenizer' | 'config' | 'tokenizerConfig' | 'generationConfig';
@@ -53,6 +53,8 @@ export interface KlmArchitectureConfig {
   decayFloor: number;
   ropeTheta: number;
   maxPositionEmbeddings: number;
+  yarnFactor?: number;
+  yarnOriginalMaxPositionEmbeddings?: number;
   nBigrams: number;
   nTrigrams: number;
   ngramDim: number;
@@ -123,6 +125,7 @@ export interface ModelManifest {
   defaultMaxNewTokens: number;
   recommendedSettings: RecommendedGenerationSettings;
   stopStrings: string[];
+  stopTokenIds?: number[];
   suppressedTokenIds?: number[];
   eosToken: string;
   dtype: 'float32';
@@ -561,21 +564,152 @@ export const KLM_1_6_MANIFEST: ModelManifest = {
   },
 };
 
+const KLM_1_6_CHAT_REPO = 'MinimaLabs/KLM-1.6-Chat';
+const KLM_1_6_CHAT_COMMIT = '8fb7672abf4334913d92627c1bd2b568e0c7e5c1';
+
+const KLM_1_6_CHAT_ARCHITECTURE: KlmArchitectureConfig = {
+  ...KLM_ARCHITECTURE,
+  maxPositionEmbeddings: 32768,
+  yarnFactor: 16.0,
+  yarnOriginalMaxPositionEmbeddings: 2048,
+};
+
+const KLM_1_6_CHAT_FILES: ModelFileSpec[] = [
+  {
+    id: 'weights',
+    path: 'model.safetensors',
+    url: hfResolveUrl(KLM_1_6_CHAT_REPO, KLM_1_6_CHAT_COMMIT, 'model.safetensors'),
+    sizeBytes: 396_104_400,
+    sha256: '1f71a9a82b27e72b84f557492e4dc16f6f234b8aca93e521590fbc258013f27e',
+    requiredForInference: true,
+  },
+  {
+    id: 'tokenizer',
+    path: 'tokenizer.json',
+    url: hfResolveUrl(KLM_1_6_CHAT_REPO, KLM_1_6_CHAT_COMMIT, 'tokenizer.json'),
+    sizeBytes: 264_391,
+    sha256: 'ae751ad0bb6c5ace7056bddc8ed00246cf7477583f0ac6b8217fb5f61deac91a',
+    requiredForInference: true,
+  },
+  {
+    id: 'config',
+    path: 'config.json',
+    url: hfResolveUrl(KLM_1_6_CHAT_REPO, KLM_1_6_CHAT_COMMIT, 'config.json'),
+    sizeBytes: 846,
+    sha256: 'c2e60adcad8441dce7237117d7bec342df187f203a234124ae0497ac0f8aed43',
+    requiredForInference: true,
+  },
+  {
+    id: 'tokenizerConfig',
+    path: 'tokenizer_config.json',
+    url: hfResolveUrl(KLM_1_6_CHAT_REPO, KLM_1_6_CHAT_COMMIT, 'tokenizer_config.json'),
+    sizeBytes: 2_164,
+    sha256: 'a1dc4fd1cb72fdfa659f9d59b46280c3d13c4426f0b7304745e5b2719f0a7e07',
+    requiredForInference: false,
+  },
+  {
+    id: 'generationConfig',
+    path: 'generation_config.json',
+    url: hfResolveUrl(KLM_1_6_CHAT_REPO, KLM_1_6_CHAT_COMMIT, 'generation_config.json'),
+    sizeBytes: 819,
+    sha256: 'f3576cdcf8a897ba7affc477686e87e03cf7b01732631239ec0181b61de733bc',
+    requiredForInference: false,
+  },
+];
+
+export const KLM_1_6_CHAT_MANIFEST: ModelManifest = {
+  id: 'klm-1.6-chat',
+  displayName: 'KLM 1.6 Chat',
+  shortName: 'KLM 1.6 Chat',
+  paramLabel: '99M · Chat · 32K',
+  description:
+    'Hybrid Gated DeltaNet-2 + GQA ChatML reasoning & tool-calling model (32K YaRN context, <think>…</think>).',
+  limitations: [
+    '99M-parameter instruction-tuned hybrid GDN-2 + GQA model with 32,768-token YaRN context; supports /think and /no_think modes and XML <tool_call> loops.',
+    'Small parameter count means complex multi-step deduction or obscure facts benefit from enabling tools or Agent Swarm consensus.',
+  ],
+  isReasoningModel: true,
+  supportsChatML: true,
+  supportsThinkingTokens: true,
+  repo: KLM_1_6_CHAT_REPO,
+  commit: KLM_1_6_CHAT_COMMIT,
+  license: 'Apache-2.0',
+  author: 'MinimaLabs',
+  contextLength: 32768,
+  defaultMaxNewTokens: 4096,
+  recommendedSettings: {
+    doSample: true,
+    temperature: 0.7,
+    topP: 0.9,
+    topK: 0,
+    repetitionPenalty: 1.0,
+    maxNewTokens: 4096,
+    seed: null,
+    reasoningEnabled: true,
+    promptMode: 'qa',
+    notes:
+      'HF generation_config.json & Model Card: ChatML reasoning (/think or /no_think) with do_sample=True, temp=0.7, top_p=0.9, max_new_tokens=4096, eos=[<|im_end|>, <eos>], and YaRN 32K context.',
+    provenance: {
+      doSample: 'generation_config',
+      temperature: 'generation_config',
+      topP: 'generation_config',
+      topK: 'app_default',
+      repetitionPenalty: 'app_default',
+      maxNewTokens: 'generation_config',
+      promptMode: 'model_card',
+      reasoningEnabled: 'model_card',
+      suppressedTokenIds: 'generation_config',
+      stopStrings: 'generation_config',
+    },
+    generationConfigDefaults: {
+      doSample: true,
+      temperature: 0.7,
+      topP: 0.9,
+      topK: 0,
+      repetitionPenalty: 1.0,
+      maxNewTokens: 4096,
+    },
+  },
+  stopStrings: ['<|im_end|>', '<eos>'],
+  stopTokenIds: [4097, 2],
+  suppressedTokenIds: KLM_SUPPRESSED_TOKEN_IDS,
+  eosToken: '<eos>',
+  dtype: 'float32',
+  files: KLM_1_6_CHAT_FILES,
+  totalDownloadBytes: KLM_1_6_CHAT_FILES.reduce((sum, f) => sum + f.sizeBytes, 0),
+  inferenceDownloadBytes: KLM_1_6_CHAT_FILES.filter((f) => f.requiredForInference).reduce(
+    (sum, f) => sum + f.sizeBytes,
+    0
+  ),
+  architecture: KLM_1_6_CHAT_ARCHITECTURE,
+  promptFormat: {
+    imStart: '<|im_start|>',
+    imEnd: '<|im_end|>',
+    roleSeparator: '\n',
+    turnSeparator: '\n',
+    supportsSystemRole: true,
+    priorAssistantTemplate: (answer: string) => answer,
+  },
+};
+
 export const MODEL_MANIFESTS: Record<ModelId, ModelManifest> = {
   'boris-2-think': BORIS2_THINK_MANIFEST,
   'boris-2': BORIS2_MANIFEST,
   'klm-1.6': KLM_1_6_MANIFEST,
+  'klm-1.6-chat': KLM_1_6_CHAT_MANIFEST,
 };
 
 export const MODEL_LIST: ModelManifest[] = [
   BORIS2_THINK_MANIFEST,
   BORIS2_MANIFEST,
   KLM_1_6_MANIFEST,
+  KLM_1_6_CHAT_MANIFEST,
 ];
 
 export function getModelManifest(id?: string | null): ModelManifest {
   if (id === 'boris-2') return BORIS2_MANIFEST;
   if (id === 'klm-1.6') return KLM_1_6_MANIFEST;
+  if (id === 'klm-1.6-chat') return KLM_1_6_CHAT_MANIFEST;
   return BORIS2_THINK_MANIFEST;
 }
 

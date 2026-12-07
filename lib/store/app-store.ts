@@ -50,6 +50,7 @@ import type { BackendKind, EngineStatus, LoadProgress } from '../inference/types
 import {
   getModelLoadTotalSteps,
   getModelManifest,
+  MODEL_LIST,
   type ModelId,
 } from '../model/manifest';
 import {
@@ -101,6 +102,13 @@ const INITIAL_CACHED_MODELS: Record<ModelId, CachedModelStatus> = {
   },
   'klm-1.6': {
     modelId: 'klm-1.6',
+    ready: false,
+    corruptOrIncomplete: false,
+    partialBytes: 0,
+    verifiedRecord: null,
+  },
+  'klm-1.6-chat': {
+    modelId: 'klm-1.6-chat',
     ready: false,
     corruptOrIncomplete: false,
     partialBytes: 0,
@@ -977,7 +985,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!conv || !userNode) return;
 
     const targetModelId: ModelId =
-      asst.metadata?.modelId && ['boris-2-think', 'boris-2', 'klm-1.6'].includes(asst.metadata.modelId)
+      asst.metadata?.modelId && MODEL_LIST.some((m) => m.id === asst.metadata?.modelId)
         ? (asst.metadata.modelId as ModelId)
         : get().settings.activeModelId;
     if (!isModelAvailableForRun(get(), targetModelId)) {
@@ -1550,6 +1558,9 @@ async function executeSlotTrajectory({
 
       const useThinkParser = manifest.isReasoningModel && resolved.reasoningEnabled;
       const roundParser = useThinkParser ? new ThinkingStreamParser() : null;
+      if (roundParser && exactBuilt.assistantOpeningPrefix) {
+        roundParser.push(exactBuilt.assistantOpeningPrefix);
+      }
       let roundPlainBuffer = '';
       let roundGenCount = 0;
       let rafPendingLocal = false;
@@ -1593,7 +1604,7 @@ async function executeSlotTrajectory({
               ]
             : steps;
           patchSlot(slot, {
-            rawContent: (exactBuilt.assistantOpeningPrefix || '') + parsed.raw,
+            rawContent: parsed.raw,
             thinking: combinedThinking,
             answer: parsed.answer,
             steps: transientSteps.length > 0 ? transientSteps : undefined,
@@ -1638,6 +1649,7 @@ async function executeSlotTrajectory({
           seed: resolved.seed,
           repetitionPenalty: resolved.repetitionPenalty,
           stopStrings: exactBuilt.stopStrings,
+          stopTokenIds: manifest.stopTokenIds,
           eosTokenId: manifest.architecture.eosTokenId,
           suppressTokenIds: manifest.suppressedTokenIds,
         },
@@ -1680,7 +1692,10 @@ async function executeSlotTrajectory({
 
       let roundThinking = '';
       if (roundParser) {
-        const finalParsed = roundParser.finalize();
+        roundParser.finalize();
+        const roundEndParser = new ThinkingStreamParser();
+        roundEndParser.push(fullRoundRaw);
+        const finalParsed = roundEndParser.finalize();
         roundThinking = finalParsed.thinking;
         accumulatedThinking = [accumulatedThinking, roundThinking]
           .filter(Boolean)
@@ -2343,6 +2358,7 @@ async function continueExistingAssistantNode(
         seed: resolved.seed,
         repetitionPenalty: resolved.repetitionPenalty,
         stopStrings: built.stopStrings,
+        stopTokenIds: manifest.stopTokenIds,
         eosTokenId: manifest.architecture.eosTokenId,
         suppressTokenIds: manifest.suppressedTokenIds,
       },

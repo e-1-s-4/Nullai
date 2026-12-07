@@ -152,8 +152,18 @@ export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
 
   let templateMarkersNeutralized = false;
 
-  const assistantOpeningPrefix =
-    isChatML && !reasoningEnabled ? EMPTY_THINK_PREFIX : '';
+  const isKlmChat = manifest.id === 'klm-1.6-chat';
+  const thinkingDirective = reasoningEnabled ? '/think' : '/no_think';
+
+  const assistantOpeningPrefix = !isChatML
+    ? ''
+    : isKlmChat
+      ? reasoningEnabled
+        ? '<think>\n'
+        : EMPTY_THINK_PREFIX
+      : !reasoningEnabled
+        ? EMPTY_THINK_PREFIX
+        : '';
 
   const stopStrings = isChatML
     ? [...manifest.stopStrings]
@@ -178,7 +188,12 @@ export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
 
   const userSys = opts.systemPrompt?.trim() ?? '';
   const toolSys = opts.toolsSystemPrompt?.trim() ?? '';
-  const combinedSystem = [toolSys, userSys].filter(Boolean).join('\n\n');
+  const rawCombinedSystem = [toolSys, userSys].filter(Boolean).join('\n\n');
+  const combinedSystem = isKlmChat
+    ? rawCombinedSystem
+      ? `${rawCombinedSystem}\n\n${thinkingDirective}`
+      : thinkingDirective
+    : rawCombinedSystem;
 
   let sysMsg: ChatTurnMessage | null = combinedSystem
     ? (() => {
@@ -204,21 +219,31 @@ export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
       serializeMessages([sysMsg, { role: 'user', content: '' }], true)
     );
     if (sysOnlyTokens > sysReserveLimit) {
-      if (opts.encode && opts.decode) {
+      const directiveSuffix = isKlmChat ? `\n\n${thinkingDirective}` : '';
+      const sysBody =
+        isKlmChat && sysMsg.content.endsWith(directiveSuffix)
+          ? sysMsg.content.slice(0, -directiveSuffix.length)
+          : isKlmChat && sysMsg.content === thinkingDirective
+            ? ''
+            : sysMsg.content;
+
+      if (isKlmChat && sysBody.length === 0) {
+        sysMsg = { role: 'system', content: thinkingDirective };
+      } else if (opts.encode && opts.decode) {
         const overhead = opts.countTokens(
           serializeMessages(
-            [{ role: 'system', content: '' }, { role: 'user', content: '' }],
+            [{ role: 'system', content: directiveSuffix ? thinkingDirective : '' }, { role: 'user', content: '' }],
             true
           )
         );
         const allowedSys = Math.max(1, sysReserveLimit - overhead - 2);
-        const sysIds = opts.encode(sysMsg.content);
+        const sysIds = opts.encode(sysBody);
         let loTok = 0;
         let hiTok = Math.min(sysIds.length, allowedSys);
-        let bestSys = `${opts.decode(sysIds.slice(0, Math.min(8, hiTok))).trimEnd()}…`;
+        let bestSys = `${opts.decode(sysIds.slice(0, Math.min(8, hiTok))).trimEnd()}…${directiveSuffix}`;
         while (loTok <= hiTok) {
           const midTok = (loTok + hiTok) >>> 1;
-          const candText = `${opts.decode(sysIds.slice(0, midTok)).trimEnd()}…`;
+          const candText = `${opts.decode(sysIds.slice(0, midTok)).trimEnd()}…${directiveSuffix}`;
           const t = opts.countTokens(
             serializeMessages(
               [{ role: 'system', content: candText }, { role: 'user', content: '' }],
@@ -235,13 +260,13 @@ export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
         sysMsg = { role: 'system', content: bestSys };
       } else {
         let lo = 1;
-        let hi = sysMsg.content.length;
-        let best = sysMsg.content.slice(0, 32);
+        let hi = sysBody.length;
+        let best = `${sysBody.slice(0, 32)}…${directiveSuffix}`;
         while (lo <= hi) {
           const mid = (lo + hi) >>> 1;
           const candidateSys = {
             role: 'system' as const,
-            content: `${sysMsg.content.slice(0, mid)}…`,
+            content: `${sysBody.slice(0, mid)}…${directiveSuffix}`,
           };
           const t = opts.countTokens(
             serializeMessages([candidateSys, { role: 'user', content: '' }], true)
@@ -272,7 +297,9 @@ export function buildPrompt(opts: BuildPromptOptions): BuiltPromptResult {
         if (tn.neutralized) templateMarkersNeutralized = true;
         return {
           role: 'assistant',
-          content: `<think>\n${tn.text}\n</think>\n\nFinal answer: ${n.text}`,
+          content: isKlmChat
+            ? `<think>\n${tn.text}\n</think>\n\n${n.text}`
+            : `<think>\n${tn.text}\n</think>\n\nFinal answer: ${n.text}`,
         };
       }
       return {

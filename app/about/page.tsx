@@ -11,6 +11,7 @@ const THIRD_PARTY_LICENSES = [
   { name: 'opencerebral/Boris-2-Think', license: 'Apache-2.0', note: 'ChatML thinking & reasoning weights (144M parameters)' },
   { name: 'opencerebral/Boris-2', license: 'Apache-2.0', note: 'Foundation language model weights (144M parameters)' },
   { name: 'MinimaLabs/KLM-1.6', license: 'Apache-2.0', note: 'Hybrid Gated DeltaNet-2 + GQA + AttnRes weights (99M parameters)' },
+  { name: 'MinimaLabs/KLM-1.6-Chat', license: 'Apache-2.0', note: 'Hybrid Gated DeltaNet-2 + GQA + AttnRes ChatML weights with YaRN 32K context (99M parameters)' },
   { name: 'Next.js & React', license: 'MIT', note: 'UI & local tool API framework' },
   { name: 'Zustand', license: 'MIT', note: 'Client state store' },
   { name: 'idb', license: 'ISC', note: 'IndexedDB persistence wrapper' },
@@ -65,12 +66,12 @@ export default function AboutPage() {
             <p className="mt-3 text-sm leading-relaxed text-[var(--text-secondary)]">
               Null AI is a local-first AI workspace powered by OpenCerebral&apos;s{' '}
               <strong>Boris-2-Think</strong> &amp; <strong>Boris-2</strong> and MinimaLabs&apos;{' '}
-              <strong>KLM 1.6</strong> (Apache 2.0 license). All neural inference executes strictly
-              inside your browser via WebGPU or WebAssembly, with optional Agent Swarm consensus,
-              side-by-side comparison, and tool calling.
+              <strong>KLM 1.6</strong> &amp; <strong>KLM 1.6 Chat</strong> (Apache 2.0 license). All
+              neural inference executes strictly inside your browser via WebGPU or WebAssembly, with
+              optional Agent Swarm consensus, side-by-side comparison, and tool calling.
             </p>
 
-            <div className="mt-4 grid gap-4 border-t border-[var(--border-subtle)] pt-4 sm:grid-cols-3">
+            <div className="mt-4 grid gap-4 border-t border-[var(--border-subtle)] pt-4 sm:grid-cols-2">
               {MODEL_LIST.map((m) => {
                 const rec = m.recommendedSettings;
                 return (

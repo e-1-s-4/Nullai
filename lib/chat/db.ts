@@ -77,6 +77,7 @@ export function createDefaultModelConfigs(): Record<ModelId, ModelGenerationConf
     'boris-2-think': getDefaultModelConfig('boris-2-think'),
     'boris-2': getDefaultModelConfig('boris-2'),
     'klm-1.6': getDefaultModelConfig('klm-1.6'),
+    'klm-1.6-chat': getDefaultModelConfig('klm-1.6-chat'),
   };
 }
 
@@ -108,7 +109,7 @@ export function clampModelConfig(
     typeof raw.maxNewTokens === 'number' && Number.isFinite(raw.maxNewTokens)
       ? raw.maxNewTokens
       : def.maxNewTokens;
-  const maxNewTokens = Math.max(16, Math.min(2048, Math.round(rawMax)));
+  const maxNewTokens = Math.max(16, Math.min(manifest.contextLength, Math.round(rawMax)));
   const seed =
     typeof raw.seed === 'number' && Number.isFinite(raw.seed) ? Math.trunc(raw.seed) : null;
   const promptMode: Boris2PromptMode = manifest.supportsChatML
@@ -245,6 +246,7 @@ export function migrateSettingsRecord(saved?: Partial<AppSettings> | null): AppS
     'boris-2-think': defaults['boris-2-think'],
     'boris-2': defaults['boris-2'],
     'klm-1.6': defaults['klm-1.6'],
+    'klm-1.6-chat': defaults['klm-1.6-chat'],
   };
 
   for (const m of MODEL_LIST) {

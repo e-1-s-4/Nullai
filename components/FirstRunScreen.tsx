@@ -76,7 +76,7 @@ export function FirstRunScreen() {
   );
 
   return (
-    <div className="mx-auto my-auto flex w-full max-w-[820px] flex-col px-4 py-6 sm:px-6 sm:py-10">
+    <div className="mx-auto my-auto flex w-full max-w-[980px] flex-col px-4 py-6 sm:px-6 sm:py-10">
       <div className="mb-6 flex items-center gap-3 sm:mb-8">
         <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)]">
           <NullMark className="h-5 w-5" />
@@ -97,13 +97,13 @@ export function FirstRunScreen() {
         </h2>
         <p className="mt-1.5 text-sm leading-relaxed text-[var(--text-secondary)]">
           Null AI runs OpenCerebral&apos;s <strong>Boris-2-Think</strong> &amp;{' '}
-          <strong>Boris-2</strong> and MinimaLabs&apos; <strong>KLM 1.6</strong> completely inside
-          your browser via WebGPU or WebAssembly — each preconfigured with its Hugging Face
-          recommended sampling settings.
+          <strong>Boris-2</strong> and MinimaLabs&apos; <strong>KLM 1.6</strong> &amp;{' '}
+          <strong>KLM 1.6 Chat</strong> completely inside your browser via WebGPU or WebAssembly —
+          each preconfigured with its Hugging Face recommended sampling settings.
         </p>
 
-        {/* Three-model selector cards */}
-        <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3" role="radiogroup" aria-label="Select local model">
+        {/* Four-model selector cards */}
+        <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4" role="radiogroup" aria-label="Select local model">
           {MODEL_LIST.map((m) => {
             const selected = activeModelId === m.id;
             const c = cachedModels[m.id];
@@ -141,7 +141,9 @@ export function FirstRunScreen() {
                 <div className="mt-0.5 text-[11px] font-mono text-[var(--text-muted)]">
                   {m.paramLabel} ·{' '}
                   {m.supportsChatML
-                    ? 'ChatML'
+                    ? m.id === 'klm-1.6-chat'
+                      ? 'AttnRes · ChatML'
+                      : 'ChatML'
                     : m.id === 'klm-1.6'
                       ? 'AttnRes · Continuation'
                       : 'Continuation'}
