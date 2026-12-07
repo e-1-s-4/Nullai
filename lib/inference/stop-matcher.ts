@@ -11,8 +11,8 @@ export class StopStringMatcher {
   private stopped = false;
   private matchedStop: string | null = null;
 
-  constructor(stopStrings: string[]) {
-    this.stopStrings = stopStrings.filter((s) => s.length > 0);
+  constructor(stopStrings?: string[]) {
+    this.stopStrings = (stopStrings ?? []).filter((s) => s.length > 0);
     this.maxStopLen = this.stopStrings.reduce((m, s) => Math.max(m, s.length), 0);
   }
 

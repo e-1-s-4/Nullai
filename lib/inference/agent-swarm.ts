@@ -255,13 +255,12 @@ async function getOptionLetterTokenIds(
   count: number,
   modelId: ModelId
 ): Promise<number[]> {
-  const ids: number[] = [];
-  for (let i = 0; i < count; i++) {
-    const ch = LETTERS[i] ?? 'A';
-    const toks = await inferenceClient.encodeText(ch, modelId);
-    ids.push(toks[toks.length - 1] ?? 0);
-  }
-  return ids;
+  const encoded = await Promise.all(
+    Array.from({ length: count }, (_, i) =>
+      inferenceClient.encodeText(LETTERS[i] ?? 'A', modelId)
+    )
+  );
+  return encoded.map((toks) => toks[toks.length - 1] ?? 0);
 }
 
 function buildDecisionPromptText(

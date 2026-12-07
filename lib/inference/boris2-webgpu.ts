@@ -20,8 +20,6 @@ import type { SafetensorsFile } from './safetensors';
 import { Boris2Tokenizer } from './tokenizer';
 import { StopStringMatcher } from './stop-matcher';
 import {
-  applySuppressedTokensInPlace,
-  argmaxLogits,
   createSeededRandom,
   isLoopedTokenSequence,
   sampleFromLogits,
@@ -871,6 +869,102 @@ fn attention_step_batch(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_in
 }
 `;
 
+const WGSL_SUPPRESS = /* wgsl */ `
+struct SuppressUniforms {
+  count: u32,
+  vocabSize: u32,
+  pad0: u32,
+  pad1: u32,
+};
+
+@group(0) @binding(0) var<uniform> su: SuppressUniforms;
+@group(0) @binding(1) var<storage, read> suppress_ids: array<u32>;
+@group(0) @binding(3) var<storage, read_write> logits: array<f32>;
+
+@compute @workgroup_size(64)
+fn suppress_logits(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let idx = gid.x;
+  if (idx >= su.count) { return; }
+  let tok = suppress_ids[idx];
+  if (tok < su.vocabSize) {
+    logits[tok] = -3.402823e+38;
+  }
+}
+`;
+
+const WGSL_ARGMAX_BATCH = /* wgsl */ `
+struct ArgmaxBatchUniforms {
+  vocabSize: u32,
+  batchSize: u32,
+  activeMask: u32,
+  count: u32,
+};
+
+@group(0) @binding(0) var<uniform> abu: ArgmaxBatchUniforms;
+@group(0) @binding(1) var<storage, read> suppress_ids: array<u32>;
+@group(0) @binding(2) var<storage, read_write> logits: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out_u32: array<u32>;
+
+var<workgroup> wg_f32: array<f32, 256>;
+var<workgroup> wg_u32: array<u32, 256>;
+
+@compute @workgroup_size(64)
+fn suppress_logits_batch(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let idx = gid.x;
+  let b = gid.y;
+  if (b >= abu.batchSize || ((abu.activeMask >> b) & 1u) == 0u || idx >= abu.count) { return; }
+  let tok = suppress_ids[idx];
+  if (tok < abu.vocabSize) {
+    logits[b * abu.vocabSize + tok] = -3.402823e+38;
+  }
+}
+
+@compute @workgroup_size(256)
+fn argmax_batch(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let b = wid.x;
+  if (b >= abu.batchSize || ((abu.activeMask >> b) & 1u) == 0u) { return; }
+  let tid = lid.x;
+  let len = abu.vocabSize;
+  let base = b * len;
+
+  var bestVal: f32 = -3.402823e+38;
+  var bestIdx: u32 = 0u;
+  var i = tid;
+  loop {
+    if (i >= len) { break; }
+    let v = logits[base + i];
+    if (v > bestVal) {
+      bestVal = v;
+      bestIdx = i;
+    }
+    i = i + 256u;
+  }
+
+  wg_f32[tid] = bestVal;
+  wg_u32[tid] = bestIdx;
+  workgroupBarrier();
+
+  var stride = 128u;
+  loop {
+    if (stride == 0u) { break; }
+    if (tid < stride) {
+      let rv = wg_f32[tid + stride];
+      let ri = wg_u32[tid + stride];
+      if (rv > wg_f32[tid] || (rv == wg_f32[tid] && ri < wg_u32[tid])) {
+        wg_f32[tid] = rv;
+        wg_u32[tid] = ri;
+      }
+    }
+    workgroupBarrier();
+    stride = stride >> 1u;
+  }
+
+  if (tid == 0u) {
+    out_u32[b] = wg_u32[0];
+  }
+}
+`;
+
 interface GpuLayerWeights {
   inputNorm: GPUBuffer;
   postAttnNorm: GPUBuffer;
@@ -954,6 +1048,71 @@ export class Boris2WebGpuEngine implements InferenceEngine {
   private bgLmHead: GPUBindGroup | null = null;
   private bgArgmax1: GPUBindGroup | null = null;
   private bgArgmax2: GPUBindGroup | null = null;
+  private suppressUniformBuf: GPUBuffer | null = null;
+  private suppressIdsBuf: GPUBuffer | null = null;
+  private suppressIdsCapacity = 0;
+  private cachedSuppressKey = '';
+  private cachedSuppressCount = 0;
+  private bgSuppress: GPUBindGroup | null = null;
+
+  // Reusable Swarm GPU workspace across waves & multi-round tool calls
+  private swarmWorkspace: {
+    capB: number;
+    capKv: number;
+    ownedBufs: GPUBuffer[];
+    batchCtrlBuf: GPUBuffer;
+    batchStepUniformBuf: GPUBuffer;
+    argmaxBatchUniformBuf: GPUBuffer;
+    hBatchBuf: GPUBuffer;
+    normBatchBuf: GPUBuffer;
+    qkvRawBatchBuf: GPUBuffer;
+    qkvConvBatchBuf: GPUBuffer;
+    qVecBatchBuf: GPUBuffer;
+    attnOutBatchBuf: GPUBuffer;
+    oProjOutBatchBuf: GPUBuffer;
+    gateUpBatchBuf: GPUBuffer;
+    mlpActBatchBuf: GPUBuffer;
+    downOutBatchBuf: GPUBuffer;
+    ngramBatchBuf: GPUBuffer;
+    logitsBatchBuf: GPUBuffer;
+    logitsBatchReadBuf: GPUBuffer;
+    argmaxBatchOutBuf: GPUBuffer;
+    argmaxBatchReadBuf: GPUBuffer;
+    batchSuppressIdsBuf: GPUBuffer | null;
+    batchSuppressCap: number;
+    cachedBatchSuppressKey: string;
+    bgSuppressBatch: GPUBindGroup | null;
+    bgArgmaxBatch: GPUBindGroup;
+    bgNgramAddBatch: GPUBindGroup;
+    bgFinalRmsBatch: GPUBindGroup;
+    bgLmHeadBatch: GPUBindGroup;
+    batchLayers: Array<{
+      kCacheBatch: GPUBuffer;
+      vCacheBatch: GPUBuffer;
+      qkvHistBatch: GPUBuffer;
+      bgInputRms: GPUBindGroup;
+      bgQkv: GPUBindGroup;
+      bgCanon: GPUBindGroup;
+      bgRope: GPUBindGroup;
+      bgAttn: GPUBindGroup;
+      bgOProj: GPUBindGroup;
+      bgAddOProj: GPUBindGroup;
+      bgPostRms: GPUBindGroup;
+      bgGateUp: GPUBindGroup;
+      bgSwiglu: GPUBindGroup;
+      bgDown: GPUBindGroup;
+      bgAddDown: GPUBindGroup;
+    }>;
+    hHost: Float32Array;
+    ngHost: Float32Array;
+    ctrlAb: ArrayBuffer;
+    ctrlU32: Uint32Array;
+    stepAb: ArrayBuffer;
+    stepU32: Uint32Array;
+    stepF32: Float32Array;
+    argmaxAb: ArrayBuffer;
+    argmaxU32: Uint32Array;
+  } | null = null;
 
   // Single-stream Pipelines
   private pRmsnorm!: GPUComputePipeline;
@@ -962,6 +1121,7 @@ export class Boris2WebGpuEngine implements InferenceEngine {
   private pAddInplace!: GPUComputePipeline;
   private pArgmax1!: GPUComputePipeline;
   private pArgmax2!: GPUComputePipeline;
+  private pSuppress!: GPUComputePipeline;
   private pCanon!: GPUComputePipeline;
   private pRopeKv!: GPUComputePipeline;
   private pAttn!: GPUComputePipeline;
@@ -974,11 +1134,15 @@ export class Boris2WebGpuEngine implements InferenceEngine {
   private pCanonBatch!: GPUComputePipeline;
   private pRopeKvBatch!: GPUComputePipeline;
   private pAttnBatch!: GPUComputePipeline;
+  private pSuppressBatch!: GPUComputePipeline;
+  private pArgmaxBatch!: GPUComputePipeline;
 
   // Pre-allocated host scratch buffers to avoid per-token GC allocations
   private stepUniformAb = new ArrayBuffer(48);
   private stepUniformU32 = new Uint32Array(this.stepUniformAb);
   private stepUniformF32 = new Float32Array(this.stepUniformAb);
+  private suppressUniformAb = new ArrayBuffer(16);
+  private suppressUniformU32 = new Uint32Array(this.suppressUniformAb);
   private ngramHostScratch = new Float32Array(512);
 
   private validatedFirstDispatch = false;
@@ -1051,6 +1215,8 @@ export class Boris2WebGpuEngine implements InferenceEngine {
     const modMatmulBatch = await this.compileModule(WGSL_MATMUL_BATCH, 'matmul_batch');
     const modElemBatch = await this.compileModule(WGSL_BORIS_ELEM_BATCH, 'elem_batch');
     const modAttnBatch = await this.compileModule(WGSL_BORIS_CANON_ATTN_BATCH, 'canon_attn_batch');
+    const modSuppress = await this.compileModule(WGSL_SUPPRESS, 'suppress');
+    const modArgmaxBatch = await this.compileModule(WGSL_ARGMAX_BATCH, 'argmax_batch');
 
     this.pRmsnorm = await dev.createComputePipelineAsync({
       layout: 'auto',
@@ -1075,6 +1241,10 @@ export class Boris2WebGpuEngine implements InferenceEngine {
     this.pArgmax2 = await dev.createComputePipelineAsync({
       layout: 'auto',
       compute: { module: modCommon, entryPoint: 'argmax_stage2' },
+    });
+    this.pSuppress = await dev.createComputePipelineAsync({
+      layout: 'auto',
+      compute: { module: modSuppress, entryPoint: 'suppress_logits' },
     });
     this.pCanon = await dev.createComputePipelineAsync({
       layout: 'auto',
@@ -1116,6 +1286,14 @@ export class Boris2WebGpuEngine implements InferenceEngine {
     this.pAttnBatch = await dev.createComputePipelineAsync({
       layout: 'auto',
       compute: { module: modAttnBatch, entryPoint: 'attention_step_batch' },
+    });
+    this.pSuppressBatch = await dev.createComputePipelineAsync({
+      layout: 'auto',
+      compute: { module: modArgmaxBatch, entryPoint: 'suppress_logits_batch' },
+    });
+    this.pArgmaxBatch = await dev.createComputePipelineAsync({
+      layout: 'auto',
+      compute: { module: modArgmaxBatch, entryPoint: 'argmax_batch' },
     });
   }
 
@@ -1247,6 +1425,7 @@ export class Boris2WebGpuEngine implements InferenceEngine {
       this.argmaxReadBuf = this.createEmptyBuffer(4, GPUBufferUsage.MAP_READ | CD);
       this.logitsReadBuf = this.createEmptyBuffer(cfg.vocabSize * 4, GPUBufferUsage.MAP_READ | CD);
       this.stepUniformBuf = this.createEmptyBuffer(48, GPUBufferUsage.UNIFORM | CD);
+      this.suppressUniformBuf = this.createEmptyBuffer(16, GPUBufferUsage.UNIFORM | CD);
 
       const makeConstUniform = (d0: number, d1: number, f0 = 0): GPUBuffer => {
         const ab = new ArrayBuffer(32);
@@ -1571,35 +1750,22 @@ export class Boris2WebGpuEngine implements InferenceEngine {
     pass.dispatchWorkgroups(wx, wy);
   }
 
-  public async stepForward(
+  private prepareStepForward(
     ids: ArrayLike<number>,
     t: number,
-    docStart: number,
-    computeLogits: boolean
-  ): Promise<void> {
-    const dev = this.device;
-    if (!dev || !this.hBuf || !this.embedTokensCpu) {
-      throw new Error('WebGPU engine not loaded');
-    }
+    docStart: number
+  ): void {
+    const dev = this.device!;
     const cfg = this.cfg;
     const H = cfg.hiddenSize;
-    const qd = cfg.numAttentionHeads * cfg.headDim;
-    const kd = cfg.numKeyValueHeads * cfg.headDim;
-    const qkvDim = qd + 2 * kd;
-    const inter = cfg.intermediateSize;
     const tokenId = ids[t];
     if (!Number.isInteger(tokenId) || tokenId < 0 || tokenId >= cfg.vocabSize) {
       throw new Error(`Token ID out of range (${tokenId}) for vocabSize ${cfg.vocabSize}`);
     }
     const pos = t - docStart;
 
-    const validateThis = !this.validatedFirstDispatch;
-    if (validateThis) {
-      dev.pushErrorScope('validation');
-    }
-
-    const embSlice = this.embedTokensCpu.subarray(tokenId * H, (tokenId + 1) * H);
-    dev.queue.writeBuffer(this.hBuf, 0, embSlice.buffer, embSlice.byteOffset, embSlice.byteLength);
+    const embSlice = this.embedTokensCpu!.subarray(tokenId * H, (tokenId + 1) * H);
+    dev.queue.writeBuffer(this.hBuf!, 0, embSlice.buffer, embSlice.byteOffset, embSlice.byteLength);
     this.writeStepUniform(t, docStart);
 
     if (cfg.ngramInsertAfter < cfg.numHiddenLayers) {
@@ -1612,6 +1778,21 @@ export class Boris2WebGpuEngine implements InferenceEngine {
       );
       dev.queue.writeBuffer(this.ngramAddBuf!, 0, ngVec.buffer, ngVec.byteOffset, ngVec.byteLength);
     }
+  }
+
+  private encodeStepForward(
+    enc: GPUCommandEncoder,
+    computeLogits: boolean,
+    suppressCount = 0,
+    copyArgmax = false,
+    copyLogits = false
+  ): void {
+    const cfg = this.cfg;
+    const H = cfg.hiddenSize;
+    const qd = cfg.numAttentionHeads * cfg.headDim;
+    const kd = cfg.numKeyValueHeads * cfg.headDim;
+    const qkvDim = qd + 2 * kd;
+    const inter = cfg.intermediateSize;
 
     const qkvWg = Math.ceil(qkvDim / 256);
     const addWg = Math.ceil(H / 256);
@@ -1620,7 +1801,6 @@ export class Boris2WebGpuEngine implements InferenceEngine {
     const hMvWg = Math.ceil(H / 4);
     const gateUpMvWg = Math.ceil((2 * inter) / 4);
 
-    const enc = dev.createCommandEncoder();
     const pass = enc.beginComputePass();
 
     for (let li = 0; li < cfg.numHiddenLayers; li++) {
@@ -1647,9 +1827,83 @@ export class Boris2WebGpuEngine implements InferenceEngine {
     if (computeLogits && this.bgFinalRms && this.bgLmHead) {
       this.dispatchOp(pass, this.pRmsnorm, this.bgFinalRms, 1);
       this.dispatchOp(pass, this.pMatvec, this.bgLmHead, Math.ceil(cfg.vocabSize / 4));
+      if (copyArgmax && this.bgArgmax1 && this.bgArgmax2) {
+        if (suppressCount > 0 && this.bgSuppress) {
+          this.dispatchOp(pass, this.pSuppress, this.bgSuppress, Math.ceil(suppressCount / 64));
+        }
+        this.dispatchOp(pass, this.pArgmax1, this.bgArgmax1, 128);
+        this.dispatchOp(pass, this.pArgmax2, this.bgArgmax2, 1);
+      }
     }
 
     pass.end();
+
+    if (copyArgmax && this.argmaxOutBuf && this.argmaxReadBuf) {
+      enc.copyBufferToBuffer(this.argmaxOutBuf, 0, this.argmaxReadBuf, 0, 4);
+    }
+    if (copyLogits && this.logitsBuf && this.logitsReadBuf) {
+      enc.copyBufferToBuffer(this.logitsBuf, 0, this.logitsReadBuf, 0, cfg.vocabSize * 4);
+    }
+  }
+
+  private syncSingleSuppress(suppressIds: readonly number[] | undefined): number {
+    const dev = this.device;
+    if (!dev || !this.logitsBuf || !this.suppressUniformBuf) return 0;
+    const list = suppressIds ?? [];
+    if (list.length === 0) {
+      this.cachedSuppressCount = 0;
+      return 0;
+    }
+    const key = list.join(',');
+    if (key !== this.cachedSuppressKey || !this.bgSuppress) {
+      const needed = list.length;
+      if (!this.suppressIdsBuf || this.suppressIdsCapacity < needed) {
+        this.suppressIdsBuf?.destroy();
+        this.suppressIdsCapacity = Math.max(16, needed);
+        this.suppressIdsBuf = this.createEmptyBuffer(
+          this.suppressIdsCapacity * 4,
+          GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+        );
+        this.bgSuppress = dev.createBindGroup({
+          layout: this.pSuppress.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: this.suppressUniformBuf } },
+            { binding: 1, resource: { buffer: this.suppressIdsBuf } },
+            { binding: 3, resource: { buffer: this.logitsBuf } },
+          ],
+        });
+      }
+      const u32 = new Uint32Array(needed);
+      for (let i = 0; i < needed; i++) u32[i] = list[i] >>> 0;
+      dev.queue.writeBuffer(this.suppressIdsBuf, 0, u32);
+      this.suppressUniformU32[0] = needed;
+      this.suppressUniformU32[1] = this.cfg.vocabSize;
+      dev.queue.writeBuffer(this.suppressUniformBuf, 0, this.suppressUniformAb);
+      this.cachedSuppressKey = key;
+      this.cachedSuppressCount = needed;
+    }
+    return this.cachedSuppressCount;
+  }
+
+  public async stepForward(
+    ids: ArrayLike<number>,
+    t: number,
+    docStart: number,
+    computeLogits: boolean
+  ): Promise<void> {
+    const dev = this.device;
+    if (!dev || !this.hBuf || !this.embedTokensCpu) {
+      throw new Error('WebGPU engine not loaded');
+    }
+
+    const validateThis = !this.validatedFirstDispatch;
+    if (validateThis) {
+      dev.pushErrorScope('validation');
+    }
+
+    this.prepareStepForward(ids, t, docStart);
+    const enc = dev.createCommandEncoder();
+    this.encodeStepForward(enc, computeLogits);
     dev.queue.submit([enc.finish()]);
 
     if (validateThis) {
@@ -1657,6 +1911,97 @@ export class Boris2WebGpuEngine implements InferenceEngine {
       const valErr = await dev.popErrorScope();
       if (valErr) {
         throw new Error(`WebGPU validation error on dispatch: ${valErr.message}`);
+      }
+    }
+  }
+
+  private async stepAndReadArgmaxGreedy(
+    ids: ArrayLike<number>,
+    t: number,
+    docStart: number,
+    suppressCount: number
+  ): Promise<number> {
+    const dev = this.device;
+    const readBuf = this.argmaxReadBuf;
+    if (this.unloading || !dev || !this.hBuf || !this.embedTokensCpu || !readBuf) {
+      throw new Error('WebGPU engine not loaded');
+    }
+
+    const validateThis = !this.validatedFirstDispatch;
+    if (validateThis) {
+      dev.pushErrorScope('validation');
+    }
+
+    this.prepareStepForward(ids, t, docStart);
+    const enc = dev.createCommandEncoder();
+    this.encodeStepForward(enc, true, suppressCount, true, false);
+    dev.queue.submit([enc.finish()]);
+
+    if (validateThis) {
+      this.validatedFirstDispatch = true;
+      const valErr = await dev.popErrorScope();
+      if (valErr) {
+        throw new Error(`WebGPU validation error on dispatch: ${valErr.message}`);
+      }
+    }
+
+    await readBuf.mapAsync(GPUMapMode.READ);
+    try {
+      if (this.unloading || this.argmaxReadBuf !== readBuf) {
+        throw new Error('WebGPU engine unloaded during readback');
+      }
+      return new Uint32Array(readBuf.getMappedRange())[0];
+    } finally {
+      try {
+        readBuf.unmap();
+      } catch {
+        // Buffer may have been destroyed during unload
+      }
+    }
+  }
+
+  private async stepAndReadLogits(
+    ids: ArrayLike<number>,
+    t: number,
+    docStart: number
+  ): Promise<Float32Array> {
+    const dev = this.device;
+    const readBuf = this.logitsReadBuf;
+    if (this.unloading || !dev || !this.hBuf || !this.embedTokensCpu || !readBuf) {
+      throw new Error('WebGPU engine not loaded');
+    }
+
+    const validateThis = !this.validatedFirstDispatch;
+    if (validateThis) {
+      dev.pushErrorScope('validation');
+    }
+
+    this.prepareStepForward(ids, t, docStart);
+    const enc = dev.createCommandEncoder();
+    this.encodeStepForward(enc, true, 0, false, true);
+    dev.queue.submit([enc.finish()]);
+
+    if (validateThis) {
+      this.validatedFirstDispatch = true;
+      const valErr = await dev.popErrorScope();
+      if (valErr) {
+        throw new Error(`WebGPU validation error on dispatch: ${valErr.message}`);
+      }
+    }
+
+    await readBuf.mapAsync(GPUMapMode.READ);
+    try {
+      if (this.unloading || this.logitsReadBuf !== readBuf) {
+        throw new Error('WebGPU engine unloaded during readback');
+      }
+      const out = new Float32Array(this.cfg.vocabSize);
+      out.set(new Float32Array(readBuf.getMappedRange()));
+      return out;
+    } finally {
+      try {
+        readBuf.unmap();
+      } catch {
+        // Buffer may have been destroyed during unload
       }
     }
   }
@@ -1749,24 +2094,6 @@ export class Boris2WebGpuEngine implements InferenceEngine {
     let docStart = 0;
 
     try {
-      let lastYieldMs = performance.now();
-      for (let t = 0; t < req.promptIds.length; t++) {
-        if (this.aborted) {
-          finishReason = 'abort';
-          break;
-        }
-        if (t === 0 || (cfg.eosResetsContext && ids[t - 1] === cfg.eosTokenId)) {
-          docStart = t;
-        }
-        await this.stepForward(ids, t, docStart, t === req.promptIds.length - 1);
-        if ((t & 63) === 63 && performance.now() - lastYieldMs >= 16) {
-          lastYieldMs = performance.now();
-          await this.device.queue.onSubmittedWorkDone();
-          await new Promise((r) => setTimeout(r, 0));
-        }
-      }
-
-      const decodeStart = performance.now();
       const suppressIds =
         req.suppressTokenIds && req.suppressTokenIds.length > 0
           ? req.suppressTokenIds
@@ -1775,21 +2102,48 @@ export class Boris2WebGpuEngine implements InferenceEngine {
         req.seed != null && Number.isFinite(req.seed)
           ? createSeededRandom(req.seed)
           : Math.random;
+      const hasRepPenalty = (req.repetitionPenalty ?? 1.0) > 1.0;
+      const isGreedy =
+        req.doSample === false || req.temperature <= 0 || !Number.isFinite(req.temperature);
+      const useGpuGreedy = isGreedy && !hasRepPenalty;
+      const suppressCount = useGpuGreedy ? this.syncSingleSuppress(suppressIds) : 0;
 
-      for (let step = 0; step < maxNew && !this.aborted && finishReason !== 'abort'; step++) {
-        let nextId: number;
-        const hasRepPenalty = (req.repetitionPenalty ?? 1.0) > 1.0;
-        const isGreedy =
-          req.doSample === false || req.temperature <= 0 || !Number.isFinite(req.temperature);
-        if (isGreedy && !hasRepPenalty && (!suppressIds || suppressIds.length === 0)) {
-          nextId = await this.readArgmaxTokenId();
-        } else if (isGreedy && !hasRepPenalty) {
-          const logits = await this.readLastLogits();
-          applySuppressedTokensInPlace(logits, suppressIds);
-          nextId = argmaxLogits(logits);
+      const prefillLast = req.promptIds.length - 1;
+      let lastYieldMs = performance.now();
+      for (let t = 0; t < prefillLast; t++) {
+        if (this.aborted) {
+          finishReason = 'abort';
+          break;
+        }
+        if (t === 0 || (cfg.eosResetsContext && ids[t - 1] === cfg.eosTokenId)) {
+          docStart = t;
+        }
+        await this.stepForward(ids, t, docStart, false);
+        if ((t & 63) === 63 && performance.now() - lastYieldMs >= 16) {
+          lastYieldMs = performance.now();
+          await this.device.queue.onSubmittedWorkDone();
+          await new Promise((r) => setTimeout(r, 0));
+        }
+      }
+
+      const decodeStart = performance.now();
+      let pendingTokenId = -1;
+      if (!this.aborted && finishReason !== 'abort') {
+        if (prefillLast === 0 || (cfg.eosResetsContext && ids[prefillLast - 1] === cfg.eosTokenId)) {
+          docStart = prefillLast;
+        }
+        if (maxNew === 0) {
+          await this.stepForward(ids, prefillLast, docStart, true);
+        } else if (useGpuGreedy) {
+          pendingTokenId = await this.stepAndReadArgmaxGreedy(
+            ids,
+            prefillLast,
+            docStart,
+            suppressCount
+          );
         } else {
-          const logits = await this.readLastLogits();
-          nextId = sampleFromLogits(
+          const logits = await this.stepAndReadLogits(ids, prefillLast, docStart);
+          pendingTokenId = sampleFromLogits(
             logits,
             {
               doSample: req.doSample,
@@ -1803,7 +2157,10 @@ export class Boris2WebGpuEngine implements InferenceEngine {
             randomFn
           );
         }
+      }
 
+      for (let step = 0; step < maxNew && !this.aborted && finishReason !== 'abort'; step++) {
+        const nextId = pendingTokenId;
         if (step === 0) ttftMs = performance.now() - tStart;
 
         generatedIds.push(nextId);
@@ -1854,7 +2211,24 @@ export class Boris2WebGpuEngine implements InferenceEngine {
         if (cfg.eosResetsContext && ids[t - 1] === cfg.eosTokenId) {
           docStart = t;
         }
-        await this.stepForward(ids, t, docStart, true);
+        if (useGpuGreedy) {
+          pendingTokenId = await this.stepAndReadArgmaxGreedy(ids, t, docStart, suppressCount);
+        } else {
+          const logits = await this.stepAndReadLogits(ids, t, docStart);
+          pendingTokenId = sampleFromLogits(
+            logits,
+            {
+              doSample: req.doSample,
+              temperature: req.temperature,
+              topP: req.topP,
+              topK: req.topK,
+              repetitionPenalty: req.repetitionPenalty,
+              recentTokenIds: ids,
+              suppressTokenIds: suppressIds,
+            },
+            randomFn
+          );
+        }
       }
 
       if (this.aborted) finishReason = 'abort';
@@ -1926,6 +2300,353 @@ export class Boris2WebGpuEngine implements InferenceEngine {
     }
   }
 
+  private destroySwarmWorkspace(): void {
+    const ws = this.swarmWorkspace;
+    if (!ws) return;
+    for (const b of ws.ownedBufs) b.destroy();
+    ws.batchSuppressIdsBuf?.destroy();
+    this.swarmWorkspace = null;
+  }
+
+  private ensureSwarmWorkspace(
+    B: number,
+    kvCap: number,
+    maxStorageLim: number,
+    maxTotalKvBudget: number
+  ) {
+    const cur = this.swarmWorkspace;
+    if (cur && cur.capB >= B && cur.capKv >= kvCap) {
+      return cur;
+    }
+
+    const dev = this.device!;
+    const cfg = this.cfg;
+    const H = cfg.hiddenSize;
+    const qd = cfg.numAttentionHeads * cfg.headDim;
+    const kd = cfg.numKeyValueHeads * cfg.headDim;
+    const qkvDim = qd + 2 * kd;
+    const inter = cfg.intermediateSize;
+    const V = cfg.vocabSize;
+
+    let allocB = Math.max(cur?.capB ?? 0, B);
+    let allocKv = Math.max(cur?.capKv ?? 0, kvCap);
+    const estKvPerLayer = allocB * allocKv * kd * 4;
+    const estTotalDyn = allocB * cfg.numHiddenLayers * (2 * allocKv * kd * 4 + 2 * qkvDim * 4);
+    if (allocB > 1 && (estKvPerLayer > maxStorageLim || estTotalDyn > maxTotalKvBudget)) {
+      allocB = B;
+      allocKv = kvCap;
+    }
+
+    this.destroySwarmWorkspace();
+
+    const S = GPUBufferUsage.STORAGE;
+    const CD = GPUBufferUsage.COPY_DST;
+    const CS = GPUBufferUsage.COPY_SRC;
+    const ownedBufs: GPUBuffer[] = [];
+    const makeBuf = (bytes: number, usage: GPUBufferUsageFlags): GPUBuffer => {
+      const b = this.createEmptyBuffer(bytes, usage);
+      ownedBufs.push(b);
+      return b;
+    };
+    const makeConstU = (d0: number, d1: number): GPUBuffer => {
+      const ab = new ArrayBuffer(16);
+      const u32 = new Uint32Array(ab);
+      u32[0] = d0;
+      u32[1] = d1;
+      const b = dev.createBuffer({
+        size: 16,
+        usage: GPUBufferUsage.UNIFORM,
+        mappedAtCreation: true,
+      });
+      new Uint8Array(b.getMappedRange()).set(new Uint8Array(ab));
+      b.unmap();
+      ownedBufs.push(b);
+      return b;
+    };
+
+    const batchCtrlBuf = makeBuf(16, GPUBufferUsage.UNIFORM | CD);
+    const batchStepUniformBuf = makeBuf(384, GPUBufferUsage.UNIFORM | CD);
+    const argmaxBatchUniformBuf = makeBuf(16, GPUBufferUsage.UNIFORM | CD);
+
+    const hBatchBuf = makeBuf(allocB * H * 4, S | CD);
+    const normBatchBuf = makeBuf(allocB * H * 4, S);
+    const qkvRawBatchBuf = makeBuf(allocB * qkvDim * 4, S);
+    const qkvConvBatchBuf = makeBuf(allocB * qkvDim * 4, S);
+    const qVecBatchBuf = makeBuf(allocB * qd * 4, S);
+    const attnOutBatchBuf = makeBuf(allocB * qd * 4, S);
+    const oProjOutBatchBuf = makeBuf(allocB * H * 4, S);
+    const gateUpBatchBuf = makeBuf(allocB * 2 * inter * 4, S);
+    const mlpActBatchBuf = makeBuf(allocB * inter * 4, S);
+    const downOutBatchBuf = makeBuf(allocB * H * 4, S);
+    const ngramBatchBuf = makeBuf(allocB * H * 4, S | CD);
+    const logitsBatchBuf = makeBuf(allocB * V * 4, S | CS);
+    const logitsBatchReadBuf = makeBuf(allocB * V * 4, GPUBufferUsage.MAP_READ | CD);
+    const argmaxBatchOutBuf = makeBuf(allocB * 4, S | CS);
+    const argmaxBatchReadBuf = makeBuf(allocB * 4, GPUBufferUsage.MAP_READ | CD);
+
+    const uQkvOp = makeConstU(qkvDim, H);
+    const uOProjOp = makeConstU(H, qd);
+    const uGateUpOp = makeConstU(2 * inter, H);
+    const uDownOp = makeConstU(H, inter);
+    const uLmHeadOp = makeConstU(V, H);
+
+    const bgArgmaxBatch = dev.createBindGroup({
+      layout: this.pArgmaxBatch.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: argmaxBatchUniformBuf } },
+        { binding: 2, resource: { buffer: logitsBatchBuf } },
+        { binding: 3, resource: { buffer: argmaxBatchOutBuf } },
+      ],
+    });
+    const bgNgramAddBatch = dev.createBindGroup({
+      layout: this.pAddInplaceBatch.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: batchStepUniformBuf } },
+        { binding: 1, resource: { buffer: ngramBatchBuf } },
+        { binding: 3, resource: { buffer: hBatchBuf } },
+      ],
+    });
+    const bgFinalRmsBatch = dev.createBindGroup({
+      layout: this.pRmsnormBatch.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: batchStepUniformBuf } },
+        { binding: 1, resource: { buffer: hBatchBuf } },
+        { binding: 2, resource: { buffer: this.finalNormGpu! } },
+        { binding: 3, resource: { buffer: normBatchBuf } },
+      ],
+    });
+    const bgLmHeadBatch = dev.createBindGroup({
+      layout: this.pMatmulBatch.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: uLmHeadOp } },
+        { binding: 1, resource: { buffer: this.lmHeadGpu! } },
+        { binding: 2, resource: { buffer: normBatchBuf } },
+        { binding: 3, resource: { buffer: logitsBatchBuf } },
+        { binding: 4, resource: { buffer: batchCtrlBuf } },
+      ],
+    });
+
+    const batchLayers = this.layers.map((layer) => {
+      const kCacheBatch = makeBuf(allocB * allocKv * kd * 4, S | CD);
+      const vCacheBatch = makeBuf(allocB * allocKv * kd * 4, S | CD);
+      const qkvHistBatch = makeBuf(allocB * 2 * qkvDim * 4, S | CD);
+      return {
+        kCacheBatch,
+        vCacheBatch,
+        qkvHistBatch,
+        bgInputRms: dev.createBindGroup({
+          layout: this.pRmsnormBatch.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: batchStepUniformBuf } },
+            { binding: 1, resource: { buffer: hBatchBuf } },
+            { binding: 2, resource: { buffer: layer.inputNorm } },
+            { binding: 3, resource: { buffer: normBatchBuf } },
+          ],
+        }),
+        bgQkv: dev.createBindGroup({
+          layout: this.pMatmulBatch.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: uQkvOp } },
+            { binding: 1, resource: { buffer: layer.qkvProj } },
+            { binding: 2, resource: { buffer: normBatchBuf } },
+            { binding: 3, resource: { buffer: qkvRawBatchBuf } },
+            { binding: 4, resource: { buffer: batchCtrlBuf } },
+          ],
+        }),
+        bgCanon: dev.createBindGroup({
+          layout: this.pCanonBatch.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: batchStepUniformBuf } },
+            { binding: 1, resource: { buffer: qkvRawBatchBuf } },
+            { binding: 2, resource: { buffer: layer.canon } },
+            { binding: 3, resource: { buffer: qkvHistBatch } },
+            { binding: 7, resource: { buffer: qkvConvBatchBuf } },
+          ],
+        }),
+        bgRope: dev.createBindGroup({
+          layout: this.pRopeKvBatch.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: batchStepUniformBuf } },
+            { binding: 1, resource: { buffer: qkvRawBatchBuf } },
+            { binding: 3, resource: { buffer: qkvHistBatch } },
+            { binding: 4, resource: { buffer: qVecBatchBuf } },
+            { binding: 5, resource: { buffer: kCacheBatch } },
+            { binding: 6, resource: { buffer: vCacheBatch } },
+            { binding: 7, resource: { buffer: qkvConvBatchBuf } },
+          ],
+        }),
+        bgAttn: dev.createBindGroup({
+          layout: this.pAttnBatch.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: batchStepUniformBuf } },
+            { binding: 4, resource: { buffer: qVecBatchBuf } },
+            { binding: 5, resource: { buffer: kCacheBatch } },
+            { binding: 6, resource: { buffer: vCacheBatch } },
+            { binding: 8, resource: { buffer: attnOutBatchBuf } },
+          ],
+        }),
+        bgOProj: dev.createBindGroup({
+          layout: this.pMatmulBatch.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: uOProjOp } },
+            { binding: 1, resource: { buffer: layer.oProj } },
+            { binding: 2, resource: { buffer: attnOutBatchBuf } },
+            { binding: 3, resource: { buffer: oProjOutBatchBuf } },
+            { binding: 4, resource: { buffer: batchCtrlBuf } },
+          ],
+        }),
+        bgAddOProj: dev.createBindGroup({
+          layout: this.pAddInplaceBatch.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: batchStepUniformBuf } },
+            { binding: 1, resource: { buffer: oProjOutBatchBuf } },
+            { binding: 3, resource: { buffer: hBatchBuf } },
+          ],
+        }),
+        bgPostRms: dev.createBindGroup({
+          layout: this.pRmsnormBatch.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: batchStepUniformBuf } },
+            { binding: 1, resource: { buffer: hBatchBuf } },
+            { binding: 2, resource: { buffer: layer.postAttnNorm } },
+            { binding: 3, resource: { buffer: normBatchBuf } },
+          ],
+        }),
+        bgGateUp: dev.createBindGroup({
+          layout: this.pMatmulBatch.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: uGateUpOp } },
+            { binding: 1, resource: { buffer: layer.gateUpProj } },
+            { binding: 2, resource: { buffer: normBatchBuf } },
+            { binding: 3, resource: { buffer: gateUpBatchBuf } },
+            { binding: 4, resource: { buffer: batchCtrlBuf } },
+          ],
+        }),
+        bgSwiglu: dev.createBindGroup({
+          layout: this.pSwigluBatch.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: batchStepUniformBuf } },
+            { binding: 1, resource: { buffer: gateUpBatchBuf } },
+            { binding: 3, resource: { buffer: mlpActBatchBuf } },
+          ],
+        }),
+        bgDown: dev.createBindGroup({
+          layout: this.pMatmulBatch.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: uDownOp } },
+            { binding: 1, resource: { buffer: layer.downProj } },
+            { binding: 2, resource: { buffer: mlpActBatchBuf } },
+            { binding: 3, resource: { buffer: downOutBatchBuf } },
+            { binding: 4, resource: { buffer: batchCtrlBuf } },
+          ],
+        }),
+        bgAddDown: dev.createBindGroup({
+          layout: this.pAddInplaceBatch.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: batchStepUniformBuf } },
+            { binding: 1, resource: { buffer: downOutBatchBuf } },
+            { binding: 3, resource: { buffer: hBatchBuf } },
+          ],
+        }),
+      };
+    });
+
+    const stepAb = new ArrayBuffer(384);
+    const stepU32 = new Uint32Array(stepAb);
+    const stepF32 = new Float32Array(stepAb);
+    stepU32[0] = qkvDim;
+    stepU32[1] = qd;
+    stepU32[2] = kd;
+    stepU32[3] = cfg.numAttentionHeads;
+    stepU32[4] = cfg.headDim;
+    stepU32[5] = H;
+    stepU32[6] = inter;
+    stepF32[12] = cfg.ropeTheta;
+    stepF32[13] = 1.0 / Math.sqrt(cfg.headDim);
+    stepF32[14] = cfg.rmsNormEps;
+
+    const ctrlAb = new ArrayBuffer(16);
+    const argmaxAb = new ArrayBuffer(16);
+
+    const ws = {
+      capB: allocB,
+      capKv: allocKv,
+      ownedBufs,
+      batchCtrlBuf,
+      batchStepUniformBuf,
+      argmaxBatchUniformBuf,
+      hBatchBuf,
+      normBatchBuf,
+      qkvRawBatchBuf,
+      qkvConvBatchBuf,
+      qVecBatchBuf,
+      attnOutBatchBuf,
+      oProjOutBatchBuf,
+      gateUpBatchBuf,
+      mlpActBatchBuf,
+      downOutBatchBuf,
+      ngramBatchBuf,
+      logitsBatchBuf,
+      logitsBatchReadBuf,
+      argmaxBatchOutBuf,
+      argmaxBatchReadBuf,
+      batchSuppressIdsBuf: null,
+      batchSuppressCap: 0,
+      cachedBatchSuppressKey: '',
+      bgSuppressBatch: null,
+      bgArgmaxBatch,
+      bgNgramAddBatch,
+      bgFinalRmsBatch,
+      bgLmHeadBatch,
+      batchLayers,
+      hHost: new Float32Array(allocB * H),
+      ngHost: new Float32Array(allocB * H),
+      ctrlAb,
+      ctrlU32: new Uint32Array(ctrlAb),
+      stepAb,
+      stepU32,
+      stepF32,
+      argmaxAb,
+      argmaxU32: new Uint32Array(argmaxAb),
+    };
+    this.swarmWorkspace = ws;
+    return ws;
+  }
+
+  private syncBatchSuppress(
+    ws: NonNullable<Boris2WebGpuEngine['swarmWorkspace']>,
+    suppressIds: readonly number[] | undefined
+  ): number {
+    const dev = this.device!;
+    const list = suppressIds ?? [];
+    if (list.length === 0) return 0;
+    const key = list.join(',');
+    if (key !== ws.cachedBatchSuppressKey || !ws.bgSuppressBatch) {
+      const needed = list.length;
+      if (!ws.batchSuppressIdsBuf || ws.batchSuppressCap < needed) {
+        ws.batchSuppressIdsBuf?.destroy();
+        ws.batchSuppressCap = Math.max(16, needed);
+        ws.batchSuppressIdsBuf = this.createEmptyBuffer(
+          ws.batchSuppressCap * 4,
+          GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+        );
+        ws.bgSuppressBatch = dev.createBindGroup({
+          layout: this.pSuppressBatch.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: ws.argmaxBatchUniformBuf } },
+            { binding: 1, resource: { buffer: ws.batchSuppressIdsBuf } },
+            { binding: 2, resource: { buffer: ws.logitsBatchBuf } },
+          ],
+        });
+      }
+      const u32 = new Uint32Array(needed);
+      for (let i = 0; i < needed; i++) u32[i] = list[i] >>> 0;
+      dev.queue.writeBuffer(ws.batchSuppressIdsBuf, 0, u32);
+      ws.cachedBatchSuppressKey = key;
+    }
+    return list.length;
+  }
+
   public async generateSwarmBatch(
     req: SwarmBatchRequest,
     onProgress: (ev: SwarmBatchProgressEvent) => void
@@ -1988,473 +2709,334 @@ export class Boris2WebGpuEngine implements InferenceEngine {
         const waveSpecs = req.candidates.slice(cursor, cursor + waveCap);
         const B = waveSpecs.length;
         const kvCap = Math.max(1, maxTotalInWave);
+        const ws = this.ensureSwarmWorkspace(B, kvCap, maxStorageLim, maxTotalKvBudget);
+        const canUseGpuArgmaxBatch = waveSpecs.every(
+          (spec) =>
+            (spec.doSample === false ||
+              spec.temperature <= 0 ||
+              !Number.isFinite(spec.temperature)) &&
+            (spec.repetitionPenalty ?? 1.0) <= 1.0
+        );
+        const batchSuppressCount = canUseGpuArgmaxBatch
+          ? this.syncBatchSuppress(ws, defaultSuppress)
+          : 0;
 
-        const S = GPUBufferUsage.STORAGE;
-        const CD = GPUBufferUsage.COPY_DST;
-        const CS = GPUBufferUsage.COPY_SRC;
-        const tempDestroy: GPUBuffer[] = [];
-        const makeBuf = (bytes: number, usage: GPUBufferUsageFlags): GPUBuffer => {
-          const b = this.createEmptyBuffer(bytes, usage);
-          tempDestroy.push(b);
-          return b;
+        // Group candidates inside the wave by shared prompt prefix
+        const promptGroups = new Map<string, { promptIds: number[]; slotIndices: number[] }>();
+        for (let b = 0; b < B; b++) {
+          const key = waveSpecs[b].promptIds.join(',');
+          const grp = promptGroups.get(key);
+          if (grp) grp.slotIndices.push(b);
+          else promptGroups.set(key, { promptIds: waveSpecs[b].promptIds, slotIndices: [b] });
+        }
+
+        interface GpuWaveSlot {
+          id: number;
+          globalIdx: number;
+          ids: number[];
+          docStart: number;
+          generatedIds: number[];
+          maxNew: number;
+          matcher: StopStringMatcher;
+          streamDec: ReturnType<Boris2Tokenizer['createStreamingDecoder']>;
+          rawText: string;
+          emittedClean: string;
+          finishReason: FinishReason;
+          looped: boolean;
+          done: boolean;
+          promptTokens: number;
+          randomFn: () => number;
+        }
+
+        const slots: GpuWaveSlot[] = waveSpecs.map((spec, b) => {
+          const maxTotal = Math.min(kvCap, spec.promptIds.length + spec.maxNewTokens);
+          const maxNew = Math.max(0, maxTotal - spec.promptIds.length);
+          return {
+            id: spec.id,
+            globalIdx: cursor + b,
+            ids: [...spec.promptIds],
+            docStart: 0,
+            generatedIds: [],
+            maxNew,
+            matcher: new StopStringMatcher(spec.stopStrings),
+            streamDec: this.tokenizer!.createStreamingDecoder({ skipSpecialTokens: false }),
+            rawText: '',
+            emittedClean: '',
+            finishReason: 'length',
+            looped: false,
+            done: maxNew === 0,
+            promptTokens: spec.promptIds.length,
+            randomFn:
+              spec.seed != null && Number.isFinite(spec.seed)
+                ? createSeededRandom(spec.seed)
+                : Math.random,
+          };
+        });
+
+        const commitSlotToken = (slot: GpuWaveSlot, nextId: number) => {
+          slot.generatedIds.push(nextId);
+          slot.ids.push(nextId);
+          totalGeneratedTokens++;
+
+          if (
+            nextId === req.eosTokenId ||
+            (req.stopTokenIds && req.stopTokenIds.includes(nextId))
+          ) {
+            slot.rawText += slot.streamDec.pushToken(nextId) + slot.streamDec.flush();
+            slot.finishReason = 'stop';
+            slot.done = true;
+            completedIds.push(slot.id);
+            return;
+          }
+
+          const delta = slot.streamDec.pushToken(nextId);
+          if (delta) slot.rawText += delta;
+          const matchRes = slot.matcher.push(delta);
+          if (matchRes.emit) slot.emittedClean += matchRes.emit;
+
+          if (matchRes.matched) {
+            slot.rawText += slot.streamDec.flush();
+            slot.finishReason = 'stop';
+            slot.done = true;
+            completedIds.push(slot.id);
+          } else if (
+            req.checkLooped &&
+            (slot.generatedIds.length & 15) === 0 &&
+            isLoopedTokenSequence(slot.generatedIds)
+          ) {
+            slot.looped = true;
+            slot.finishReason = 'stop';
+            slot.done = true;
+            completedIds.push(slot.id);
+          } else if (slot.generatedIds.length >= slot.maxNew) {
+            slot.finishReason = 'length';
+            slot.done = true;
+            completedIds.push(slot.id);
+          }
         };
-        const makeConstU = (d0: number, d1: number): GPUBuffer => {
-          const ab = new ArrayBuffer(16);
-          const u32 = new Uint32Array(ab);
-          u32[0] = d0;
-          u32[1] = d1;
-          const b = dev.createBuffer({
-            size: 16,
-            usage: GPUBufferUsage.UNIFORM,
-            mappedAtCreation: true,
-          });
-          new Uint8Array(b.getMappedRange()).set(new Uint8Array(ab));
-          b.unmap();
-          tempDestroy.push(b);
-          return b;
-        };
 
-        try {
-          const batchCtrlBuf = makeBuf(16, GPUBufferUsage.UNIFORM | CD);
-          const batchStepUniformBuf = makeBuf(384, GPUBufferUsage.UNIFORM | CD);
+        // Shared prefix prefill per unique prompt -> GPU-to-GPU clone -> step 0 sampling
+        const waveDecodeStart = performance.now();
+        let lastYieldMs = performance.now();
 
-          const hBatchBuf = makeBuf(B * H * 4, S | CD);
-          const normBatchBuf = makeBuf(B * H * 4, S);
-          const qkvRawBatchBuf = makeBuf(B * qkvDim * 4, S);
-          const qkvConvBatchBuf = makeBuf(B * qkvDim * 4, S);
-          const qVecBatchBuf = makeBuf(B * qd * 4, S);
-          const attnOutBatchBuf = makeBuf(B * qd * 4, S);
-          const oProjOutBatchBuf = makeBuf(B * H * 4, S);
-          const gateUpBatchBuf = makeBuf(B * 2 * inter * 4, S);
-          const mlpActBatchBuf = makeBuf(B * inter * 4, S);
-          const downOutBatchBuf = makeBuf(B * H * 4, S);
-          const ngramBatchBuf = makeBuf(B * H * 4, S | CD);
-          const logitsBatchBuf = makeBuf(B * V * 4, S | CS);
-          const logitsBatchReadBuf = makeBuf(B * V * 4, GPUBufferUsage.MAP_READ | CD);
-
-          const uQkvOp = makeConstU(qkvDim, H);
-          const uOProjOp = makeConstU(H, qd);
-          const uGateUpOp = makeConstU(2 * inter, H);
-          const uDownOp = makeConstU(H, inter);
-          const uLmHeadOp = makeConstU(V, H);
-
-          const bgNgramAddBatch = dev.createBindGroup({
-            layout: this.pAddInplaceBatch.getBindGroupLayout(0),
-            entries: [
-              { binding: 0, resource: { buffer: batchStepUniformBuf } },
-              { binding: 1, resource: { buffer: ngramBatchBuf } },
-              { binding: 3, resource: { buffer: hBatchBuf } },
-            ],
-          });
-          const bgFinalRmsBatch = dev.createBindGroup({
-            layout: this.pRmsnormBatch.getBindGroupLayout(0),
-            entries: [
-              { binding: 0, resource: { buffer: batchStepUniformBuf } },
-              { binding: 1, resource: { buffer: hBatchBuf } },
-              { binding: 2, resource: { buffer: this.finalNormGpu } },
-              { binding: 3, resource: { buffer: normBatchBuf } },
-            ],
-          });
-          const bgLmHeadBatch = dev.createBindGroup({
-            layout: this.pMatmulBatch.getBindGroupLayout(0),
-            entries: [
-              { binding: 0, resource: { buffer: uLmHeadOp } },
-              { binding: 1, resource: { buffer: this.lmHeadGpu } },
-              { binding: 2, resource: { buffer: normBatchBuf } },
-              { binding: 3, resource: { buffer: logitsBatchBuf } },
-              { binding: 4, resource: { buffer: batchCtrlBuf } },
-            ],
-          });
-
-          const batchLayers = this.layers.map((layer) => {
-            const kCacheBatch = makeBuf(B * kvCap * kd * 4, S | CD);
-            const vCacheBatch = makeBuf(B * kvCap * kd * 4, S | CD);
-            const qkvHistBatch = makeBuf(B * 2 * qkvDim * 4, S | CD);
-            return {
-              kCacheBatch,
-              vCacheBatch,
-              qkvHistBatch,
-              bgInputRms: dev.createBindGroup({
-                layout: this.pRmsnormBatch.getBindGroupLayout(0),
-                entries: [
-                  { binding: 0, resource: { buffer: batchStepUniformBuf } },
-                  { binding: 1, resource: { buffer: hBatchBuf } },
-                  { binding: 2, resource: { buffer: layer.inputNorm } },
-                  { binding: 3, resource: { buffer: normBatchBuf } },
-                ],
-              }),
-              bgQkv: dev.createBindGroup({
-                layout: this.pMatmulBatch.getBindGroupLayout(0),
-                entries: [
-                  { binding: 0, resource: { buffer: uQkvOp } },
-                  { binding: 1, resource: { buffer: layer.qkvProj } },
-                  { binding: 2, resource: { buffer: normBatchBuf } },
-                  { binding: 3, resource: { buffer: qkvRawBatchBuf } },
-                  { binding: 4, resource: { buffer: batchCtrlBuf } },
-                ],
-              }),
-              bgCanon: dev.createBindGroup({
-                layout: this.pCanonBatch.getBindGroupLayout(0),
-                entries: [
-                  { binding: 0, resource: { buffer: batchStepUniformBuf } },
-                  { binding: 1, resource: { buffer: qkvRawBatchBuf } },
-                  { binding: 2, resource: { buffer: layer.canon } },
-                  { binding: 3, resource: { buffer: qkvHistBatch } },
-                  { binding: 7, resource: { buffer: qkvConvBatchBuf } },
-                ],
-              }),
-              bgRope: dev.createBindGroup({
-                layout: this.pRopeKvBatch.getBindGroupLayout(0),
-                entries: [
-                  { binding: 0, resource: { buffer: batchStepUniformBuf } },
-                  { binding: 1, resource: { buffer: qkvRawBatchBuf } },
-                  { binding: 3, resource: { buffer: qkvHistBatch } },
-                  { binding: 4, resource: { buffer: qVecBatchBuf } },
-                  { binding: 5, resource: { buffer: kCacheBatch } },
-                  { binding: 6, resource: { buffer: vCacheBatch } },
-                  { binding: 7, resource: { buffer: qkvConvBatchBuf } },
-                ],
-              }),
-              bgAttn: dev.createBindGroup({
-                layout: this.pAttnBatch.getBindGroupLayout(0),
-                entries: [
-                  { binding: 0, resource: { buffer: batchStepUniformBuf } },
-                  { binding: 4, resource: { buffer: qVecBatchBuf } },
-                  { binding: 5, resource: { buffer: kCacheBatch } },
-                  { binding: 6, resource: { buffer: vCacheBatch } },
-                  { binding: 8, resource: { buffer: attnOutBatchBuf } },
-                ],
-              }),
-              bgOProj: dev.createBindGroup({
-                layout: this.pMatmulBatch.getBindGroupLayout(0),
-                entries: [
-                  { binding: 0, resource: { buffer: uOProjOp } },
-                  { binding: 1, resource: { buffer: layer.oProj } },
-                  { binding: 2, resource: { buffer: attnOutBatchBuf } },
-                  { binding: 3, resource: { buffer: oProjOutBatchBuf } },
-                  { binding: 4, resource: { buffer: batchCtrlBuf } },
-                ],
-              }),
-              bgAddOProj: dev.createBindGroup({
-                layout: this.pAddInplaceBatch.getBindGroupLayout(0),
-                entries: [
-                  { binding: 0, resource: { buffer: batchStepUniformBuf } },
-                  { binding: 1, resource: { buffer: oProjOutBatchBuf } },
-                  { binding: 3, resource: { buffer: hBatchBuf } },
-                ],
-              }),
-              bgPostRms: dev.createBindGroup({
-                layout: this.pRmsnormBatch.getBindGroupLayout(0),
-                entries: [
-                  { binding: 0, resource: { buffer: batchStepUniformBuf } },
-                  { binding: 1, resource: { buffer: hBatchBuf } },
-                  { binding: 2, resource: { buffer: layer.postAttnNorm } },
-                  { binding: 3, resource: { buffer: normBatchBuf } },
-                ],
-              }),
-              bgGateUp: dev.createBindGroup({
-                layout: this.pMatmulBatch.getBindGroupLayout(0),
-                entries: [
-                  { binding: 0, resource: { buffer: uGateUpOp } },
-                  { binding: 1, resource: { buffer: layer.gateUpProj } },
-                  { binding: 2, resource: { buffer: normBatchBuf } },
-                  { binding: 3, resource: { buffer: gateUpBatchBuf } },
-                  { binding: 4, resource: { buffer: batchCtrlBuf } },
-                ],
-              }),
-              bgSwiglu: dev.createBindGroup({
-                layout: this.pSwigluBatch.getBindGroupLayout(0),
-                entries: [
-                  { binding: 0, resource: { buffer: batchStepUniformBuf } },
-                  { binding: 1, resource: { buffer: gateUpBatchBuf } },
-                  { binding: 3, resource: { buffer: mlpActBatchBuf } },
-                ],
-              }),
-              bgDown: dev.createBindGroup({
-                layout: this.pMatmulBatch.getBindGroupLayout(0),
-                entries: [
-                  { binding: 0, resource: { buffer: uDownOp } },
-                  { binding: 1, resource: { buffer: layer.downProj } },
-                  { binding: 2, resource: { buffer: mlpActBatchBuf } },
-                  { binding: 3, resource: { buffer: downOutBatchBuf } },
-                  { binding: 4, resource: { buffer: batchCtrlBuf } },
-                ],
-              }),
-              bgAddDown: dev.createBindGroup({
-                layout: this.pAddInplaceBatch.getBindGroupLayout(0),
-                entries: [
-                  { binding: 0, resource: { buffer: batchStepUniformBuf } },
-                  { binding: 1, resource: { buffer: downOutBatchBuf } },
-                  { binding: 3, resource: { buffer: hBatchBuf } },
-                ],
-              }),
-            };
-          });
-
-          // Group candidates inside the wave by shared prompt prefix
-          const promptGroups = new Map<string, { promptIds: number[]; slotIndices: number[] }>();
-          for (let b = 0; b < B; b++) {
-            const key = waveSpecs[b].promptIds.join(',');
-            const grp = promptGroups.get(key);
-            if (grp) grp.slotIndices.push(b);
-            else promptGroups.set(key, { promptIds: waveSpecs[b].promptIds, slotIndices: [b] });
-          }
-
-          interface GpuWaveSlot {
-            id: number;
-            globalIdx: number;
-            ids: number[];
-            docStart: number;
-            generatedIds: number[];
-            maxNew: number;
-            matcher: StopStringMatcher;
-            streamDec: ReturnType<Boris2Tokenizer['createStreamingDecoder']>;
-            rawText: string;
-            emittedClean: string;
-            finishReason: FinishReason;
-            looped: boolean;
-            done: boolean;
-            promptTokens: number;
-            randomFn: () => number;
-          }
-
-          const slots: GpuWaveSlot[] = waveSpecs.map((spec, b) => {
-            const maxTotal = Math.min(kvCap, spec.promptIds.length + spec.maxNewTokens);
-            const maxNew = Math.max(0, maxTotal - spec.promptIds.length);
-            return {
-              id: spec.id,
-              globalIdx: cursor + b,
-              ids: [...spec.promptIds],
-              docStart: 0,
-              generatedIds: [],
-              maxNew,
-              matcher: new StopStringMatcher(spec.stopStrings),
-              streamDec: this.tokenizer!.createStreamingDecoder({ skipSpecialTokens: false }),
-              rawText: '',
-              emittedClean: '',
-              finishReason: 'length',
-              looped: false,
-              done: maxNew === 0,
-              promptTokens: spec.promptIds.length,
-              randomFn:
-                spec.seed != null && Number.isFinite(spec.seed)
-                  ? createSeededRandom(spec.seed)
-                  : Math.random,
-            };
-          });
-
-          // Shared prefix prefill per unique prompt -> GPU-to-GPU clone -> step 0 sampling
-          const waveDecodeStart = performance.now();
-          let lastYieldMs = performance.now();
-
-          for (const grp of promptGroups.values()) {
+        for (const grp of promptGroups.values()) {
+          if (this.aborted) break;
+          const pIds = grp.promptIds;
+          let docStart = 0;
+          for (let t = 0; t < pIds.length; t++) {
             if (this.aborted) break;
-            const pIds = grp.promptIds;
-            let docStart = 0;
-            for (let t = 0; t < pIds.length; t++) {
-              if (this.aborted) break;
-              if (t === 0 || (cfg.eosResetsContext && pIds[t - 1] === cfg.eosTokenId)) {
-                docStart = t;
-              }
-              await this.stepForward(pIds, t, docStart, t === pIds.length - 1);
-              if ((t & 63) === 63 && performance.now() - lastYieldMs >= 16) {
-                lastYieldMs = performance.now();
-                await dev.queue.onSubmittedWorkDone();
-                await new Promise((r) => setTimeout(r, 0));
-              }
+            if (t === 0 || (cfg.eosResetsContext && pIds[t - 1] === cfg.eosTokenId)) {
+              docStart = t;
             }
-            if (this.aborted) break;
-
-            const nextDocStart =
-              cfg.eosResetsContext && pIds[pIds.length - 1] === cfg.eosTokenId
-                ? pIds.length
-                : docStart;
-            const prefixLogits = await this.readLastLogits();
-
-            // Copy KV cache & canon history from single-stream buffers into each slot in grp
-            const enc = dev.createCommandEncoder();
-            const kvCopyBytes = pIds.length * kd * 4;
-            const histCopyBytes = 2 * qkvDim * 4;
-            for (const b of grp.slotIndices) {
-              slots[b].docStart = nextDocStart;
-              const slotKvByteOff = b * kvCap * kd * 4;
-              const slotHistByteOff = b * histCopyBytes;
-              for (let li = 0; li < cfg.numHiddenLayers; li++) {
-                const srcL = this.layers[li];
-                const dstL = batchLayers[li];
-                enc.copyBufferToBuffer(srcL.kCache, 0, dstL.kCacheBatch, slotKvByteOff, kvCopyBytes);
-                enc.copyBufferToBuffer(srcL.vCache, 0, dstL.vCacheBatch, slotKvByteOff, kvCopyBytes);
-                enc.copyBufferToBuffer(srcL.qkvHist, 0, dstL.qkvHistBatch, slotHistByteOff, histCopyBytes);
-              }
-            }
-            dev.queue.submit([enc.finish()]);
-
-            // Sample token 0 for each slot in grp from shared prefixLogits
-            for (const b of grp.slotIndices) {
-              const slot = slots[b];
-              if (slot.done) continue;
-              const spec = waveSpecs[b];
-              const nextId = sampleFromLogits(
-                prefixLogits,
-                {
-                  doSample: spec.doSample,
-                  temperature: spec.temperature,
-                  topP: spec.topP,
-                  topK: spec.topK,
-                  repetitionPenalty: spec.repetitionPenalty,
-                  recentTokenIds: slot.ids,
-                  suppressTokenIds: defaultSuppress,
-                },
-                slot.randomFn
-              );
-              slot.generatedIds.push(nextId);
-              slot.ids.push(nextId);
-              totalGeneratedTokens++;
-
-              if (
-                nextId === req.eosTokenId ||
-                (req.stopTokenIds && req.stopTokenIds.includes(nextId))
-              ) {
-                slot.rawText += slot.streamDec.pushToken(nextId) + slot.streamDec.flush();
-                slot.finishReason = 'stop';
-                slot.done = true;
-                completedIds.push(slot.id);
-              } else {
-                const delta = slot.streamDec.pushToken(nextId);
-                if (delta) slot.rawText += delta;
-                const matchRes = slot.matcher.push(delta);
-                if (matchRes.emit) slot.emittedClean += matchRes.emit;
-                if (matchRes.matched) {
-                  slot.rawText += slot.streamDec.flush();
-                  slot.finishReason = 'stop';
-                  slot.done = true;
-                  completedIds.push(slot.id);
-                } else if (slot.generatedIds.length >= slot.maxNew) {
-                  slot.finishReason = 'length';
-                  slot.done = true;
-                  completedIds.push(slot.id);
-                }
-              }
+            await this.stepForward(pIds, t, docStart, t === pIds.length - 1);
+            if ((t & 63) === 63 && performance.now() - lastYieldMs >= 16) {
+              lastYieldMs = performance.now();
+              await dev.queue.onSubmittedWorkDone();
+              await new Promise((r) => setTimeout(r, 0));
             }
           }
+          if (this.aborted) break;
 
-          onProgress({
-            activeIds: slots.filter((s) => !s.done).map((s) => s.id),
-            completedIds: [...completedIds],
-            totalTokens: totalGeneratedTokens,
-            tokensPerSec: 0,
-          });
+          const nextDocStart =
+            cfg.eosResetsContext && pIds[pIds.length - 1] === cfg.eosTokenId
+              ? pIds.length
+              : docStart;
+          const prefixLogits = await this.readLastLogits();
 
-          const qkvWg = Math.ceil(qkvDim / 256);
-          const addWg = Math.ceil(H / 256);
-          const swigluWg = Math.ceil(inter / 256);
-          const hHost = new Float32Array(B * H);
-          const ngHost = new Float32Array(B * H);
-          const ctrlAb = new ArrayBuffer(16);
-          const ctrlU32 = new Uint32Array(ctrlAb);
-          const stepAb = new ArrayBuffer(384);
-          const stepU32 = new Uint32Array(stepAb);
-          const stepF32 = new Float32Array(stepAb);
-          stepU32[0] = qkvDim;
-          stepU32[1] = qd;
-          stepU32[2] = kd;
-          stepU32[3] = cfg.numAttentionHeads;
-          stepU32[4] = cfg.headDim;
-          stepU32[5] = H;
-          stepU32[6] = inter;
-          stepU32[7] = kvCap;
-          stepU32[8] = B;
-          stepF32[12] = cfg.ropeTheta;
-          stepF32[13] = 1.0 / Math.sqrt(cfg.headDim);
-          stepF32[14] = cfg.rmsNormEps;
-
-          let validatedBatch = false;
-
-          // Batched parallel decode loop
-          while (!this.aborted) {
-            let activeMask = 0;
-            let activeCount = 0;
-            for (let b = 0; b < B; b++) {
-              const slot = slots[b];
-              if (slot.done) continue;
-              const t = slot.ids.length - 1;
-              if (cfg.eosResetsContext && slot.ids[t - 1] === cfg.eosTokenId) {
-                slot.docStart = t;
-              }
-              const pos = t - slot.docStart;
-              const tok = slot.ids[t];
-              hHost.set(this.embedTokensCpu.subarray(tok * H, (tok + 1) * H), b * H);
-              if (cfg.ngramInsertAfter < cfg.numHiddenLayers) {
-                const ngVec = this.computeNgramVector(
-                  tok,
-                  t >= 1 ? slot.ids[t - 1] : 0,
-                  t >= 2 ? slot.ids[t - 2] : 0,
-                  pos >= 1,
-                  pos >= 2
-                );
-                ngHost.set(ngVec, b * H);
-              }
-              const sBase = 16 + b * 4;
-              stepU32[sBase] = t;
-              stepU32[sBase + 1] = slot.docStart;
-              stepU32[sBase + 2] = pos;
-              stepU32[sBase + 3] = 1;
-              activeMask |= 1 << b;
-              activeCount++;
-            }
-            if (activeCount === 0) break;
-
-            if (!validatedBatch) {
-              dev.pushErrorScope('validation');
-            }
-
-            ctrlU32[0] = B;
-            ctrlU32[1] = activeMask >>> 0;
-            stepU32[9] = activeMask >>> 0;
-            dev.queue.writeBuffer(batchCtrlBuf, 0, ctrlAb);
-            dev.queue.writeBuffer(batchStepUniformBuf, 0, stepAb);
-            dev.queue.writeBuffer(hBatchBuf, 0, hHost);
-            if (cfg.ngramInsertAfter < cfg.numHiddenLayers) {
-              dev.queue.writeBuffer(ngramBatchBuf, 0, ngHost);
-            }
-
-            const enc = dev.createCommandEncoder();
-            const pass = enc.beginComputePass();
+          // Copy KV cache & canon history from single-stream buffers into each slot in grp
+          const enc = dev.createCommandEncoder();
+          const kvCopyBytes = pIds.length * kd * 4;
+          const histCopyBytes = 2 * qkvDim * 4;
+          for (const b of grp.slotIndices) {
+            slots[b].docStart = nextDocStart;
+            const slotKvByteOff = b * kvCap * kd * 4;
+            const slotHistByteOff = b * histCopyBytes;
             for (let li = 0; li < cfg.numHiddenLayers; li++) {
-              if (li === cfg.ngramInsertAfter) {
-                this.dispatchOp(pass, this.pAddInplaceBatch, bgNgramAddBatch, addWg, B);
-              }
-              const bl = batchLayers[li];
-              this.dispatchOp(pass, this.pRmsnormBatch, bl.bgInputRms, 1, B);
-              this.dispatchOp(pass, this.pMatmulBatch, bl.bgQkv, qkvDim, 1);
-              this.dispatchOp(pass, this.pCanonBatch, bl.bgCanon, qkvWg, B);
-              this.dispatchOp(pass, this.pRopeKvBatch, bl.bgRope, qkvWg, B);
-              this.dispatchOp(pass, this.pAttnBatch, bl.bgAttn, cfg.numAttentionHeads, B);
-              this.dispatchOp(pass, this.pMatmulBatch, bl.bgOProj, H, 1);
-              this.dispatchOp(pass, this.pAddInplaceBatch, bl.bgAddOProj, addWg, B);
-              this.dispatchOp(pass, this.pRmsnormBatch, bl.bgPostRms, 1, B);
-              this.dispatchOp(pass, this.pMatmulBatch, bl.bgGateUp, 2 * inter, 1);
-              this.dispatchOp(pass, this.pSwigluBatch, bl.bgSwiglu, swigluWg, B);
-              this.dispatchOp(pass, this.pMatmulBatch, bl.bgDown, H, 1);
-              this.dispatchOp(pass, this.pAddInplaceBatch, bl.bgAddDown, addWg, B);
+              const srcL = this.layers[li];
+              const dstL = ws.batchLayers[li];
+              enc.copyBufferToBuffer(srcL.kCache, 0, dstL.kCacheBatch, slotKvByteOff, kvCopyBytes);
+              enc.copyBufferToBuffer(srcL.vCache, 0, dstL.vCacheBatch, slotKvByteOff, kvCopyBytes);
+              enc.copyBufferToBuffer(srcL.qkvHist, 0, dstL.qkvHistBatch, slotHistByteOff, histCopyBytes);
             }
-            this.dispatchOp(pass, this.pRmsnormBatch, bgFinalRmsBatch, 1, B);
-            this.dispatchOp(pass, this.pMatmulBatch, bgLmHeadBatch, V, 1);
-            pass.end();
-            enc.copyBufferToBuffer(logitsBatchBuf, 0, logitsBatchReadBuf, 0, B * V * 4);
-            dev.queue.submit([enc.finish()]);
+          }
+          dev.queue.submit([enc.finish()]);
 
-            if (!validatedBatch) {
-              validatedBatch = true;
-              const valErr = await dev.popErrorScope();
-              if (valErr) {
-                throw new Error(`WebGPU swarm batch validation error: ${valErr.message}`);
-              }
+          // Sample token 0 for each slot in grp from shared prefixLogits
+          for (const b of grp.slotIndices) {
+            const slot = slots[b];
+            if (slot.done) continue;
+            const spec = waveSpecs[b];
+            const nextId = sampleFromLogits(
+              prefixLogits,
+              {
+                doSample: spec.doSample,
+                temperature: spec.temperature,
+                topP: spec.topP,
+                topK: spec.topK,
+                repetitionPenalty: spec.repetitionPenalty,
+                recentTokenIds: slot.ids,
+                suppressTokenIds: defaultSuppress,
+              },
+              slot.randomFn
+            );
+            commitSlotToken(slot, nextId);
+          }
+        }
+
+        onProgress({
+          activeIds: slots.filter((s) => !s.done).map((s) => s.id),
+          completedIds: [...completedIds],
+          totalTokens: totalGeneratedTokens,
+          tokensPerSec: 0,
+        });
+
+        const qkvWg = Math.ceil(qkvDim / 256);
+        const addWg = Math.ceil(H / 256);
+        const swigluWg = Math.ceil(inter / 256);
+        const hHost = ws.hHost;
+        const ngHost = ws.ngHost;
+        const ctrlAb = ws.ctrlAb;
+        const ctrlU32 = ws.ctrlU32;
+        const stepAb = ws.stepAb;
+        const stepU32 = ws.stepU32;
+        stepU32[7] = kvCap;
+        stepU32[8] = B;
+
+        let validatedBatch = false;
+
+        // Batched parallel decode loop
+        while (!this.aborted) {
+          let activeMask = 0;
+          let activeCount = 0;
+          for (let b = 0; b < B; b++) {
+            const slot = slots[b];
+            if (slot.done) continue;
+            const t = slot.ids.length - 1;
+            if (cfg.eosResetsContext && slot.ids[t - 1] === cfg.eosTokenId) {
+              slot.docStart = t;
             }
+            const pos = t - slot.docStart;
+            const tok = slot.ids[t];
+            hHost.set(this.embedTokensCpu.subarray(tok * H, (tok + 1) * H), b * H);
+            if (cfg.ngramInsertAfter < cfg.numHiddenLayers) {
+              const ngVec = this.computeNgramVector(
+                tok,
+                t >= 1 ? slot.ids[t - 1] : 0,
+                t >= 2 ? slot.ids[t - 2] : 0,
+                pos >= 1,
+                pos >= 2
+              );
+              ngHost.set(ngVec, b * H);
+            }
+            const sBase = 16 + b * 4;
+            stepU32[sBase] = t;
+            stepU32[sBase + 1] = slot.docStart;
+            stepU32[sBase + 2] = pos;
+            stepU32[sBase + 3] = 1;
+            activeMask |= 1 << b;
+            activeCount++;
+          }
+          if (activeCount === 0) break;
 
-            await logitsBatchReadBuf.mapAsync(GPUMapMode.READ);
+          if (!validatedBatch) {
+            dev.pushErrorScope('validation');
+          }
+
+          ctrlU32[0] = B;
+          ctrlU32[1] = activeMask >>> 0;
+          stepU32[9] = activeMask >>> 0;
+          dev.queue.writeBuffer(ws.batchCtrlBuf, 0, ctrlAb);
+          dev.queue.writeBuffer(ws.batchStepUniformBuf, 0, stepAb);
+          dev.queue.writeBuffer(ws.hBatchBuf, 0, hHost.buffer, hHost.byteOffset, B * H * 4);
+          if (cfg.ngramInsertAfter < cfg.numHiddenLayers) {
+            dev.queue.writeBuffer(ws.ngramBatchBuf, 0, ngHost.buffer, ngHost.byteOffset, B * H * 4);
+          }
+          if (canUseGpuArgmaxBatch) {
+            ws.argmaxU32[0] = V;
+            ws.argmaxU32[1] = B;
+            ws.argmaxU32[2] = activeMask >>> 0;
+            ws.argmaxU32[3] = batchSuppressCount;
+            dev.queue.writeBuffer(ws.argmaxBatchUniformBuf, 0, ws.argmaxAb);
+          }
+
+          const enc = dev.createCommandEncoder();
+          const pass = enc.beginComputePass();
+          for (let li = 0; li < cfg.numHiddenLayers; li++) {
+            if (li === cfg.ngramInsertAfter) {
+              this.dispatchOp(pass, this.pAddInplaceBatch, ws.bgNgramAddBatch, addWg, B);
+            }
+            const bl = ws.batchLayers[li];
+            this.dispatchOp(pass, this.pRmsnormBatch, bl.bgInputRms, 1, B);
+            this.dispatchOp(pass, this.pMatmulBatch, bl.bgQkv, qkvDim, 1);
+            this.dispatchOp(pass, this.pCanonBatch, bl.bgCanon, qkvWg, B);
+            this.dispatchOp(pass, this.pRopeKvBatch, bl.bgRope, qkvWg, B);
+            this.dispatchOp(pass, this.pAttnBatch, bl.bgAttn, cfg.numAttentionHeads, B);
+            this.dispatchOp(pass, this.pMatmulBatch, bl.bgOProj, H, 1);
+            this.dispatchOp(pass, this.pAddInplaceBatch, bl.bgAddOProj, addWg, B);
+            this.dispatchOp(pass, this.pRmsnormBatch, bl.bgPostRms, 1, B);
+            this.dispatchOp(pass, this.pMatmulBatch, bl.bgGateUp, 2 * inter, 1);
+            this.dispatchOp(pass, this.pSwigluBatch, bl.bgSwiglu, swigluWg, B);
+            this.dispatchOp(pass, this.pMatmulBatch, bl.bgDown, H, 1);
+            this.dispatchOp(pass, this.pAddInplaceBatch, bl.bgAddDown, addWg, B);
+          }
+          this.dispatchOp(pass, this.pRmsnormBatch, ws.bgFinalRmsBatch, 1, B);
+          this.dispatchOp(pass, this.pMatmulBatch, ws.bgLmHeadBatch, V, 1);
+          if (canUseGpuArgmaxBatch) {
+            if (batchSuppressCount > 0 && ws.bgSuppressBatch) {
+              this.dispatchOp(
+                pass,
+                this.pSuppressBatch,
+                ws.bgSuppressBatch,
+                Math.ceil(batchSuppressCount / 64),
+                B
+              );
+            }
+            this.dispatchOp(pass, this.pArgmaxBatch, ws.bgArgmaxBatch, B, 1);
+          }
+          pass.end();
+          if (canUseGpuArgmaxBatch) {
+            enc.copyBufferToBuffer(ws.argmaxBatchOutBuf, 0, ws.argmaxBatchReadBuf, 0, B * 4);
+          } else {
+            enc.copyBufferToBuffer(ws.logitsBatchBuf, 0, ws.logitsBatchReadBuf, 0, B * V * 4);
+          }
+          dev.queue.submit([enc.finish()]);
+
+          if (!validatedBatch) {
+            validatedBatch = true;
+            const valErr = await dev.popErrorScope();
+            if (valErr) {
+              throw new Error(`WebGPU swarm batch validation error: ${valErr.message}`);
+            }
+          }
+
+          if (canUseGpuArgmaxBatch) {
+            const readBuf = ws.argmaxBatchReadBuf;
+            await readBuf.mapAsync(GPUMapMode.READ);
             try {
-              const allLogits = new Float32Array(logitsBatchReadBuf.getMappedRange());
+              if (this.unloading || this.swarmWorkspace !== ws) {
+                throw new Error('WebGPU engine unloaded during batch readback');
+              }
+              const tokenIds = new Uint32Array(readBuf.getMappedRange(), 0, B);
+              for (let b = 0; b < B; b++) {
+                const slot = slots[b];
+                if (slot.done) continue;
+                commitSlotToken(slot, tokenIds[b]);
+              }
+            } finally {
+              try {
+                readBuf.unmap();
+              } catch {
+                // ignore
+              }
+            }
+          } else {
+            const readBuf = ws.logitsBatchReadBuf;
+            await readBuf.mapAsync(GPUMapMode.READ);
+            try {
+              if (this.unloading || this.swarmWorkspace !== ws) {
+                throw new Error('WebGPU engine unloaded during batch readback');
+              }
+              const allLogits = new Float32Array(readBuf.getMappedRange(), 0, B * V);
               for (let b = 0; b < B; b++) {
                 const slot = slots[b];
                 if (slot.done) continue;
@@ -2473,99 +3055,59 @@ export class Boris2WebGpuEngine implements InferenceEngine {
                   },
                   slot.randomFn
                 );
-                slot.generatedIds.push(nextId);
-                slot.ids.push(nextId);
-                totalGeneratedTokens++;
-
-                if (
-                  nextId === req.eosTokenId ||
-                  (req.stopTokenIds && req.stopTokenIds.includes(nextId))
-                ) {
-                  slot.rawText += slot.streamDec.pushToken(nextId) + slot.streamDec.flush();
-                  slot.finishReason = 'stop';
-                  slot.done = true;
-                  completedIds.push(slot.id);
-                  continue;
-                }
-
-                const delta = slot.streamDec.pushToken(nextId);
-                if (delta) slot.rawText += delta;
-                const matchRes = slot.matcher.push(delta);
-                if (matchRes.emit) slot.emittedClean += matchRes.emit;
-
-                if (matchRes.matched) {
-                  slot.rawText += slot.streamDec.flush();
-                  slot.finishReason = 'stop';
-                  slot.done = true;
-                  completedIds.push(slot.id);
-                } else if (
-                  req.checkLooped &&
-                  (slot.generatedIds.length & 15) === 0 &&
-                  isLoopedTokenSequence(slot.generatedIds)
-                ) {
-                  slot.looped = true;
-                  slot.finishReason = 'stop';
-                  slot.done = true;
-                  completedIds.push(slot.id);
-                } else if (slot.generatedIds.length >= slot.maxNew) {
-                  slot.finishReason = 'length';
-                  slot.done = true;
-                  completedIds.push(slot.id);
-                }
+                commitSlotToken(slot, nextId);
               }
             } finally {
               try {
-                logitsBatchReadBuf.unmap();
+                readBuf.unmap();
               } catch {
                 // ignore
               }
             }
-
-            const elapsedMs = Math.max(1, performance.now() - waveDecodeStart);
-            onProgress({
-              activeIds: slots.filter((s) => !s.done).map((s) => s.id),
-              completedIds: [...completedIds],
-              totalTokens: totalGeneratedTokens,
-              tokensPerSec: totalGeneratedTokens / Math.max(0.001, (totalDecodeMs + elapsedMs) / 1000),
-            });
-
-            const now = performance.now();
-            if (now - lastYieldMs >= 16) {
-              lastYieldMs = now;
-              await new Promise((r) => setTimeout(r, 0));
-            }
           }
 
-          totalDecodeMs += Math.max(1, performance.now() - waveDecodeStart);
+          const elapsedMs = Math.max(1, performance.now() - waveDecodeStart);
+          onProgress({
+            activeIds: slots.filter((s) => !s.done).map((s) => s.id),
+            completedIds: [...completedIds],
+            totalTokens: totalGeneratedTokens,
+            tokensPerSec: totalGeneratedTokens / Math.max(0.001, (totalDecodeMs + elapsedMs) / 1000),
+          });
 
-          for (const slot of slots) {
-            if (this.aborted && !slot.done) slot.finishReason = 'abort';
-            if (slot.finishReason !== 'stop') {
-              const tailBytes = slot.streamDec.flush();
-              if (tailBytes) {
-                slot.rawText += tailBytes;
-                const tm = slot.matcher.push(tailBytes);
-                if (tm.emit) slot.emittedClean += tm.emit;
-              }
-            }
-            const flushed = slot.matcher.flush();
-            if (flushed) slot.emittedClean += flushed;
-            if (req.checkLooped && !slot.looped) {
-              slot.looped = isLoopedTokenSequence(slot.generatedIds);
-            }
-            results[slot.globalIdx] = {
-              id: slot.id,
-              generatedIds: slot.generatedIds,
-              rawText: slot.rawText,
-              cleanText: slot.emittedClean,
-              finishReason: slot.finishReason,
-              promptTokens: slot.promptTokens,
-              generatedTokens: slot.generatedIds.length,
-              looped: slot.looped,
-            };
+          const now = performance.now();
+          if (now - lastYieldMs >= 16) {
+            lastYieldMs = now;
+            await new Promise((r) => setTimeout(r, 0));
           }
-        } finally {
-          for (const b of tempDestroy) b.destroy();
+        }
+
+        totalDecodeMs += Math.max(1, performance.now() - waveDecodeStart);
+
+        for (const slot of slots) {
+          if (this.aborted && !slot.done) slot.finishReason = 'abort';
+          if (slot.finishReason !== 'stop') {
+            const tailBytes = slot.streamDec.flush();
+            if (tailBytes) {
+              slot.rawText += tailBytes;
+              const tm = slot.matcher.push(tailBytes);
+              if (tm.emit) slot.emittedClean += tm.emit;
+            }
+          }
+          const flushed = slot.matcher.flush();
+          if (flushed) slot.emittedClean += flushed;
+          if (req.checkLooped && !slot.looped) {
+            slot.looped = isLoopedTokenSequence(slot.generatedIds);
+          }
+          results[slot.globalIdx] = {
+            id: slot.id,
+            generatedIds: slot.generatedIds,
+            rawText: slot.rawText,
+            cleanText: slot.emittedClean,
+            finishReason: slot.finishReason,
+            promptTokens: slot.promptTokens,
+            generatedTokens: slot.generatedIds.length,
+            looped: slot.looped,
+          };
         }
 
         cursor += B;
@@ -2658,11 +3200,17 @@ export class Boris2WebGpuEngine implements InferenceEngine {
     for (const u of this.paramUniforms) u.destroy();
     this.paramUniforms = [];
 
+    this.destroySwarmWorkspace();
+
     this.bgNgramAdd = null;
     this.bgFinalRms = null;
     this.bgLmHead = null;
     this.bgArgmax1 = null;
     this.bgArgmax2 = null;
+    this.bgSuppress = null;
+    this.cachedSuppressKey = '';
+    this.cachedSuppressCount = 0;
+    this.suppressIdsCapacity = 0;
 
     const scratch = [
       this.hBuf,
@@ -2682,6 +3230,8 @@ export class Boris2WebGpuEngine implements InferenceEngine {
       this.argmaxReadBuf,
       this.logitsReadBuf,
       this.stepUniformBuf,
+      this.suppressUniformBuf,
+      this.suppressIdsBuf,
     ];
     for (const b of scratch) b?.destroy();
     this.hBuf = null;
@@ -2701,6 +3251,8 @@ export class Boris2WebGpuEngine implements InferenceEngine {
     this.argmaxReadBuf = null;
     this.logitsReadBuf = null;
     this.stepUniformBuf = null;
+    this.suppressUniformBuf = null;
+    this.suppressIdsBuf = null;
 
     this.lmHeadGpu?.destroy();
     this.lmHeadGpu = null;

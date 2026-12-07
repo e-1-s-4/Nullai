@@ -99,7 +99,11 @@ const server = http.createServer((req, res) => {
   if (filePath) {
     const ext = path.extname(filePath).toLowerCase();
     const contentType = MIME_TYPES[ext] || 'application/octet-stream';
-    const headers = { 'Content-Type': contentType };
+    const headers = {
+      'Content-Type': contentType,
+      'Cross-Origin-Opener-Policy': 'same-origin',
+      'Cross-Origin-Embedder-Policy': 'credentialless',
+    };
     if (path.basename(filePath) === 'sw.js') {
       headers['Cache-Control'] = 'no-cache';
     }
@@ -114,7 +118,11 @@ const server = http.createServer((req, res) => {
 
   const notFoundPath = path.join(OUT_DIR, '404.html');
   if (fs.existsSync(notFoundPath)) {
-    res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.writeHead(404, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cross-Origin-Opener-Policy': 'same-origin',
+      'Cross-Origin-Embedder-Policy': 'credentialless',
+    });
     if (method === 'HEAD') {
       res.end();
       return;

@@ -192,6 +192,58 @@ export interface KlmCpuContext {
     mixerOut: Float32Array; // [H]
     blockSum: Float32Array; // [H]
   };
+  prefillScratch: {
+    cap: number;
+    docStarts: Int32Array;
+    inDocPositions: Int32Array;
+    allSrcValues: Float32Array;
+    allSrcNormed: Float32Array;
+    mixedAll: Float32Array;
+    normAll: Float32Array;
+    mixerOutAll: Float32Array;
+    blockSumAll: Float32Array;
+    vFirstAll: Float32Array;
+    qAttnAll: Float32Array;
+    attnGateAll: Float32Array;
+    attnOutAll: Float32Array;
+    gdnQAll: Float32Array;
+    gdnKAll: Float32Array;
+    gdnVAll: Float32Array;
+    gdnBAll: Float32Array;
+    gdnWAll: Float32Array;
+    gdnF0All: Float32Array;
+    gdnFAll: Float32Array;
+    gdnG0All: Float32Array;
+    gdnG1All: Float32Array;
+    gdnOAll: Float32Array;
+    ffnActAll: Float32Array;
+    ffnDownAll: Float32Array;
+    lastLogits: Float32Array;
+  };
+  swarmScratch: {
+    cap: number;
+    tPos: Int32Array;
+    docStarts: Int32Array;
+    inDocPos: Int32Array;
+    isDocStartArr: Uint8Array;
+    allSrcValues: Float32Array;
+    allSrcNormed: Float32Array;
+    mixedBatch: Float32Array;
+    normBatch: Float32Array;
+    mixerOutBatch: Float32Array;
+    blockSumBatch: Float32Array;
+    vFirstBatch: Float32Array;
+    qkvGateBatch: Float32Array;
+    attnOutBatch: Float32Array;
+    gdnInputBatch: Float32Array;
+    gdnF0Batch: Float32Array;
+    gdnFBatch: Float32Array;
+    gdnG0Batch: Float32Array;
+    gdnG1Batch: Float32Array;
+    gdnOBatch: Float32Array;
+    ffnActBatch: Float32Array;
+    ffnDownBatch: Float32Array;
+  };
 }
 
 export interface KlmCpuCache {
@@ -458,289 +510,347 @@ export async function loadKlmCpuContext(
   if (signal?.aborted) throw new Error('Model loading aborted');
   const wasm = await createWasmGemvRuntime(440 * 1024 * 1024);
 
-  const allocAndCopy = (arr: Float32Array): number => {
-    const ptr = wasm.allocBytes(arr.byteLength, 16);
-    wasm.f32View().set(arr, ptr >>> 2);
-    return ptr;
-  };
+  try {
+    const allocAndCopy = (arr: Float32Array): number => {
+      const ptr = wasm.allocBytes(arr.byteLength, 16);
+      wasm.f32View().set(arr, ptr >>> 2);
+      return ptr;
+    };
 
-  const allocConcat2 = (a: Float32Array, b: Float32Array): number => {
-    const ptr = wasm.allocBytes(a.byteLength + b.byteLength, 16);
-    const f32 = wasm.f32View();
-    const base = ptr >>> 2;
-    f32.set(a, base);
-    f32.set(b, base + a.length);
-    return ptr;
-  };
+    const allocConcat2 = (a: Float32Array, b: Float32Array): number => {
+      const ptr = wasm.allocBytes(a.byteLength + b.byteLength, 16);
+      const f32 = wasm.f32View();
+      const base = ptr >>> 2;
+      f32.set(a, base);
+      f32.set(b, base + a.length);
+      return ptr;
+    };
 
-  const allocConcatList = (arrays: Float32Array[]): number => {
-    let totalBytes = 0;
-    for (const a of arrays) totalBytes += a.byteLength;
-    const ptr = wasm.allocBytes(totalBytes, 16);
-    const f32 = wasm.f32View();
-    let off = ptr >>> 2;
-    for (const a of arrays) {
-      f32.set(a, off);
-      off += a.length;
-    }
-    return ptr;
-  };
+    const allocConcatList = (arrays: Float32Array[]): number => {
+      let totalBytes = 0;
+      for (const a of arrays) totalBytes += a.byteLength;
+      const ptr = wasm.allocBytes(totalBytes, 16);
+      const f32 = wasm.f32View();
+      let off = ptr >>> 2;
+      for (const a of arrays) {
+        f32.set(a, off);
+        off += a.length;
+      }
+      return ptr;
+    };
 
-  const totalSteps = cfg.numHiddenLayers + 3;
-  let step = 0;
-  const report = (label: string) => {
-    step++;
-    onProgress?.(step, totalSteps, label);
-  };
+    const totalSteps = cfg.numHiddenLayers + 3;
+    let step = 0;
+    const report = (label: string) => {
+      step++;
+      onProgress?.(step, totalSteps, label);
+    };
 
-  if (signal?.aborted) throw new Error('Model loading aborted');
-  const embedTokens = await sf.readFloat32('model.embed.weight');
-  const lmHeadPtr = allocAndCopy(embedTokens);
-  const finalNorm = await sf.readFloat32('model.norm.weight');
-  const finalNormPtr = allocAndCopy(finalNorm);
-  const rawResQuery = await sf.readFloat32('model.attn_res_query');
-  const rawResNorm = await sf.readFloat32('model.attn_res_norm');
-  const attnResQueries = new Float32Array(rawResQuery.length);
-  for (let i = 0; i < rawResQuery.length; i++) {
-    attnResQueries[i] = rawResQuery[i] * rawResNorm[i];
-  }
-  const attnResQueriesPtr = allocAndCopy(attnResQueries);
-  report('embeddings');
-
-  if (signal?.aborted) throw new Error('Model loading aborted');
-  const bigramKeys = await sf.readInt32('model.memory.bigram_keys');
-  const bigram = await sf.readFloat32('model.memory.bigram.weight');
-  const bigramProj = await sf.readFloat32('model.memory.bigram_proj.weight');
-  const trigramKeys = await sf.readInt64AsBigInt('model.memory.trigram_keys');
-  const trigram = await sf.readFloat32('model.memory.trigram.weight');
-  const trigramProj = await sf.readFloat32('model.memory.trigram_proj.weight');
-  report('ngram');
-
-  const H = cfg.hiddenSize;
-  const qd = cfg.numAttentionHeads * cfg.headDim;
-  const kd = cfg.numKeyValueHeads * cfg.headDim;
-  const inner = cfg.gdnHeads * cfg.gdnHeadDim;
-  const inter = cfg.intermediateSize;
-  const maxSources = cfg.numHiddenLayers + 2;
-
-  const gdnStatePtrs: number[] = new Array(cfg.numHiddenLayers).fill(0);
-  const decodeAttnKPtrs: number[] = new Array(cfg.numHiddenLayers).fill(0);
-  const decodeAttnVPtrs: number[] = new Array(cfg.numHiddenLayers).fill(0);
-
-  const blocks: KlmBlockWeights[] = [];
-  for (let i = 0; i < cfg.numHiddenLayers; i++) {
     if (signal?.aborted) throw new Error('Model loading aborted');
-    const p = `model.blocks.${i}`;
-    const isAttn = i % cfg.attentionEvery === cfg.attentionEvery - 1;
-    const mixerNorm = await sf.readFloat32(`${p}.mixer_norm.weight`);
-    const ffnNorm = await sf.readFloat32(`${p}.ffn_norm.weight`);
-    const mixerNormPtr = allocAndCopy(mixerNorm);
-    const ffnNormPtr = allocAndCopy(ffnNorm);
-    const ffnGateW = await sf.readFloat32(`${p}.ffn.gate.weight`);
-    const ffnUpW = await sf.readFloat32(`${p}.ffn.up.weight`);
-    const ffnGateUpPtr = allocConcat2(ffnGateW, ffnUpW);
-    const ffnDownPtr = allocAndCopy(await sf.readFloat32(`${p}.ffn.down.weight`));
-
-    if (isAttn) {
-      const qW = await sf.readFloat32(`${p}.mixer.q_proj.weight`);
-      const kW = await sf.readFloat32(`${p}.mixer.k_proj.weight`);
-      const vW = await sf.readFloat32(`${p}.mixer.v_proj.weight`);
-      const gateW = await sf.readFloat32(`${p}.mixer.gate_proj.weight`);
-      const qkvGatePtr = allocConcatList([qW, kW, vW, gateW]);
-      blocks.push({
-        isAttention: true,
-        mixerNorm,
-        mixerNormPtr,
-        ffnNorm,
-        ffnNormPtr,
-        qkvGatePtr,
-        oPtr: allocAndCopy(await sf.readFloat32(`${p}.mixer.o_proj.weight`)),
-        qNorm: await sf.readFloat32(`${p}.mixer.q_norm.weight`),
-        kNorm: await sf.readFloat32(`${p}.mixer.k_norm.weight`),
-        valueMix: await sf.readFloat32(`${p}.mixer.value_mix`),
-        ffnGateUpPtr,
-        ffnDownPtr,
-      });
-    } else {
-      const qW = await sf.readFloat32(`${p}.mixer.q_proj.weight`);
-      const kW = await sf.readFloat32(`${p}.mixer.k_proj.weight`);
-      const vW = await sf.readFloat32(`${p}.mixer.v_proj.weight`);
-      const bW = await sf.readFloat32(`${p}.mixer.b_proj.weight`);
-      const wW = await sf.readFloat32(`${p}.mixer.w_proj.weight`);
-      const f0W = await sf.readFloat32(`${p}.mixer.f_proj.0.weight`);
-      const g0W = await sf.readFloat32(`${p}.mixer.g_proj.0.weight`);
-      const gdnInputPtr = allocConcatList([qW, kW, vW, bW, wW, f0W, g0W]);
-      const g1Bias = await sf.readFloat32(`${p}.mixer.g_proj.1.bias`);
-      const oNorm = await sf.readFloat32(`${p}.mixer.o_norm.weight`);
-      gdnStatePtrs[i] = wasm.allocBytes(cfg.gdnHeads * cfg.gdnHeadDim * cfg.gdnHeadDim * 4, 16);
-
-      blocks.push({
-        isAttention: false,
-        mixerNorm,
-        mixerNormPtr,
-        ffnNorm,
-        ffnNormPtr,
-        gdnInputPtr,
-        f1Ptr: allocAndCopy(await sf.readFloat32(`${p}.mixer.f_proj.1.weight`)),
-        g1Ptr: allocAndCopy(await sf.readFloat32(`${p}.mixer.g_proj.1.weight`)),
-        g1Bias,
-        g1BiasPtr: allocAndCopy(g1Bias),
-        qConv: await sf.readFloat32(`${p}.mixer.q_conv1d.weight`),
-        kConv: await sf.readFloat32(`${p}.mixer.k_conv1d.weight`),
-        vConv: await sf.readFloat32(`${p}.mixer.v_conv1d.weight`),
-        aLog: await sf.readFloat32(`${p}.mixer.A_log`),
-        dtBias: await sf.readFloat32(`${p}.mixer.dt_bias`),
-        oNorm,
-        oNormPtr: allocAndCopy(oNorm),
-        oPtr: allocAndCopy(await sf.readFloat32(`${p}.mixer.o_proj.weight`)),
-        ffnGateUpPtr,
-        ffnDownPtr,
-      });
+    const embedTokens = await sf.readFloat32('model.embed.weight');
+    const lmHeadPtr = allocAndCopy(embedTokens);
+    const finalNorm = await sf.readFloat32('model.norm.weight');
+    const finalNormPtr = allocAndCopy(finalNorm);
+    const rawResQuery = await sf.readFloat32('model.attn_res_query');
+    const rawResNorm = await sf.readFloat32('model.attn_res_norm');
+    const attnResQueries = new Float32Array(rawResQuery.length);
+    for (let i = 0; i < rawResQuery.length; i++) {
+      attnResQueries[i] = rawResQuery[i] * rawResNorm[i];
     }
-    report(`block ${i + 1}/${cfg.numHiddenLayers}`);
+    const attnResQueriesPtr = allocAndCopy(attnResQueries);
+    report('embeddings');
+
+    if (signal?.aborted) throw new Error('Model loading aborted');
+    const bigramKeys = await sf.readInt32('model.memory.bigram_keys');
+    const bigram = await sf.readFloat32('model.memory.bigram.weight');
+    const bigramProj = await sf.readFloat32('model.memory.bigram_proj.weight');
+    const trigramKeys = await sf.readInt64AsBigInt('model.memory.trigram_keys');
+    const trigram = await sf.readFloat32('model.memory.trigram.weight');
+    const trigramProj = await sf.readFloat32('model.memory.trigram_proj.weight');
+    report('ngram');
+
+    const H = cfg.hiddenSize;
+    const qd = cfg.numAttentionHeads * cfg.headDim;
+    const kd = cfg.numKeyValueHeads * cfg.headDim;
+    const inner = cfg.gdnHeads * cfg.gdnHeadDim;
+    const inter = cfg.intermediateSize;
+    const maxSources = cfg.numHiddenLayers + 2;
+
+    const gdnStatePtrs: number[] = new Array(cfg.numHiddenLayers).fill(0);
+    const decodeAttnKPtrs: number[] = new Array(cfg.numHiddenLayers).fill(0);
+    const decodeAttnVPtrs: number[] = new Array(cfg.numHiddenLayers).fill(0);
+
+    const blocks: KlmBlockWeights[] = [];
+    for (let i = 0; i < cfg.numHiddenLayers; i++) {
+      if (signal?.aborted) throw new Error('Model loading aborted');
+      const p = `model.blocks.${i}`;
+      const isAttn = i % cfg.attentionEvery === cfg.attentionEvery - 1;
+      const mixerNorm = await sf.readFloat32(`${p}.mixer_norm.weight`);
+      const ffnNorm = await sf.readFloat32(`${p}.ffn_norm.weight`);
+      const mixerNormPtr = allocAndCopy(mixerNorm);
+      const ffnNormPtr = allocAndCopy(ffnNorm);
+      const ffnGateW = await sf.readFloat32(`${p}.ffn.gate.weight`);
+      const ffnUpW = await sf.readFloat32(`${p}.ffn.up.weight`);
+      const ffnGateUpPtr = allocConcat2(ffnGateW, ffnUpW);
+      const ffnDownPtr = allocAndCopy(await sf.readFloat32(`${p}.ffn.down.weight`));
+
+      if (isAttn) {
+        const qW = await sf.readFloat32(`${p}.mixer.q_proj.weight`);
+        const kW = await sf.readFloat32(`${p}.mixer.k_proj.weight`);
+        const vW = await sf.readFloat32(`${p}.mixer.v_proj.weight`);
+        const gateW = await sf.readFloat32(`${p}.mixer.gate_proj.weight`);
+        const qkvGatePtr = allocConcatList([qW, kW, vW, gateW]);
+        blocks.push({
+          isAttention: true,
+          mixerNorm,
+          mixerNormPtr,
+          ffnNorm,
+          ffnNormPtr,
+          qkvGatePtr,
+          oPtr: allocAndCopy(await sf.readFloat32(`${p}.mixer.o_proj.weight`)),
+          qNorm: await sf.readFloat32(`${p}.mixer.q_norm.weight`),
+          kNorm: await sf.readFloat32(`${p}.mixer.k_norm.weight`),
+          valueMix: await sf.readFloat32(`${p}.mixer.value_mix`),
+          ffnGateUpPtr,
+          ffnDownPtr,
+        });
+      } else {
+        const qW = await sf.readFloat32(`${p}.mixer.q_proj.weight`);
+        const kW = await sf.readFloat32(`${p}.mixer.k_proj.weight`);
+        const vW = await sf.readFloat32(`${p}.mixer.v_proj.weight`);
+        const bW = await sf.readFloat32(`${p}.mixer.b_proj.weight`);
+        const wW = await sf.readFloat32(`${p}.mixer.w_proj.weight`);
+        const f0W = await sf.readFloat32(`${p}.mixer.f_proj.0.weight`);
+        const g0W = await sf.readFloat32(`${p}.mixer.g_proj.0.weight`);
+        const gdnInputPtr = allocConcatList([qW, kW, vW, bW, wW, f0W, g0W]);
+        const g1Bias = await sf.readFloat32(`${p}.mixer.g_proj.1.bias`);
+        const oNorm = await sf.readFloat32(`${p}.mixer.o_norm.weight`);
+        gdnStatePtrs[i] = wasm.allocBytes(cfg.gdnHeads * cfg.gdnHeadDim * cfg.gdnHeadDim * 4, 16);
+
+        blocks.push({
+          isAttention: false,
+          mixerNorm,
+          mixerNormPtr,
+          ffnNorm,
+          ffnNormPtr,
+          gdnInputPtr,
+          f1Ptr: allocAndCopy(await sf.readFloat32(`${p}.mixer.f_proj.1.weight`)),
+          g1Ptr: allocAndCopy(await sf.readFloat32(`${p}.mixer.g_proj.1.weight`)),
+          g1Bias,
+          g1BiasPtr: allocAndCopy(g1Bias),
+          qConv: await sf.readFloat32(`${p}.mixer.q_conv1d.weight`),
+          kConv: await sf.readFloat32(`${p}.mixer.k_conv1d.weight`),
+          vConv: await sf.readFloat32(`${p}.mixer.v_conv1d.weight`),
+          aLog: await sf.readFloat32(`${p}.mixer.A_log`),
+          dtBias: await sf.readFloat32(`${p}.mixer.dt_bias`),
+          oNorm,
+          oNormPtr: allocAndCopy(oNorm),
+          oPtr: allocAndCopy(await sf.readFloat32(`${p}.mixer.o_proj.weight`)),
+          ffnGateUpPtr,
+          ffnDownPtr,
+        });
+      }
+      report(`block ${i + 1}/${cfg.numHiddenLayers}`);
+    }
+
+    const maxProjOut = Math.max(
+      2 * inter,
+      qd + 2 * kd + H,
+      5 * inner + 2 * cfg.gdnHeadDim
+    );
+    const xPtr = wasm.allocBytes(Math.max(inter, H, inner) * 4, 16);
+    const yPtr = wasm.allocBytes(Math.max(cfg.vocabSize, maxProjOut) * 4, 16);
+    const xMatPtr = wasm.allocBytes(PREFILL_CHUNK * Math.max(inter, H, inner) * 4, 16);
+    const yMatBytes = Math.max(PREFILL_CHUNK * maxProjOut, LM_CHUNK * cfg.vocabSize) * 4;
+    const yMatPtr = wasm.allocBytes(yMatBytes, 16);
+
+    // Static WASM-resident single-step decode buffers
+    const srcValuesPtr = wasm.allocBytes(maxSources * H * 4, 16);
+    const srcNormedPtr = wasm.allocBytes(maxSources * H * 4, 16);
+    const resScoresPtr = wasm.allocBytes((maxSources + 1) * 4, 16);
+    const partialNormPtr = wasm.allocBytes(H * 4, 16);
+    const mixedPtr = wasm.allocBytes(H * 4, 16);
+    const normPtr = wasm.allocBytes(H * 4, 16);
+    const mixerOutPtr = wasm.allocBytes(H * 4, 16);
+    const blockSumPtr = wasm.allocBytes(H * 4, 16);
+    const qkvGateOutPtr = wasm.allocBytes((qd + 2 * kd + H) * 4, 16);
+    const vFirstPtr = wasm.allocBytes(kd * 4, 16);
+    const attnOutPtr = wasm.allocBytes(qd * 4, 16);
+    const gdnInputOutPtr = wasm.allocBytes((5 * inner + 2 * cfg.gdnHeadDim) * 4, 16);
+    const gdnQConvPtr = wasm.allocBytes(inner * 4, 16);
+    const gdnKConvPtr = wasm.allocBytes(inner * 4, 16);
+    const gdnVConvPtr = wasm.allocBytes(inner * 4, 16);
+    const gdnGPtr = wasm.allocBytes(inner * 4, 16);
+    const gdnFPtr = wasm.allocBytes(inner * 4, 16);
+    const gdnGatePtr = wasm.allocBytes(inner * 4, 16);
+    const gdnErasePtr = wasm.allocBytes(cfg.gdnHeadDim * 4, 16);
+    const gdnOPtr = wasm.allocBytes(inner * 4, 16);
+    const ffnGateUpOutPtr = wasm.allocBytes(2 * inter * 4, 16);
+    const ffnActPtr = wasm.allocBytes(inter * 4, 16);
+
+    const initialAttnCap = Math.min(cfg.maxPositionEmbeddings, 2048);
+    const attnScratchBasePtr = wasm.getHeapTop();
+    const qMatPtr = wasm.allocBytes(initialAttnCap * qd * 4, 16);
+    const kMatPtr = wasm.allocBytes(initialAttnCap * kd * 4, 16);
+    const vMatPtr = wasm.allocBytes(initialAttnCap * kd * 4, 16);
+    const attnMatPtr = wasm.allocBytes(initialAttnCap * qd * 4, 16);
+    const scoresPtr = wasm.allocBytes(initialAttnCap * 4, 16);
+    const decodeBasePtr = wasm.getHeapTop();
+
+    const { ropeCos, ropeSin } = computeYarnRopeTables(cfg);
+
+    await wasm.initThreadPool();
+    report('ready');
+
+    return {
+      wasm,
+      weights: {
+        embedTokens,
+        lmHeadPtr,
+        finalNorm,
+        finalNormPtr,
+        attnResQueries,
+        attnResQueriesPtr,
+        memory: { bigramKeys, bigram, bigramProj, trigramKeys, trigram, trigramProj },
+        blocks,
+      },
+      cfg,
+      xPtr,
+      yPtr,
+      xMatPtr,
+      yMatPtr,
+      qMatPtr,
+      kMatPtr,
+      vMatPtr,
+      attnMatPtr,
+      scoresPtr,
+      attnScratchBasePtr,
+      attnCap: initialAttnCap,
+      srcValuesPtr,
+      srcNormedPtr,
+      resScoresPtr,
+      partialNormPtr,
+      mixedPtr,
+      normPtr,
+      mixerOutPtr,
+      blockSumPtr,
+      qkvGateOutPtr,
+      vFirstPtr,
+      attnOutPtr,
+      gdnInputOutPtr,
+      gdnQConvPtr,
+      gdnKConvPtr,
+      gdnVConvPtr,
+      gdnGPtr,
+      gdnFPtr,
+      gdnGatePtr,
+      gdnErasePtr,
+      gdnOPtr,
+      ffnGateUpOutPtr,
+      ffnActPtr,
+      gdnStatePtrs,
+      decodeAttnKPtrs,
+      decodeAttnVPtrs,
+      decodeBasePtr,
+      decodeCap: 0,
+      decodeCacheRef: null,
+      decodeDocStart: 0,
+      decodeNextT: -1,
+      ropeCos,
+      ropeSin,
+      maxSources,
+      scratch: {
+        srcValues: new Float32Array(maxSources * H),
+        srcNormed: new Float32Array(maxSources * H),
+        partialNorm: new Float32Array(H),
+        resLogits: new Float32Array(maxSources + 1),
+        resWeights: new Float32Array(maxSources + 1),
+        mixed: new Float32Array(H),
+        normBuf: new Float32Array(H),
+        ngramBuf: new Float32Array(H),
+        vFirst: new Float32Array(kd),
+        hasVFirst: false,
+        qAttn: new Float32Array(qd),
+        kAttn: new Float32Array(kd),
+        vAttn: new Float32Array(kd),
+        attnOut: new Float32Array(qd),
+        attnGate: new Float32Array(H),
+        scores: new Float32Array(initialAttnCap),
+        gdnQ: new Float32Array(inner),
+        gdnK: new Float32Array(inner),
+        gdnV: new Float32Array(inner),
+        gdnQConv: new Float32Array(inner),
+        gdnKConv: new Float32Array(inner),
+        gdnVConv: new Float32Array(inner),
+        gdnB: new Float32Array(inner),
+        gdnW: new Float32Array(inner),
+        gdnF: new Float32Array(inner),
+        gdnG: new Float32Array(inner),
+        gdnGate: new Float32Array(inner),
+        gdnO: new Float32Array(inner),
+        gdnErase: new Float32Array(cfg.gdnHeadDim),
+        ffnGate: new Float32Array(inter),
+        ffnUp: new Float32Array(inter),
+        mixerOut: new Float32Array(H),
+        blockSum: new Float32Array(H),
+      },
+      prefillScratch: {
+        cap: 0,
+        docStarts: new Int32Array(0),
+        inDocPositions: new Int32Array(0),
+        allSrcValues: new Float32Array(0),
+        allSrcNormed: new Float32Array(0),
+        mixedAll: new Float32Array(0),
+        normAll: new Float32Array(0),
+        mixerOutAll: new Float32Array(0),
+        blockSumAll: new Float32Array(0),
+        vFirstAll: new Float32Array(0),
+        qAttnAll: new Float32Array(0),
+        attnGateAll: new Float32Array(0),
+        attnOutAll: new Float32Array(0),
+        gdnQAll: new Float32Array(0),
+        gdnKAll: new Float32Array(0),
+        gdnVAll: new Float32Array(0),
+        gdnBAll: new Float32Array(0),
+        gdnWAll: new Float32Array(0),
+        gdnF0All: new Float32Array(0),
+        gdnFAll: new Float32Array(0),
+        gdnG0All: new Float32Array(0),
+        gdnG1All: new Float32Array(0),
+        gdnOAll: new Float32Array(0),
+        ffnActAll: new Float32Array(0),
+        ffnDownAll: new Float32Array(0),
+        lastLogits: new Float32Array(cfg.vocabSize),
+      },
+      swarmScratch: {
+        cap: 0,
+        tPos: new Int32Array(0),
+        docStarts: new Int32Array(0),
+        inDocPos: new Int32Array(0),
+        isDocStartArr: new Uint8Array(0),
+        allSrcValues: new Float32Array(0),
+        allSrcNormed: new Float32Array(0),
+        mixedBatch: new Float32Array(0),
+        normBatch: new Float32Array(0),
+        mixerOutBatch: new Float32Array(0),
+        blockSumBatch: new Float32Array(0),
+        vFirstBatch: new Float32Array(0),
+        qkvGateBatch: new Float32Array(0),
+        attnOutBatch: new Float32Array(0),
+        gdnInputBatch: new Float32Array(0),
+        gdnF0Batch: new Float32Array(0),
+        gdnFBatch: new Float32Array(0),
+        gdnG0Batch: new Float32Array(0),
+        gdnG1Batch: new Float32Array(0),
+        gdnOBatch: new Float32Array(0),
+        ffnActBatch: new Float32Array(0),
+        ffnDownBatch: new Float32Array(0),
+      },
+    };
+  } catch (err) {
+    await wasm.destroy().catch(() => {});
+    throw err;
   }
-
-  const maxProjOut = Math.max(
-    2 * inter,
-    qd + 2 * kd + H,
-    5 * inner + 2 * cfg.gdnHeadDim
-  );
-  const xPtr = wasm.allocBytes(Math.max(inter, H, inner) * 4, 16);
-  const yPtr = wasm.allocBytes(Math.max(cfg.vocabSize, maxProjOut) * 4, 16);
-  const xMatPtr = wasm.allocBytes(PREFILL_CHUNK * Math.max(inter, H, inner) * 4, 16);
-  const yMatBytes = Math.max(PREFILL_CHUNK * maxProjOut, LM_CHUNK * cfg.vocabSize) * 4;
-  const yMatPtr = wasm.allocBytes(yMatBytes, 16);
-
-  // Static WASM-resident single-step decode buffers
-  const srcValuesPtr = wasm.allocBytes(maxSources * H * 4, 16);
-  const srcNormedPtr = wasm.allocBytes(maxSources * H * 4, 16);
-  const resScoresPtr = wasm.allocBytes((maxSources + 1) * 4, 16);
-  const partialNormPtr = wasm.allocBytes(H * 4, 16);
-  const mixedPtr = wasm.allocBytes(H * 4, 16);
-  const normPtr = wasm.allocBytes(H * 4, 16);
-  const mixerOutPtr = wasm.allocBytes(H * 4, 16);
-  const blockSumPtr = wasm.allocBytes(H * 4, 16);
-  const qkvGateOutPtr = wasm.allocBytes((qd + 2 * kd + H) * 4, 16);
-  const vFirstPtr = wasm.allocBytes(kd * 4, 16);
-  const attnOutPtr = wasm.allocBytes(qd * 4, 16);
-  const gdnInputOutPtr = wasm.allocBytes((5 * inner + 2 * cfg.gdnHeadDim) * 4, 16);
-  const gdnQConvPtr = wasm.allocBytes(inner * 4, 16);
-  const gdnKConvPtr = wasm.allocBytes(inner * 4, 16);
-  const gdnVConvPtr = wasm.allocBytes(inner * 4, 16);
-  const gdnGPtr = wasm.allocBytes(inner * 4, 16);
-  const gdnFPtr = wasm.allocBytes(inner * 4, 16);
-  const gdnGatePtr = wasm.allocBytes(inner * 4, 16);
-  const gdnErasePtr = wasm.allocBytes(cfg.gdnHeadDim * 4, 16);
-  const gdnOPtr = wasm.allocBytes(inner * 4, 16);
-  const ffnGateUpOutPtr = wasm.allocBytes(2 * inter * 4, 16);
-  const ffnActPtr = wasm.allocBytes(inter * 4, 16);
-
-  const initialAttnCap = Math.min(cfg.maxPositionEmbeddings, 2048);
-  const attnScratchBasePtr = wasm.getHeapTop();
-  const qMatPtr = wasm.allocBytes(initialAttnCap * qd * 4, 16);
-  const kMatPtr = wasm.allocBytes(initialAttnCap * kd * 4, 16);
-  const vMatPtr = wasm.allocBytes(initialAttnCap * kd * 4, 16);
-  const attnMatPtr = wasm.allocBytes(initialAttnCap * qd * 4, 16);
-  const scoresPtr = wasm.allocBytes(initialAttnCap * 4, 16);
-  const decodeBasePtr = wasm.getHeapTop();
-
-  const { ropeCos, ropeSin } = computeYarnRopeTables(cfg);
-
-  report('ready');
-
-  return {
-    wasm,
-    weights: {
-      embedTokens,
-      lmHeadPtr,
-      finalNorm,
-      finalNormPtr,
-      attnResQueries,
-      attnResQueriesPtr,
-      memory: { bigramKeys, bigram, bigramProj, trigramKeys, trigram, trigramProj },
-      blocks,
-    },
-    cfg,
-    xPtr,
-    yPtr,
-    xMatPtr,
-    yMatPtr,
-    qMatPtr,
-    kMatPtr,
-    vMatPtr,
-    attnMatPtr,
-    scoresPtr,
-    attnScratchBasePtr,
-    attnCap: initialAttnCap,
-    srcValuesPtr,
-    srcNormedPtr,
-    resScoresPtr,
-    partialNormPtr,
-    mixedPtr,
-    normPtr,
-    mixerOutPtr,
-    blockSumPtr,
-    qkvGateOutPtr,
-    vFirstPtr,
-    attnOutPtr,
-    gdnInputOutPtr,
-    gdnQConvPtr,
-    gdnKConvPtr,
-    gdnVConvPtr,
-    gdnGPtr,
-    gdnFPtr,
-    gdnGatePtr,
-    gdnErasePtr,
-    gdnOPtr,
-    ffnGateUpOutPtr,
-    ffnActPtr,
-    gdnStatePtrs,
-    decodeAttnKPtrs,
-    decodeAttnVPtrs,
-    decodeBasePtr,
-    decodeCap: 0,
-    decodeCacheRef: null,
-    decodeDocStart: 0,
-    decodeNextT: -1,
-    ropeCos,
-    ropeSin,
-    maxSources,
-    scratch: {
-      srcValues: new Float32Array(maxSources * H),
-      srcNormed: new Float32Array(maxSources * H),
-      partialNorm: new Float32Array(H),
-      resLogits: new Float32Array(maxSources + 1),
-      resWeights: new Float32Array(maxSources + 1),
-      mixed: new Float32Array(H),
-      normBuf: new Float32Array(H),
-      ngramBuf: new Float32Array(H),
-      vFirst: new Float32Array(kd),
-      hasVFirst: false,
-      qAttn: new Float32Array(qd),
-      kAttn: new Float32Array(kd),
-      vAttn: new Float32Array(kd),
-      attnOut: new Float32Array(qd),
-      attnGate: new Float32Array(H),
-      scores: new Float32Array(initialAttnCap),
-      gdnQ: new Float32Array(inner),
-      gdnK: new Float32Array(inner),
-      gdnV: new Float32Array(inner),
-      gdnQConv: new Float32Array(inner),
-      gdnKConv: new Float32Array(inner),
-      gdnVConv: new Float32Array(inner),
-      gdnB: new Float32Array(inner),
-      gdnW: new Float32Array(inner),
-      gdnF: new Float32Array(inner),
-      gdnG: new Float32Array(inner),
-      gdnGate: new Float32Array(inner),
-      gdnO: new Float32Array(inner),
-      gdnErase: new Float32Array(cfg.gdnHeadDim),
-      ffnGate: new Float32Array(inter),
-      ffnUp: new Float32Array(inter),
-      mixerOut: new Float32Array(H),
-      blockSum: new Float32Array(H),
-    },
-  };
 }
 
 function computeKlmNgram(
@@ -1259,6 +1369,85 @@ function forwardKlmStepCachedGreedy(
   return ctx.wasm.argmax(ctx.yPtr, ctx.cfg.vocabSize);
 }
 
+function ensureKlmPrefillJsScratch(ctx: KlmCpuContext, nTokens: number) {
+  const ps = ctx.prefillScratch;
+  if (nTokens <= ps.cap) return ps;
+  const { cfg, maxSources } = ctx;
+  const H = cfg.hiddenSize;
+  const hd = cfg.headDim;
+  const qd = cfg.numAttentionHeads * hd;
+  const kd = cfg.numKeyValueHeads * hd;
+  const gdnHeadDim = cfg.gdnHeadDim;
+  const inner = cfg.gdnHeads * gdnHeadDim;
+  const inter = cfg.intermediateSize;
+  const nextCap = Math.min(cfg.maxPositionEmbeddings, Math.max(nTokens, ps.cap * 2, 128));
+  ps.cap = nextCap;
+  ps.docStarts = new Int32Array(nextCap);
+  ps.inDocPositions = new Int32Array(nextCap);
+  ps.allSrcValues = new Float32Array(maxSources * nextCap * H);
+  ps.allSrcNormed = new Float32Array(maxSources * nextCap * H);
+  ps.mixedAll = new Float32Array(nextCap * H);
+  ps.normAll = new Float32Array(nextCap * H);
+  ps.mixerOutAll = new Float32Array(nextCap * H);
+  ps.blockSumAll = new Float32Array(nextCap * H);
+  ps.vFirstAll = new Float32Array(nextCap * kd);
+  ps.qAttnAll = new Float32Array(nextCap * qd);
+  ps.attnGateAll = new Float32Array(nextCap * H);
+  ps.attnOutAll = new Float32Array(nextCap * qd);
+  ps.gdnQAll = new Float32Array(nextCap * inner);
+  ps.gdnKAll = new Float32Array(nextCap * inner);
+  ps.gdnVAll = new Float32Array(nextCap * inner);
+  ps.gdnBAll = new Float32Array(nextCap * inner);
+  ps.gdnWAll = new Float32Array(nextCap * inner);
+  ps.gdnF0All = new Float32Array(nextCap * gdnHeadDim);
+  ps.gdnFAll = new Float32Array(nextCap * inner);
+  ps.gdnG0All = new Float32Array(nextCap * gdnHeadDim);
+  ps.gdnG1All = new Float32Array(nextCap * inner);
+  ps.gdnOAll = new Float32Array(nextCap * inner);
+  ps.ffnActAll = new Float32Array(nextCap * inter);
+  ps.ffnDownAll = new Float32Array(nextCap * H);
+  return ps;
+}
+
+function ensureKlmSwarmJsScratch(ctx: KlmCpuContext, B: number) {
+  const ss = ctx.swarmScratch;
+  if (B <= ss.cap) return ss;
+  const { cfg, maxSources } = ctx;
+  const H = cfg.hiddenSize;
+  const hd = cfg.headDim;
+  const qd = cfg.numAttentionHeads * hd;
+  const kd = cfg.numKeyValueHeads * hd;
+  const gdnHeadDim = cfg.gdnHeadDim;
+  const inner = cfg.gdnHeads * gdnHeadDim;
+  const inter = cfg.intermediateSize;
+  const qkvTotalRows = qd + 2 * kd + H;
+  const gdnTotalRows = 5 * inner + 2 * gdnHeadDim;
+  const nextCap = Math.max(B, ss.cap * 2, 8);
+  ss.cap = nextCap;
+  ss.tPos = new Int32Array(nextCap);
+  ss.docStarts = new Int32Array(nextCap);
+  ss.inDocPos = new Int32Array(nextCap);
+  ss.isDocStartArr = new Uint8Array(nextCap);
+  ss.allSrcValues = new Float32Array(maxSources * nextCap * H);
+  ss.allSrcNormed = new Float32Array(maxSources * nextCap * H);
+  ss.mixedBatch = new Float32Array(nextCap * H);
+  ss.normBatch = new Float32Array(nextCap * H);
+  ss.mixerOutBatch = new Float32Array(nextCap * H);
+  ss.blockSumBatch = new Float32Array(nextCap * H);
+  ss.vFirstBatch = new Float32Array(nextCap * kd);
+  ss.qkvGateBatch = new Float32Array(nextCap * qkvTotalRows);
+  ss.attnOutBatch = new Float32Array(nextCap * qd);
+  ss.gdnInputBatch = new Float32Array(nextCap * gdnTotalRows);
+  ss.gdnF0Batch = new Float32Array(nextCap * gdnHeadDim);
+  ss.gdnFBatch = new Float32Array(nextCap * inner);
+  ss.gdnG0Batch = new Float32Array(nextCap * gdnHeadDim);
+  ss.gdnG1Batch = new Float32Array(nextCap * inner);
+  ss.gdnOBatch = new Float32Array(nextCap * inner);
+  ss.ffnActBatch = new Float32Array(nextCap * inter);
+  ss.ffnDownBatch = new Float32Array(nextCap * H);
+  return ss;
+}
+
 /**
  * Batched prefill forward pass for KLM-1.6 using L2-tiled WASM GEMM for linear
  * projections and exact per-token AttnRes + GDN-2 + GQA updates.
@@ -1282,8 +1471,34 @@ export function forwardKlmPrefillBatch(
   const attnScale = 1.0 / Math.sqrt(hd);
   ensureKlmCpuPrefillScratch(ctx, nTokens);
 
-  const docStarts = new Int32Array(nTokens);
-  const inDocPositions = new Int32Array(nTokens);
+  const ps = ensureKlmPrefillJsScratch(ctx, nTokens);
+  const {
+    docStarts,
+    inDocPositions,
+    allSrcValues,
+    allSrcNormed,
+    mixedAll,
+    normAll,
+    mixerOutAll,
+    blockSumAll,
+    vFirstAll,
+    qAttnAll,
+    attnGateAll,
+    attnOutAll,
+    gdnQAll,
+    gdnKAll,
+    gdnVAll,
+    gdnBAll,
+    gdnWAll,
+    gdnF0All,
+    gdnFAll,
+    gdnG0All,
+    gdnG1All,
+    gdnOAll,
+    ffnActAll,
+    ffnDownAll,
+  } = ps;
+
   let curDocStart = 0;
   for (let t = 0; t < nTokens; t++) {
     if (t === 0 || (cfg.eosResetsContext && ids[t - 1] === cfg.eosTokenId)) {
@@ -1293,10 +1508,6 @@ export function forwardKlmPrefillBatch(
     inDocPositions[t] = t - curDocStart;
   }
   cache.docStart = curDocStart;
-
-  const maxSrc = ctx.maxSources;
-  const allSrcValues = new Float32Array(maxSrc * nTokens * H);
-  const allSrcNormed = new Float32Array(maxSrc * nTokens * H);
 
   // Slot 0: embeddings
   for (let t = 0; t < nTokens; t++) {
@@ -1322,30 +1533,7 @@ export function forwardKlmPrefillBatch(
     rmsnormUnweighted(allSrcValues, s1Base + t * H, allSrcNormed, s1Base + t * H, H, cfg.rmsNormEps);
   }
 
-  const mixedAll = new Float32Array(nTokens * H);
-  const normAll = new Float32Array(nTokens * H);
-  const mixerOutAll = new Float32Array(nTokens * H);
-  const blockSumAll = new Float32Array(nTokens * H);
-
-  const vFirstAll = new Float32Array(nTokens * kd);
   let hasVFirst = false;
-  const qAttnAll = new Float32Array(nTokens * qd);
-  const attnGateAll = new Float32Array(nTokens * H);
-  const attnOutAll = new Float32Array(nTokens * qd);
-
-  const gdnQAll = new Float32Array(nTokens * inner);
-  const gdnKAll = new Float32Array(nTokens * inner);
-  const gdnVAll = new Float32Array(nTokens * inner);
-  const gdnBAll = new Float32Array(nTokens * inner);
-  const gdnWAll = new Float32Array(nTokens * inner);
-  const gdnF0All = new Float32Array(nTokens * gdnHeadDim);
-  const gdnFAll = new Float32Array(nTokens * inner);
-  const gdnG0All = new Float32Array(nTokens * gdnHeadDim);
-  const gdnG1All = new Float32Array(nTokens * inner);
-  const gdnOAll = new Float32Array(nTokens * inner);
-
-  const ffnActAll = new Float32Array(nTokens * inter);
-  const ffnDownAll = new Float32Array(nTokens * H);
 
   const runChunkGemm = (
     wPtr: number,
@@ -1494,7 +1682,7 @@ export function forwardKlmPrefillBatch(
         );
       }
 
-      f32.set(qAttnAll, ctx.qMatPtr >>> 2);
+      f32.set(qAttnAll.subarray(0, nTokens * qd), ctx.qMatPtr >>> 2);
       f32.set(kCache.subarray(0, nTokens * kd), ctx.kMatPtr >>> 2);
       f32.set(vCache.subarray(0, nTokens * kd), ctx.vMatPtr >>> 2);
       const kStrideBytes = kd * 4;
@@ -1651,7 +1839,7 @@ export function forwardKlmPrefillBatch(
     for (let i = 0; i < nTokens * H; i++) {
       blockSumAll[i] = mixerOutAll[i] + ffnDownAll[i];
     }
-    allSrcValues.set(blockSumAll, slotBase);
+    allSrcValues.set(blockSumAll.subarray(0, nTokens * H), slotBase);
     for (let t = 0; t < nTokens; t++) {
       rmsnormUnweighted(
         allSrcValues,
@@ -1724,7 +1912,8 @@ export async function forwardKlmPrefillBatchAsync(
   cache: KlmCpuCache,
   ids: ArrayLike<number>,
   nTokens: number,
-  shouldAbort: () => boolean
+  shouldAbort: () => boolean,
+  reuseLogitsOut?: Float32Array
 ): Promise<{ lastLogits: Float32Array; aborted: boolean }> {
   const { cfg, weights, scratch, wasm } = ctx;
   const H = cfg.hiddenSize;
@@ -1738,8 +1927,34 @@ export async function forwardKlmPrefillBatchAsync(
   const attnScale = 1.0 / Math.sqrt(hd);
   ensureKlmCpuPrefillScratch(ctx, nTokens);
 
-  const docStarts = new Int32Array(nTokens);
-  const inDocPositions = new Int32Array(nTokens);
+  const ps = ensureKlmPrefillJsScratch(ctx, nTokens);
+  const {
+    docStarts,
+    inDocPositions,
+    allSrcValues,
+    allSrcNormed,
+    mixedAll,
+    normAll,
+    mixerOutAll,
+    blockSumAll,
+    vFirstAll,
+    qAttnAll,
+    attnGateAll,
+    attnOutAll,
+    gdnQAll,
+    gdnKAll,
+    gdnVAll,
+    gdnBAll,
+    gdnWAll,
+    gdnF0All,
+    gdnFAll,
+    gdnG0All,
+    gdnG1All,
+    gdnOAll,
+    ffnActAll,
+    ffnDownAll,
+  } = ps;
+
   let curDocStart = 0;
   for (let t = 0; t < nTokens; t++) {
     if (t === 0 || (cfg.eosResetsContext && ids[t - 1] === cfg.eosTokenId)) {
@@ -1749,10 +1964,6 @@ export async function forwardKlmPrefillBatchAsync(
     inDocPositions[t] = t - curDocStart;
   }
   cache.docStart = curDocStart;
-
-  const maxSrc = ctx.maxSources;
-  const allSrcValues = new Float32Array(maxSrc * nTokens * H);
-  const allSrcNormed = new Float32Array(maxSrc * nTokens * H);
 
   for (let t = 0; t < nTokens; t++) {
     const tid = ids[t];
@@ -1776,30 +1987,7 @@ export async function forwardKlmPrefillBatchAsync(
     rmsnormUnweighted(allSrcValues, s1Base + t * H, allSrcNormed, s1Base + t * H, H, cfg.rmsNormEps);
   }
 
-  const mixedAll = new Float32Array(nTokens * H);
-  const normAll = new Float32Array(nTokens * H);
-  const mixerOutAll = new Float32Array(nTokens * H);
-  const blockSumAll = new Float32Array(nTokens * H);
-
-  const vFirstAll = new Float32Array(nTokens * kd);
   let hasVFirst = false;
-  const qAttnAll = new Float32Array(nTokens * qd);
-  const attnGateAll = new Float32Array(nTokens * H);
-  const attnOutAll = new Float32Array(nTokens * qd);
-
-  const gdnQAll = new Float32Array(nTokens * inner);
-  const gdnKAll = new Float32Array(nTokens * inner);
-  const gdnVAll = new Float32Array(nTokens * inner);
-  const gdnBAll = new Float32Array(nTokens * inner);
-  const gdnWAll = new Float32Array(nTokens * inner);
-  const gdnF0All = new Float32Array(nTokens * gdnHeadDim);
-  const gdnFAll = new Float32Array(nTokens * inner);
-  const gdnG0All = new Float32Array(nTokens * gdnHeadDim);
-  const gdnG1All = new Float32Array(nTokens * inner);
-  const gdnOAll = new Float32Array(nTokens * inner);
-
-  const ffnActAll = new Float32Array(nTokens * inter);
-  const ffnDownAll = new Float32Array(nTokens * H);
 
   const runChunkGemm = (
     wPtr: number,
@@ -1951,7 +2139,7 @@ export async function forwardKlmPrefillBatchAsync(
         );
       }
 
-      f32.set(qAttnAll, ctx.qMatPtr >>> 2);
+      f32.set(qAttnAll.subarray(0, nTokens * qd), ctx.qMatPtr >>> 2);
       f32.set(kCache.subarray(0, nTokens * kd), ctx.kMatPtr >>> 2);
       f32.set(vCache.subarray(0, nTokens * kd), ctx.vMatPtr >>> 2);
       const kStrideBytes = kd * 4;
@@ -2107,7 +2295,7 @@ export async function forwardKlmPrefillBatchAsync(
     for (let i = 0; i < nTokens * H; i++) {
       blockSumAll[i] = mixerOutAll[i] + ffnDownAll[i];
     }
-    allSrcValues.set(blockSumAll, slotBase);
+    allSrcValues.set(blockSumAll.subarray(0, nTokens * H), slotBase);
     for (let t = 0; t < nTokens; t++) {
       rmsnormUnweighted(
         allSrcValues,
@@ -2136,7 +2324,7 @@ export async function forwardKlmPrefillBatchAsync(
   f32.set(scratch.normBuf, ctx.normPtr >>> 2);
   wasm.gemv(weights.lmHeadPtr, ctx.normPtr, ctx.yPtr, cfg.vocabSize, H);
   const yBase = ctx.yPtr >>> 2;
-  const lastLogits = new Float32Array(cfg.vocabSize);
+  const lastLogits = reuseLogitsOut ?? new Float32Array(cfg.vocabSize);
   lastLogits.set(f32.subarray(yBase, yBase + cfg.vocabSize));
   return { lastLogits, aborted: false };
 }
@@ -2164,6 +2352,10 @@ export class KlmCpuEngine implements InferenceEngine {
   }
 
   public async load(onProgress: (p: LoadProgress) => void, signal?: AbortSignal): Promise<void> {
+    if (this.ctx) {
+      await this.ctx.wasm.destroy();
+      this.ctx = null;
+    }
     this.status = { ...this.status, modelId: this.manifest.id, state: 'loading', error: undefined };
     try {
       if (signal?.aborted) throw new Error('Model loading aborted');
@@ -2202,6 +2394,9 @@ export class KlmCpuEngine implements InferenceEngine {
         message: `${this.manifest.displayName} WASM/CPU runtime ready`,
       });
     } catch (err) {
+      if (this.ctx) {
+        await this.ctx.wasm.destroy().catch(() => {});
+      }
       this.ctx = null;
       this.tokenizer = null;
       const msg = err instanceof Error ? err.message : String(err);
@@ -2260,7 +2455,8 @@ export class KlmCpuEngine implements InferenceEngine {
           cache,
           ids,
           req.promptIds.length,
-          () => this.aborted
+          () => this.aborted,
+          onPrefillLogits ? undefined : this.ctx.prefillScratch.lastLogits
         );
         if (prefillRes.aborted || this.aborted) {
           finishReason = 'abort';
@@ -2494,6 +2690,8 @@ export class KlmCpuEngine implements InferenceEngine {
         done: boolean;
         promptTokens: number;
         cache: KlmCpuCache;
+        fastGreedy: boolean;
+        greedyNextId: number;
         lastLogits: Float32Array;
         randomFn: () => number;
       }
@@ -2507,10 +2705,12 @@ export class KlmCpuEngine implements InferenceEngine {
           baseCache,
           grp.promptIds,
           grp.promptIds.length,
-          () => this.aborted
+          () => this.aborted,
+          this.ctx.prefillScratch.lastLogits
         );
         if (prefill.aborted || this.aborted) break;
 
+        let groupGreedyNextId = -1;
         for (let k = 0; k < grp.indices.length; k++) {
           const specIdx = grp.indices[k];
           const spec = req.candidates[specIdx];
@@ -2523,6 +2723,26 @@ export class KlmCpuEngine implements InferenceEngine {
             k === grp.indices.length - 1
               ? baseCache
               : cloneKlmCpuCache(baseCache, cfg, grp.maxTotal);
+          const hasRepPenalty = (spec.repetitionPenalty ?? 1.0) > 1.0;
+          const isGreedy =
+            spec.doSample === false ||
+            spec.temperature <= 0 ||
+            !Number.isFinite(spec.temperature);
+          const fastGreedy = isGreedy && !hasRepPenalty;
+
+          if (fastGreedy && groupGreedyNextId < 0) {
+            const yBase = this.ctx.yPtr >>> 2;
+            const f32 = this.ctx.wasm.f32View();
+            f32.set(prefill.lastLogits, yBase);
+            if (defaultSuppress && defaultSuppress.length > 0) {
+              applySuppressedTokensInPlace(
+                f32.subarray(yBase, yBase + cfg.vocabSize),
+                defaultSuppress
+              );
+            }
+            groupGreedyNextId = this.ctx.wasm.argmax(this.ctx.yPtr, cfg.vocabSize);
+          }
+
           slots[specIdx] = {
             id: spec.id,
             specIdx,
@@ -2538,7 +2758,9 @@ export class KlmCpuEngine implements InferenceEngine {
             done: maxNew === 0,
             promptTokens: spec.promptIds.length,
             cache,
-            lastLogits: new Float32Array(prefill.lastLogits),
+            fastGreedy,
+            greedyNextId: fastGreedy ? groupGreedyNextId : -1,
+            lastLogits: fastGreedy ? new Float32Array(0) : new Float32Array(prefill.lastLogits),
             randomFn:
               spec.seed != null && Number.isFinite(spec.seed)
                 ? createSeededRandom(spec.seed)
@@ -2550,27 +2772,32 @@ export class KlmCpuEngine implements InferenceEngine {
       const decodeStart = performance.now();
       let lastYieldMs = decodeStart;
       let totalTokens = 0;
+      const decodeSlots: KlmSwarmSlot[] = [];
+      const greedyMask = new Uint8Array(req.candidates.length);
+      const greedyOut = new Int32Array(req.candidates.length);
 
       for (let step = 0; !this.aborted; step++) {
         let activeCount = 0;
-        const decodeSlots: KlmSwarmSlot[] = [];
+        decodeSlots.length = 0;
         for (const slot of slots) {
           if (!slot || slot.done) continue;
           activeCount++;
           const spec = req.candidates[slot.specIdx];
-          const nextId = sampleFromLogits(
-            slot.lastLogits,
-            {
-              doSample: spec.doSample,
-              temperature: spec.temperature,
-              topP: spec.topP,
-              topK: spec.topK,
-              repetitionPenalty: spec.repetitionPenalty,
-              recentTokenIds: slot.ids,
-              suppressTokenIds: defaultSuppress,
-            },
-            slot.randomFn
-          );
+          const nextId = slot.fastGreedy
+            ? slot.greedyNextId
+            : sampleFromLogits(
+                slot.lastLogits,
+                {
+                  doSample: spec.doSample,
+                  temperature: spec.temperature,
+                  topP: spec.topP,
+                  topK: spec.topK,
+                  repetitionPenalty: spec.repetitionPenalty,
+                  recentTokenIds: slot.ids,
+                  suppressTokenIds: defaultSuppress,
+                },
+                slot.randomFn
+              );
 
           slot.generatedIds.push(nextId);
           slot.ids.push(nextId);
@@ -2625,16 +2852,45 @@ export class KlmCpuEngine implements InferenceEngine {
 
         if (decodeSlots.length === 1) {
           const onlySlot = decodeSlots[0];
-          onlySlot.lastLogits = forwardKlmStepCached(
-            this.ctx,
-            onlySlot.cache,
-            onlySlot.ids,
-            onlySlot.ids.length - 1,
-            true,
-            true
-          );
+          if (onlySlot.fastGreedy) {
+            onlySlot.greedyNextId = forwardKlmStepCachedGreedy(
+              this.ctx,
+              onlySlot.cache,
+              onlySlot.ids,
+              onlySlot.ids.length - 1,
+              defaultSuppress
+            );
+          } else {
+            onlySlot.lastLogits = forwardKlmStepCached(
+              this.ctx,
+              onlySlot.cache,
+              onlySlot.ids,
+              onlySlot.ids.length - 1,
+              true,
+              false
+            );
+          }
         } else if (decodeSlots.length > 1) {
-          forwardSwarmStepBatchKlm(this.ctx, decodeSlots);
+          let anyGreedy = false;
+          for (let i = 0; i < decodeSlots.length; i++) {
+            const g = decodeSlots[i].fastGreedy ? 1 : 0;
+            greedyMask[i] = g;
+            if (g) anyGreedy = true;
+          }
+          forwardSwarmStepBatchKlm(
+            this.ctx,
+            decodeSlots,
+            anyGreedy
+              ? { greedyMask, greedyOut, suppressTokenIds: defaultSuppress }
+              : undefined
+          );
+          if (anyGreedy) {
+            for (let i = 0; i < decodeSlots.length; i++) {
+              if (greedyMask[i]) {
+                decodeSlots[i].greedyNextId = greedyOut[i];
+              }
+            }
+          }
         }
 
         const now = performance.now();
@@ -2733,7 +2989,8 @@ export class KlmCpuEngine implements InferenceEngine {
       cache,
       clampedIds,
       clampedIds.length,
-      () => this.aborted
+      () => this.aborted,
+      this.ctx.prefillScratch.lastLogits
     );
     if (prefillRes.aborted || prefillRes.lastLogits.length === 0) {
       return req.optionTokenIds.map(() => 1 / req.optionTokenIds.length);
@@ -2754,8 +3011,12 @@ export class KlmCpuEngine implements InferenceEngine {
 
   public async unload(): Promise<void> {
     this.aborted = false;
+    const prev = this.ctx;
     this.ctx = null;
     this.tokenizer = null;
+    if (prev) {
+      await prev.wasm.destroy();
+    }
     this.status = {
       state: 'uninitialized',
       modelId: this.manifest.id,
@@ -2777,9 +3038,16 @@ export interface KlmSwarmBatchSlot {
   lastLogits: Float32Array;
 }
 
+export interface KlmSwarmStepOptions {
+  greedyMask?: Uint8Array;
+  greedyOut?: Int32Array;
+  suppressTokenIds?: number[];
+}
+
 export function forwardSwarmStepBatchKlm(
   ctx: KlmCpuContext,
-  slots: KlmSwarmBatchSlot[]
+  slots: KlmSwarmBatchSlot[],
+  options?: KlmSwarmStepOptions
 ): void {
   const { cfg, weights, scratch, wasm } = ctx;
   const B = slots.length;
@@ -2796,10 +3064,30 @@ export function forwardSwarmStepBatchKlm(
   ctx.decodeCacheRef = null;
   ctx.decodeNextT = -1;
 
-  const tPos = new Int32Array(B);
-  const docStarts = new Int32Array(B);
-  const inDocPos = new Int32Array(B);
-  const isDocStartArr = new Uint8Array(B);
+  const ss = ensureKlmSwarmJsScratch(ctx, B);
+  const {
+    tPos,
+    docStarts,
+    inDocPos,
+    isDocStartArr,
+    allSrcValues,
+    allSrcNormed,
+    mixedBatch,
+    normBatch,
+    mixerOutBatch,
+    blockSumBatch,
+    vFirstBatch,
+    qkvGateBatch,
+    attnOutBatch,
+    gdnInputBatch,
+    gdnF0Batch,
+    gdnFBatch,
+    gdnG0Batch,
+    gdnG1Batch,
+    gdnOBatch,
+    ffnActBatch,
+    ffnDownBatch,
+  } = ss;
   let maxWinLen = 1;
 
   for (let b = 0; b < B; b++) {
@@ -2823,10 +3111,6 @@ export function forwardSwarmStepBatchKlm(
 
   ensureKlmCpuPrefillScratch(ctx, maxWinLen);
 
-  const maxSrc = ctx.maxSources;
-  const allSrcValues = new Float32Array(maxSrc * B * H);
-  const allSrcNormed = new Float32Array(maxSrc * B * H);
-
   for (let b = 0; b < B; b++) {
     const slot = slots[b];
     const t = tPos[b];
@@ -2846,27 +3130,9 @@ export function forwardSwarmStepBatchKlm(
     rmsnormUnweighted(allSrcValues, s1Off, allSrcNormed, s1Off, H, cfg.rmsNormEps);
   }
 
-  const mixedBatch = new Float32Array(B * H);
-  const normBatch = new Float32Array(B * H);
-  const mixerOutBatch = new Float32Array(B * H);
-  const blockSumBatch = new Float32Array(B * H);
-  const vFirstBatch = new Float32Array(B * kd);
   let hasVFirst = false;
-
   const qkvTotalRows = qd + 2 * kd + H;
   const gdnTotalRows = 5 * inner + 2 * gdnHeadDim;
-  const qkvGateBatch = new Float32Array(B * qkvTotalRows);
-  const attnOutBatch = new Float32Array(B * qd);
-
-  const gdnInputBatch = new Float32Array(B * gdnTotalRows);
-  const gdnF0Batch = new Float32Array(B * gdnHeadDim);
-  const gdnFBatch = new Float32Array(B * inner);
-  const gdnG0Batch = new Float32Array(B * gdnHeadDim);
-  const gdnG1Batch = new Float32Array(B * inner);
-  const gdnOBatch = new Float32Array(B * inner);
-
-  const ffnActBatch = new Float32Array(B * inter);
-  const ffnDownBatch = new Float32Array(B * H);
 
   const runChunkGemmB = (
     wPtr: number,
@@ -3154,7 +3420,7 @@ export function forwardSwarmStepBatchKlm(
     for (let i = 0; i < B * H; i++) {
       blockSumBatch[i] = mixerOutBatch[i] + ffnDownBatch[i];
     }
-    allSrcValues.set(blockSumBatch, slotBase);
+    allSrcValues.set(blockSumBatch.subarray(0, B * H), slotBase);
     for (let b = 0; b < B; b++) {
       rmsnormUnweighted(
         allSrcValues,
@@ -3174,6 +3440,9 @@ export function forwardSwarmStepBatchKlm(
     rmsnormWeighted(mixedBatch, b * H, weights.finalNorm, normBatch, b * H, H, cfg.rmsNormEps);
   }
 
+  const gMask = options?.greedyMask;
+  const gOut = options?.greedyOut;
+  const suppressIds = options?.suppressTokenIds;
   for (let off = 0; off < B; off += LM_CHUNK) {
     const cnt = Math.min(LM_CHUNK, B - off);
     const lv = wasmGemmChunk(
@@ -3185,7 +3454,18 @@ export function forwardSwarmStepBatchKlm(
       cnt
     );
     for (let b = 0; b < cnt; b++) {
-      slots[off + b].lastLogits.set(lv.subarray(b * cfg.vocabSize, (b + 1) * cfg.vocabSize));
+      const slotIdx = off + b;
+      if (gMask && gOut && gMask[slotIdx]) {
+        if (suppressIds && suppressIds.length > 0) {
+          applySuppressedTokensInPlace(
+            lv.subarray(b * cfg.vocabSize, (b + 1) * cfg.vocabSize),
+            suppressIds
+          );
+        }
+        gOut[slotIdx] = wasm.argmax(ctx.yMatPtr + b * cfg.vocabSize * 4, cfg.vocabSize);
+      } else {
+        slots[slotIdx].lastLogits.set(lv.subarray(b * cfg.vocabSize, (b + 1) * cfg.vocabSize));
+      }
     }
   }
 }

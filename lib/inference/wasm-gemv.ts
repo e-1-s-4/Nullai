@@ -2,12 +2,14 @@
  * Self-contained WebAssembly F32 compute kernel for the CPU/WASM fallback engine.
  * Emits a verified WebAssembly SIMD (f32x4) binary when supported by the runtime
  * (Node 20+, Chrome 91+, Edge 91+, Firefox 89+, Safari 16.4+) with automatic scalar
- * WebAssembly 1.0 fallback.
+ * WebAssembly 1.0 fallback. Supports optional SharedArrayBuffer + Atomics shared memory
+ * for parallel row-wise GEMV/GEMM execution across worker threads.
  *
  * Exports:
- *   - memory (shared=false, initial=1 page, max=32768 pages = 2 GiB)
+ *   - memory (shared=true when crossOriginIsolated/Node worker_threads supported, else false; max=32768 pages = 2 GiB)
  *   - gemv_f32(wPtr, xPtr, yPtr, rows, cols)
  *   - gemm_f32(wPtr, xMatPtr, yMatPtr, rows, cols, nTokens)
+ *   - gemm_strided_f32(wPtr, xMatPtr, yMatPtr, rows, cols, nTokens, yStrideBytes)
  *   - argmax_f32(xPtr, len) -> i32
  *   - attn_qk_f32(qPtr, kBasePtr, kStrideBytes, scoresPtr, winLen, headDim, scale) -> f32
  *   - attn_v_acc_f32(weightsPtr, vBasePtr, vStrideBytes, outPtr, winLen, headDim)
@@ -20,6 +22,12 @@
  *   - gdn_recurrence_f32(qPtr, kPtr, vPtr, gPtr, bPtr, wPtr, statePtr, erasePtr, outPtr, heads, headDim, isDocStart)
  *   - attn_res_mix_f32(srcValPtr, srcNormPtr, qPtr, partialPtr, partialNormPtr, outPtr, scoresPtr, nSrc, H, strideBytes, hasPartial, eps)
  */
+
+import {
+  canAtomicsWaitOnCurrentThread,
+  createGemvThreadPool,
+  type GemvThreadPool,
+} from './gemv-pool';
 
 function uleb(n: number): number[] {
   const out: number[] = [];
@@ -361,61 +369,80 @@ function encodeSimdGemvBody(): number[] {
   ];
 }
 
-function encodeSimdGemmBody(): number[] {
-  // gemm_f32(wPtr=0, xMatPtr=1, yMatPtr=2, rows=3, cols=4, nTokens=5)
-  // Computes Y[t, r] = sum_c W[r, c] * X[t, c]
-  // Tiled in L2 blocks of 64 tokens; inner loop processes 2 rows x 4 tokens per load.
-  // i32 locals:
-  //   6=colsBytes, 7=rowsBytes, 8=limit4, 9=tTile, 10=tEnd, 11=r, 12=wRow0,
-  //   13=t, 14=x0, 15=x1, 16=x2, 17=x3, 18=cBytes, 19=yBase, 20=rBytes, 21=wRow1, 22=rows2
-  // f32 locals: 23=s00, 24=s01, 25=s02, 26=s03, 27=s10, 28=s11, 29=s12, 30=s13, 31=wf0, 32=wf1, 33=xf
-  // v128 locals: 34=a00, 35=a01, 36=a02, 37=a03, 38=a10, 39=a11, 40=a12, 41=a13, 42=wv0, 43=wv1, 44=xv
+function encodeSimdGemmStridedBody(): number[] {
+  // gemm_strided_f32(wPtr=0, xMatPtr=1, yMatPtr=2, rows=3, cols=4, nTokens=5, yStrideBytes=6)
+  // Computes Y[t, r] = sum_c W[r, c] * X[t, c], advancing yMatPtr by yStrideBytes per token.
+  const P_WPTR = 0;
+  const P_XMAT = 1;
+  const P_YMAT = 2;
+  const P_ROWS = 3;
+  const P_COLS = 4;
+  const P_NTOK = 5;
+  const P_YSTRIDE = 6;
+
+  // i32 locals 7..22
+  const L_COLS_B = 7;
+  const L_LIMIT4 = 8;
+  const L_TTILE = 9;
+  const L_TEND = 10;
+  const L_R = 11;
+  const L_WROW0 = 12;
+  const L_T = 13;
+  const L_X0 = 14;
+  const L_X1 = 15;
+  const L_X2 = 16;
+  const L_X3 = 17;
+  const L_CBYTES = 18;
+  const L_YBASE = 19;
+  const L_RBYTES = 20;
+  const L_WROW1 = 21;
+  const L_ROWS2 = 22;
+
   return [
     3,
-    17, 0x7f, // locals 6..22 -> i32
+    16, 0x7f, // locals 7..22 -> i32
     11, 0x7d, // locals 23..33 -> f32
     11, 0x7b, // locals 34..44 -> v128
 
-    // colsBytes = cols << 2; rowsBytes = rows << 2; limit4 = (cols & ~3) << 2; rows2 = rows & ~1
-    0x20, 4, 0x41, 2, 0x74, 0x21, 6,
-    0x20, 3, 0x41, 2, 0x74, 0x21, 7,
-    0x20, 4, 0x41, 0x7c, 0x71, 0x41, 2, 0x74, 0x21, 8,
-    0x20, 3, 0x41, 0x7e, 0x71, 0x21, 22,
-    0x41, 0, 0x21, 9, // tTile = 0
+    // colsBytes = cols << 2; limit4 = (cols & ~3) << 2; rows2 = rows & ~1; tTile = 0
+    0x20, P_COLS, 0x41, 2, 0x74, 0x21, L_COLS_B,
+    0x20, P_COLS, 0x41, 0x7c, 0x71, 0x41, 2, 0x74, 0x21, L_LIMIT4,
+    0x20, P_ROWS, 0x41, 0x7e, 0x71, 0x21, L_ROWS2,
+    0x41, 0, 0x21, L_TTILE,
 
     // Outer tile loop: while tTile < nTokens
     0x02, 0x40,
       0x03, 0x40,
-        0x20, 9, 0x20, 5, 0x4e, 0x0d, 1,
+        0x20, L_TTILE, 0x20, P_NTOK, 0x4e, 0x0d, 1,
 
-        // tEnd = min(tTile + 64, nTokens)
-        0x20, 9, 0x41, 0xc0, 0x00, 0x6a, 0x22, 10,
-        0x20, 5, 0x4c,
+        // tEnd = min(tTile + 64, nTokens) -> if (tTile + 64 > nTokens) tEnd = nTokens
+        0x20, L_TTILE, 0x41, 0xc0, 0x00, 0x6a, 0x22, L_TEND,
+        0x20, P_NTOK, 0x4a, // i32.gt_s
         0x04, 0x40,
-          0x20, 5, 0x21, 10,
+          0x20, P_NTOK, 0x21, L_TEND,
         0x0b,
 
         // r = 0; wRow0 = wPtr
-        0x41, 0, 0x21, 11,
-        0x20, 0, 0x21, 12,
+        0x41, 0, 0x21, L_R,
+        0x20, P_WPTR, 0x21, L_WROW0,
 
         // 2-row loop: while r < rows2
         0x02, 0x40,
           0x03, 0x40,
-            0x20, 11, 0x20, 22, 0x4e, 0x0d, 1,
-            0x20, 12, 0x20, 6, 0x6a, 0x21, 21, // wRow1 = wRow0 + colsBytes
-            0x20, 11, 0x41, 2, 0x74, 0x21, 20, // rBytes = r << 2
-            0x20, 9, 0x21, 13, // t = tTile
+            0x20, L_R, 0x20, L_ROWS2, 0x4e, 0x0d, 1,
+            0x20, L_WROW0, 0x20, L_COLS_B, 0x6a, 0x21, L_WROW1,
+            0x20, L_R, 0x41, 2, 0x74, 0x21, L_RBYTES,
+            0x20, L_TTILE, 0x21, L_T,
 
-            // 4-token loop: while t + 4 <= tEnd
+            // 4-token loop: while t + 4 <= tEnd (break if t + 4 > tEnd)
             0x02, 0x40,
               0x03, 0x40,
-                0x20, 13, 0x41, 4, 0x6a, 0x20, 10, 0x4c, 0x0d, 1,
+                0x20, L_T, 0x41, 4, 0x6a, 0x20, L_TEND, 0x4a, 0x0d, 1,
 
-                0x20, 1, 0x20, 13, 0x20, 6, 0x6c, 0x6a, 0x22, 14,
-                0x20, 6, 0x6a, 0x22, 15,
-                0x20, 6, 0x6a, 0x22, 16,
-                0x20, 6, 0x6a, 0x21, 17,
+                0x20, P_XMAT, 0x20, L_T, 0x20, L_COLS_B, 0x6c, 0x6a, 0x22, L_X0,
+                0x20, L_COLS_B, 0x6a, 0x22, L_X1,
+                0x20, L_COLS_B, 0x6a, 0x22, L_X2,
+                0x20, L_COLS_B, 0x6a, 0x21, L_X3,
 
                 ...OP_V128_ZERO, 0x21, 34,
                 ...OP_V128_ZERO, 0x21, 35,
@@ -425,36 +452,31 @@ function encodeSimdGemmBody(): number[] {
                 ...OP_V128_ZERO, 0x21, 39,
                 ...OP_V128_ZERO, 0x21, 40,
                 ...OP_V128_ZERO, 0x21, 41,
-                0x41, 0, 0x21, 18, // cBytes = 0
+                0x41, 0, 0x21, L_CBYTES,
 
                 0x02, 0x40,
                   0x03, 0x40,
-                    0x20, 18, 0x20, 8, 0x4e, 0x0d, 1,
-                    // wv0, wv1
-                    0x20, 12, 0x20, 18, 0x6a, ...OP_V128_LOAD, 0x21, 42,
-                    0x20, 21, 0x20, 18, 0x6a, ...OP_V128_LOAD, 0x21, 43,
+                    0x20, L_CBYTES, 0x20, L_LIMIT4, 0x4e, 0x0d, 1,
+                    0x20, L_WROW0, 0x20, L_CBYTES, 0x6a, ...OP_V128_LOAD, 0x21, 42,
+                    0x20, L_WROW1, 0x20, L_CBYTES, 0x6a, ...OP_V128_LOAD, 0x21, 43,
 
-                    // token 0
-                    0x20, 14, 0x20, 18, 0x6a, ...OP_V128_LOAD, 0x21, 44,
+                    0x20, L_X0, 0x20, L_CBYTES, 0x6a, ...OP_V128_LOAD, 0x21, 44,
                     0x20, 34, 0x20, 42, 0x20, 44, ...OP_F32X4_MUL, ...OP_F32X4_ADD, 0x21, 34,
                     0x20, 38, 0x20, 43, 0x20, 44, ...OP_F32X4_MUL, ...OP_F32X4_ADD, 0x21, 38,
 
-                    // token 1
-                    0x20, 15, 0x20, 18, 0x6a, ...OP_V128_LOAD, 0x21, 44,
+                    0x20, L_X1, 0x20, L_CBYTES, 0x6a, ...OP_V128_LOAD, 0x21, 44,
                     0x20, 35, 0x20, 42, 0x20, 44, ...OP_F32X4_MUL, ...OP_F32X4_ADD, 0x21, 35,
                     0x20, 39, 0x20, 43, 0x20, 44, ...OP_F32X4_MUL, ...OP_F32X4_ADD, 0x21, 39,
 
-                    // token 2
-                    0x20, 16, 0x20, 18, 0x6a, ...OP_V128_LOAD, 0x21, 44,
+                    0x20, L_X2, 0x20, L_CBYTES, 0x6a, ...OP_V128_LOAD, 0x21, 44,
                     0x20, 36, 0x20, 42, 0x20, 44, ...OP_F32X4_MUL, ...OP_F32X4_ADD, 0x21, 36,
                     0x20, 40, 0x20, 43, 0x20, 44, ...OP_F32X4_MUL, ...OP_F32X4_ADD, 0x21, 40,
 
-                    // token 3
-                    0x20, 17, 0x20, 18, 0x6a, ...OP_V128_LOAD, 0x21, 44,
+                    0x20, L_X3, 0x20, L_CBYTES, 0x6a, ...OP_V128_LOAD, 0x21, 44,
                     0x20, 37, 0x20, 42, 0x20, 44, ...OP_F32X4_MUL, ...OP_F32X4_ADD, 0x21, 37,
                     0x20, 41, 0x20, 43, 0x20, 44, ...OP_F32X4_MUL, ...OP_F32X4_ADD, 0x21, 41,
 
-                    0x20, 18, 0x41, 16, 0x6a, 0x21, 18,
+                    0x20, L_CBYTES, 0x41, 16, 0x6a, 0x21, L_CBYTES,
                     0x0c, 0,
                   0x0b,
                 0x0b,
@@ -471,38 +493,38 @@ function encodeSimdGemmBody(): number[] {
                 // Scalar tail cBytes < colsBytes
                 0x02, 0x40,
                   0x03, 0x40,
-                    0x20, 18, 0x20, 6, 0x4e, 0x0d, 1,
-                    0x20, 12, 0x20, 18, 0x6a, 0x2a, 0x02, 0x00, 0x21, 31, // wf0
-                    0x20, 21, 0x20, 18, 0x6a, 0x2a, 0x02, 0x00, 0x21, 32, // wf1
-                    0x20, 14, 0x20, 18, 0x6a, 0x2a, 0x02, 0x00, 0x21, 33, // xf
+                    0x20, L_CBYTES, 0x20, L_COLS_B, 0x4e, 0x0d, 1,
+                    0x20, L_WROW0, 0x20, L_CBYTES, 0x6a, 0x2a, 0x02, 0x00, 0x21, 31,
+                    0x20, L_WROW1, 0x20, L_CBYTES, 0x6a, 0x2a, 0x02, 0x00, 0x21, 32,
+                    0x20, L_X0, 0x20, L_CBYTES, 0x6a, 0x2a, 0x02, 0x00, 0x21, 33,
                     0x20, 23, 0x20, 31, 0x20, 33, 0x94, 0x92, 0x21, 23,
                     0x20, 27, 0x20, 32, 0x20, 33, 0x94, 0x92, 0x21, 27,
-                    0x20, 15, 0x20, 18, 0x6a, 0x2a, 0x02, 0x00, 0x21, 33,
+                    0x20, L_X1, 0x20, L_CBYTES, 0x6a, 0x2a, 0x02, 0x00, 0x21, 33,
                     0x20, 24, 0x20, 31, 0x20, 33, 0x94, 0x92, 0x21, 24,
                     0x20, 28, 0x20, 32, 0x20, 33, 0x94, 0x92, 0x21, 28,
-                    0x20, 16, 0x20, 18, 0x6a, 0x2a, 0x02, 0x00, 0x21, 33,
+                    0x20, L_X2, 0x20, L_CBYTES, 0x6a, 0x2a, 0x02, 0x00, 0x21, 33,
                     0x20, 25, 0x20, 31, 0x20, 33, 0x94, 0x92, 0x21, 25,
                     0x20, 29, 0x20, 32, 0x20, 33, 0x94, 0x92, 0x21, 29,
-                    0x20, 17, 0x20, 18, 0x6a, 0x2a, 0x02, 0x00, 0x21, 33,
+                    0x20, L_X3, 0x20, L_CBYTES, 0x6a, 0x2a, 0x02, 0x00, 0x21, 33,
                     0x20, 26, 0x20, 31, 0x20, 33, 0x94, 0x92, 0x21, 26,
                     0x20, 30, 0x20, 32, 0x20, 33, 0x94, 0x92, 0x21, 30,
-                    0x20, 18, 0x41, 4, 0x6a, 0x21, 18,
+                    0x20, L_CBYTES, 0x41, 4, 0x6a, 0x21, L_CBYTES,
                     0x0c, 0,
                   0x0b,
                 0x0b,
 
-                // Store Y[t..t+3, r..r+1]
-                0x20, 2, 0x20, 13, 0x20, 7, 0x6c, 0x6a, 0x20, 20, 0x6a, 0x22, 19,
+                // Store Y[t..t+3, r..r+1] advancing by yStrideBytes
+                0x20, P_YMAT, 0x20, L_T, 0x20, P_YSTRIDE, 0x6c, 0x6a, 0x20, L_RBYTES, 0x6a, 0x22, L_YBASE,
                 0x20, 23, 0x38, 0x02, 0x00,
-                0x20, 19, 0x20, 27, 0x38, 0x02, 0x04,
-                0x20, 19, 0x20, 7, 0x6a, 0x22, 19, 0x20, 24, 0x38, 0x02, 0x00,
-                0x20, 19, 0x20, 28, 0x38, 0x02, 0x04,
-                0x20, 19, 0x20, 7, 0x6a, 0x22, 19, 0x20, 25, 0x38, 0x02, 0x00,
-                0x20, 19, 0x20, 29, 0x38, 0x02, 0x04,
-                0x20, 19, 0x20, 7, 0x6a, 0x22, 19, 0x20, 26, 0x38, 0x02, 0x00,
-                0x20, 19, 0x20, 30, 0x38, 0x02, 0x04,
+                0x20, L_YBASE, 0x20, 27, 0x38, 0x02, 0x04,
+                0x20, L_YBASE, 0x20, P_YSTRIDE, 0x6a, 0x22, L_YBASE, 0x20, 24, 0x38, 0x02, 0x00,
+                0x20, L_YBASE, 0x20, 28, 0x38, 0x02, 0x04,
+                0x20, L_YBASE, 0x20, P_YSTRIDE, 0x6a, 0x22, L_YBASE, 0x20, 25, 0x38, 0x02, 0x00,
+                0x20, L_YBASE, 0x20, 29, 0x38, 0x02, 0x04,
+                0x20, L_YBASE, 0x20, P_YSTRIDE, 0x6a, 0x22, L_YBASE, 0x20, 26, 0x38, 0x02, 0x00,
+                0x20, L_YBASE, 0x20, 30, 0x38, 0x02, 0x04,
 
-                0x20, 13, 0x41, 4, 0x6a, 0x21, 13,
+                0x20, L_T, 0x41, 4, 0x6a, 0x21, L_T,
                 0x0c, 0,
               0x0b,
             0x0b,
@@ -510,18 +532,18 @@ function encodeSimdGemmBody(): number[] {
             // Remainder tokens: while t < tEnd (for rows r, r+1)
             0x02, 0x40,
               0x03, 0x40,
-                0x20, 13, 0x20, 10, 0x4e, 0x0d, 1,
-                0x20, 1, 0x20, 13, 0x20, 6, 0x6c, 0x6a, 0x21, 14,
+                0x20, L_T, 0x20, L_TEND, 0x4e, 0x0d, 1,
+                0x20, P_XMAT, 0x20, L_T, 0x20, L_COLS_B, 0x6c, 0x6a, 0x21, L_X0,
                 ...OP_V128_ZERO, 0x21, 34,
                 ...OP_V128_ZERO, 0x21, 38,
-                0x41, 0, 0x21, 18,
+                0x41, 0, 0x21, L_CBYTES,
                 0x02, 0x40,
                   0x03, 0x40,
-                    0x20, 18, 0x20, 8, 0x4e, 0x0d, 1,
-                    0x20, 14, 0x20, 18, 0x6a, ...OP_V128_LOAD, 0x21, 44,
-                    0x20, 34, 0x20, 12, 0x20, 18, 0x6a, ...OP_V128_LOAD, 0x20, 44, ...OP_F32X4_MUL, ...OP_F32X4_ADD, 0x21, 34,
-                    0x20, 38, 0x20, 21, 0x20, 18, 0x6a, ...OP_V128_LOAD, 0x20, 44, ...OP_F32X4_MUL, ...OP_F32X4_ADD, 0x21, 38,
-                    0x20, 18, 0x41, 16, 0x6a, 0x21, 18,
+                    0x20, L_CBYTES, 0x20, L_LIMIT4, 0x4e, 0x0d, 1,
+                    0x20, L_X0, 0x20, L_CBYTES, 0x6a, ...OP_V128_LOAD, 0x21, 44,
+                    0x20, 34, 0x20, L_WROW0, 0x20, L_CBYTES, 0x6a, ...OP_V128_LOAD, 0x20, 44, ...OP_F32X4_MUL, ...OP_F32X4_ADD, 0x21, 34,
+                    0x20, 38, 0x20, L_WROW1, 0x20, L_CBYTES, 0x6a, ...OP_V128_LOAD, 0x20, 44, ...OP_F32X4_MUL, ...OP_F32X4_ADD, 0x21, 38,
+                    0x20, L_CBYTES, 0x41, 16, 0x6a, 0x21, L_CBYTES,
                     0x0c, 0,
                   0x0b,
                 0x0b,
@@ -529,25 +551,25 @@ function encodeSimdGemmBody(): number[] {
                 ...hsumV128ToF32(38), 0x21, 27,
                 0x02, 0x40,
                   0x03, 0x40,
-                    0x20, 18, 0x20, 6, 0x4e, 0x0d, 1,
-                    0x20, 14, 0x20, 18, 0x6a, 0x2a, 0x02, 0x00, 0x21, 33,
-                    0x20, 23, 0x20, 12, 0x20, 18, 0x6a, 0x2a, 0x02, 0x00, 0x20, 33, 0x94, 0x92, 0x21, 23,
-                    0x20, 27, 0x20, 21, 0x20, 18, 0x6a, 0x2a, 0x02, 0x00, 0x20, 33, 0x94, 0x92, 0x21, 27,
-                    0x20, 18, 0x41, 4, 0x6a, 0x21, 18,
+                    0x20, L_CBYTES, 0x20, L_COLS_B, 0x4e, 0x0d, 1,
+                    0x20, L_X0, 0x20, L_CBYTES, 0x6a, 0x2a, 0x02, 0x00, 0x21, 33,
+                    0x20, 23, 0x20, L_WROW0, 0x20, L_CBYTES, 0x6a, 0x2a, 0x02, 0x00, 0x20, 33, 0x94, 0x92, 0x21, 23,
+                    0x20, 27, 0x20, L_WROW1, 0x20, L_CBYTES, 0x6a, 0x2a, 0x02, 0x00, 0x20, 33, 0x94, 0x92, 0x21, 27,
+                    0x20, L_CBYTES, 0x41, 4, 0x6a, 0x21, L_CBYTES,
                     0x0c, 0,
                   0x0b,
                 0x0b,
-                0x20, 2, 0x20, 13, 0x20, 7, 0x6c, 0x6a, 0x20, 20, 0x6a, 0x22, 19,
+                0x20, P_YMAT, 0x20, L_T, 0x20, P_YSTRIDE, 0x6c, 0x6a, 0x20, L_RBYTES, 0x6a, 0x22, L_YBASE,
                 0x20, 23, 0x38, 0x02, 0x00,
-                0x20, 19, 0x20, 27, 0x38, 0x02, 0x04,
-                0x20, 13, 0x41, 1, 0x6a, 0x21, 13,
+                0x20, L_YBASE, 0x20, 27, 0x38, 0x02, 0x04,
+                0x20, L_T, 0x41, 1, 0x6a, 0x21, L_T,
                 0x0c, 0,
               0x0b,
             0x0b,
 
             // wRow0 = wRow1 + colsBytes; r += 2
-            0x20, 21, 0x20, 6, 0x6a, 0x21, 12,
-            0x20, 11, 0x41, 2, 0x6a, 0x21, 11,
+            0x20, L_WROW1, 0x20, L_COLS_B, 0x6a, 0x21, L_WROW0,
+            0x20, L_R, 0x41, 2, 0x6a, 0x21, L_R,
             0x0c, 0,
           0x0b,
         0x0b,
@@ -555,54 +577,71 @@ function encodeSimdGemmBody(): number[] {
         // Remainder row (if rows % 2 == 1): while r < rows
         0x02, 0x40,
           0x03, 0x40,
-            0x20, 11, 0x20, 3, 0x4e, 0x0d, 1,
-            0x20, 11, 0x41, 2, 0x74, 0x21, 20,
-            0x20, 9, 0x21, 13,
+            0x20, L_R, 0x20, P_ROWS, 0x4e, 0x0d, 1,
+            0x20, L_R, 0x41, 2, 0x74, 0x21, L_RBYTES,
+            0x20, L_TTILE, 0x21, L_T,
             0x02, 0x40,
               0x03, 0x40,
-                0x20, 13, 0x20, 10, 0x4e, 0x0d, 1,
-                0x20, 1, 0x20, 13, 0x20, 6, 0x6c, 0x6a, 0x21, 14,
+                0x20, L_T, 0x20, L_TEND, 0x4e, 0x0d, 1,
+                0x20, P_XMAT, 0x20, L_T, 0x20, L_COLS_B, 0x6c, 0x6a, 0x21, L_X0,
                 ...OP_V128_ZERO, 0x21, 34,
-                0x41, 0, 0x21, 18,
+                0x41, 0, 0x21, L_CBYTES,
                 0x02, 0x40,
                   0x03, 0x40,
-                    0x20, 18, 0x20, 8, 0x4e, 0x0d, 1,
+                    0x20, L_CBYTES, 0x20, L_LIMIT4, 0x4e, 0x0d, 1,
                     0x20, 34,
-                    0x20, 12, 0x20, 18, 0x6a, ...OP_V128_LOAD,
-                    0x20, 14, 0x20, 18, 0x6a, ...OP_V128_LOAD,
+                    0x20, L_WROW0, 0x20, L_CBYTES, 0x6a, ...OP_V128_LOAD,
+                    0x20, L_X0, 0x20, L_CBYTES, 0x6a, ...OP_V128_LOAD,
                     ...OP_F32X4_MUL, ...OP_F32X4_ADD, 0x21, 34,
-                    0x20, 18, 0x41, 16, 0x6a, 0x21, 18,
+                    0x20, L_CBYTES, 0x41, 16, 0x6a, 0x21, L_CBYTES,
                     0x0c, 0,
                   0x0b,
                 0x0b,
                 ...hsumV128ToF32(34), 0x21, 23,
                 0x02, 0x40,
                   0x03, 0x40,
-                    0x20, 18, 0x20, 6, 0x4e, 0x0d, 1,
+                    0x20, L_CBYTES, 0x20, L_COLS_B, 0x4e, 0x0d, 1,
                     0x20, 23,
-                    0x20, 12, 0x20, 18, 0x6a, 0x2a, 0x02, 0x00,
-                    0x20, 14, 0x20, 18, 0x6a, 0x2a, 0x02, 0x00,
+                    0x20, L_WROW0, 0x20, L_CBYTES, 0x6a, 0x2a, 0x02, 0x00,
+                    0x20, L_X0, 0x20, L_CBYTES, 0x6a, 0x2a, 0x02, 0x00,
                     0x94, 0x92, 0x21, 23,
-                    0x20, 18, 0x41, 4, 0x6a, 0x21, 18,
+                    0x20, L_CBYTES, 0x41, 4, 0x6a, 0x21, L_CBYTES,
                     0x0c, 0,
                   0x0b,
                 0x0b,
-                0x20, 2, 0x20, 13, 0x20, 7, 0x6c, 0x6a, 0x20, 20, 0x6a, 0x20, 23, 0x38, 0x02, 0x00,
-                0x20, 13, 0x41, 1, 0x6a, 0x21, 13,
+                0x20, P_YMAT, 0x20, L_T, 0x20, P_YSTRIDE, 0x6c, 0x6a, 0x20, L_RBYTES, 0x6a, 0x20, 23, 0x38, 0x02, 0x00,
+                0x20, L_T, 0x41, 1, 0x6a, 0x21, L_T,
                 0x0c, 0,
               0x0b,
             0x0b,
-            0x20, 12, 0x20, 6, 0x6a, 0x21, 12,
-            0x20, 11, 0x41, 1, 0x6a, 0x21, 11,
+            0x20, L_WROW0, 0x20, L_COLS_B, 0x6a, 0x21, L_WROW0,
+            0x20, L_R, 0x41, 1, 0x6a, 0x21, L_R,
             0x0c, 0,
           0x0b,
         0x0b,
 
         // tTile += 64
-        0x20, 9, 0x41, 0xc0, 0x00, 0x6a, 0x21, 9,
+        0x20, L_TTILE, 0x41, 0xc0, 0x00, 0x6a, 0x21, L_TTILE,
         0x0c, 0,
       0x0b,
     0x0b,
+    0x0b,
+  ];
+}
+
+function encodeGemmToStridedWrapperBody(stridedFuncIdx: number): number[] {
+  // gemm_f32(wPtr=0, xMatPtr=1, yMatPtr=2, rows=3, cols=4, nTokens=5)
+  // Forwards directly to gemm_strided_f32(..., rows << 2).
+  return [
+    0,
+    0x20, 0,
+    0x20, 1,
+    0x20, 2,
+    0x20, 3,
+    0x20, 4,
+    0x20, 5,
+    0x20, 3, 0x41, 2, 0x74,
+    0x10, stridedFuncIdx,
     0x0b,
   ];
 }
@@ -642,15 +681,14 @@ function encodeScalarGemvBody(): number[] {
   ];
 }
 
-function encodeScalarGemmBody(): number[] {
-  // gemm_f32(wPtr=0, xMatPtr=1, yMatPtr=2, rows=3, cols=4, nTokens=5)
-  // Locals: 6=colsBytes, 7=rowsBytes, 8=r, 9=wRow, 10=t, 11=xRow, 12=c, 13=sum(f32)
+function encodeScalarGemmStridedBody(): number[] {
+  // gemm_strided_f32(wPtr=0, xMatPtr=1, yMatPtr=2, rows=3, cols=4, nTokens=5, yStrideBytes=6)
+  // Locals: 7=colsBytes, 8=r, 9=wRow, 10=t, 11=xRow, 12=c, 13=sum(f32)
   return [
     2,
-    7, 0x7f,
-    1, 0x7d,
-    0x20, 4, 0x41, 2, 0x74, 0x21, 6,
-    0x20, 3, 0x41, 2, 0x74, 0x21, 7,
+    6, 0x7f, // locals 7..12 -> i32
+    1, 0x7d, // local 13 -> f32
+    0x20, 4, 0x41, 2, 0x74, 0x21, 7,
     0x41, 0, 0x21, 8,
     0x20, 0, 0x21, 9,
     0x02, 0x40,
@@ -660,7 +698,7 @@ function encodeScalarGemmBody(): number[] {
         0x02, 0x40,
           0x03, 0x40,
             0x20, 10, 0x20, 5, 0x4e, 0x0d, 1,
-            0x20, 1, 0x20, 10, 0x20, 6, 0x6c, 0x6a, 0x21, 11,
+            0x20, 1, 0x20, 10, 0x20, 7, 0x6c, 0x6a, 0x21, 11,
             0x43, 0, 0, 0, 0, 0x21, 13,
             0x41, 0, 0x21, 12,
             0x02, 0x40,
@@ -674,13 +712,13 @@ function encodeScalarGemmBody(): number[] {
                 0x0c, 0,
               0x0b,
             0x0b,
-            0x20, 2, 0x20, 10, 0x20, 7, 0x6c, 0x6a, 0x20, 8, 0x41, 2, 0x74, 0x6a,
+            0x20, 2, 0x20, 10, 0x20, 6, 0x6c, 0x6a, 0x20, 8, 0x41, 2, 0x74, 0x6a,
             0x20, 13, 0x38, 0x02, 0x00,
             0x20, 10, 0x41, 1, 0x6a, 0x21, 10,
             0x0c, 0,
           0x0b,
         0x0b,
-        0x20, 9, 0x20, 6, 0x6a, 0x21, 9,
+        0x20, 9, 0x20, 7, 0x6a, 0x21, 9,
         0x20, 8, 0x41, 1, 0x6a, 0x21, 8,
         0x0c, 0,
       0x0b,
@@ -1802,7 +1840,7 @@ function encodeAttnResMixBody(useSimd: boolean): number[] {
   ];
 }
 
-function buildModuleBytes(useSimd: boolean): Uint8Array {
+function buildModuleBytes(useSimd: boolean, useSharedMemory: boolean): Uint8Array {
   // Types:
   // 0: (5 x i32) -> ()                      [gemv_f32, mul_sigmoid_f32]
   // 1: (6 x i32) -> ()                      [gemm_f32, attn_v_acc_f32]
@@ -1814,8 +1852,9 @@ function buildModuleBytes(useSimd: boolean): Uint8Array {
   // 7: (2 x i32, f32) -> ()                 [softmax_f32]
   // 8: (12 x i32) -> ()                     [gdn_recurrence_f32]
   // 9: (11 x i32, f32) -> ()                [attn_res_mix_f32]
+  // 10: (7 x i32) -> ()                     [gemm_strided_f32]
   const typeSec = section(1, [
-    10,
+    11,
     0x60, 5, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0,
     0x60, 6, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0,
     0x60, 2, 0x7f, 0x7f, 1, 0x7f,
@@ -1826,12 +1865,27 @@ function buildModuleBytes(useSimd: boolean): Uint8Array {
     0x60, 3, 0x7f, 0x7f, 0x7d, 0,
     0x60, 12, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0,
     0x60, 12, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7d, 0,
+    0x60, 7, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0,
   ]);
 
-  const funcSec = section(3, [13, 0, 1, 2, 3, 1, 4, 5, 6, 6, 0, 7, 8, 9]);
-  const memSec = section(5, [1, 0x01, ...uleb(1), ...uleb(32768)]);
+  const importSec = useSharedMemory
+    ? section(2, [
+        1,
+        ...strBytes('env'),
+        ...strBytes('memory'),
+        0x02,
+        0x03, // shared memory with min & max limits
+        ...uleb(1),
+        ...uleb(32768),
+      ])
+    : [];
+
+  const funcSec = section(3, [14, 0, 1, 2, 3, 1, 4, 5, 6, 6, 0, 7, 8, 9, 10]);
+  const memSec = useSharedMemory
+    ? []
+    : section(5, [1, 0x01, ...uleb(1), ...uleb(32768)]);
   const expSec = section(7, [
-    14,
+    15,
     ...strBytes('memory'), 0x02, 0,
     ...strBytes('gemv_f32'), 0x00, 0,
     ...strBytes('gemm_f32'), 0x00, 1,
@@ -1846,11 +1900,12 @@ function buildModuleBytes(useSimd: boolean): Uint8Array {
     ...strBytes('softmax_f32'), 0x00, 10,
     ...strBytes('gdn_recurrence_f32'), 0x00, 11,
     ...strBytes('attn_res_mix_f32'), 0x00, 12,
+    ...strBytes('gemm_strided_f32'), 0x00, 13,
   ]);
 
   const bodies = [
     useSimd ? encodeSimdGemvBody() : encodeScalarGemvBody(),
-    useSimd ? encodeSimdGemmBody() : encodeScalarGemmBody(),
+    encodeGemmToStridedWrapperBody(13),
     encodeArgmaxBody(),
     useSimd ? encodeSimdAttnQkBody() : encodeScalarAttnQkBody(),
     useSimd ? encodeSimdAttnVAccBody() : encodeScalarAttnVAccBody(),
@@ -1862,6 +1917,7 @@ function buildModuleBytes(useSimd: boolean): Uint8Array {
     encodeSoftmaxBody(useSimd),
     encodeGdnRecurrenceBody(useSimd),
     encodeAttnResMixBody(useSimd),
+    useSimd ? encodeSimdGemmStridedBody() : encodeScalarGemmStridedBody(),
   ];
 
   const codeEntries: number[] = [bodies.length];
@@ -1874,6 +1930,7 @@ function buildModuleBytes(useSimd: boolean): Uint8Array {
     0x00, 0x61, 0x73, 0x6d,
     0x01, 0x00, 0x00, 0x00,
     ...typeSec,
+    ...importSec,
     ...funcSec,
     ...memSec,
     ...expSec,
@@ -1881,15 +1938,33 @@ function buildModuleBytes(useSimd: boolean): Uint8Array {
   ]);
 }
 
+export interface WasmGemvOptions {
+  enableThreads?: boolean;
+  threadCount?: number;
+}
+
 export interface WasmGemvRuntime {
   readonly memory: WebAssembly.Memory;
   readonly simdEnabled: boolean;
+  readonly sharedMemory: boolean;
+  readonly threadCount: number;
+  initThreadPool(requestedThreads?: number): Promise<number>;
+  destroy(): Promise<void>;
   f32View(): Float32Array;
   allocBytes(byteLen: number, align?: number): number;
   getHeapTop(): number;
   setHeapTop(ptr: number): void;
   gemv(wPtr: number, xPtr: number, yPtr: number, rows: number, cols: number): void;
   gemm(wPtr: number, xMatPtr: number, yMatPtr: number, rows: number, cols: number, nTokens: number): void;
+  gemmStrided(
+    wPtr: number,
+    xMatPtr: number,
+    yMatPtr: number,
+    rows: number,
+    cols: number,
+    nTokens: number,
+    yStrideBytes: number
+  ): void;
   argmax(xPtr: number, len: number): number;
   attnQk(
     qPtr: number,
@@ -1944,95 +2019,220 @@ export interface WasmGemvRuntime {
   ): void;
 }
 
-export async function createWasmGemvRuntime(initialBytes = 64 * 1024 * 1024): Promise<WasmGemvRuntime> {
-  const simdBytes = buildModuleBytes(true);
-  const simdSupported = WebAssembly.validate(simdBytes.buffer as ArrayBuffer);
-  const bytes = simdSupported ? simdBytes : buildModuleBytes(false);
+interface WasmKernelExports {
+  memory: WebAssembly.Memory;
+  gemv_f32: (wPtr: number, xPtr: number, yPtr: number, rows: number, cols: number) => void;
+  gemm_f32: (wPtr: number, xMatPtr: number, yMatPtr: number, rows: number, cols: number, nTokens: number) => void;
+  gemm_strided_f32: (
+    wPtr: number,
+    xMatPtr: number,
+    yMatPtr: number,
+    rows: number,
+    cols: number,
+    nTokens: number,
+    yStrideBytes: number
+  ) => void;
+  argmax_f32: (xPtr: number, len: number) => number;
+  attn_qk_f32: (
+    qPtr: number,
+    kBasePtr: number,
+    kStrideBytes: number,
+    scoresPtr: number,
+    winLen: number,
+    headDim: number,
+    scale: number
+  ) => number;
+  attn_v_acc_f32: (
+    weightsPtr: number,
+    vBasePtr: number,
+    vStrideBytes: number,
+    outPtr: number,
+    winLen: number,
+    headDim: number
+  ) => void;
+  rmsnorm_f32: (xPtr: number, wPtr: number, outPtr: number, dim: number, eps: number, weighted: number) => void;
+  vec_add_f32: (dstPtr: number, srcPtr: number, len: number) => void;
+  vec_add3_f32: (dstPtr: number, aPtr: number, bPtr: number, len: number) => void;
+  swiglu_f32: (gatePtr: number, upPtr: number, outPtr: number, len: number) => void;
+  mul_sigmoid_f32: (xPtr: number, gatePtr: number, biasPtr: number, hasBias: number, len: number) => void;
+  softmax_f32: (scoresPtr: number, len: number, maxScore: number) => void;
+  gdn_recurrence_f32: (
+    qPtr: number,
+    kPtr: number,
+    vPtr: number,
+    gPtr: number,
+    bPtr: number,
+    wPtr: number,
+    statePtr: number,
+    erasePtr: number,
+    outPtr: number,
+    heads: number,
+    headDim: number,
+    isDocStart: number
+  ) => void;
+  attn_res_mix_f32: (
+    srcValPtr: number,
+    srcNormPtr: number,
+    qPtr: number,
+    partialPtr: number,
+    partialNormPtr: number,
+    outPtr: number,
+    scoresPtr: number,
+    nSrc: number,
+    H: number,
+    strideBytes: number,
+    hasPartial: number,
+    eps: number
+  ) => void;
+}
 
-  const mod = await WebAssembly.compile(bytes.buffer as ArrayBuffer);
-  const instance = await WebAssembly.instantiate(mod);
-  const exports = instance.exports as {
-    memory: WebAssembly.Memory;
-    gemv_f32: (wPtr: number, xPtr: number, yPtr: number, rows: number, cols: number) => void;
-    gemm_f32: (wPtr: number, xMatPtr: number, yMatPtr: number, rows: number, cols: number, nTokens: number) => void;
-    argmax_f32: (xPtr: number, len: number) => number;
-    attn_qk_f32: (
-      qPtr: number,
-      kBasePtr: number,
-      kStrideBytes: number,
-      scoresPtr: number,
-      winLen: number,
-      headDim: number,
-      scale: number
-    ) => number;
-    attn_v_acc_f32: (
-      weightsPtr: number,
-      vBasePtr: number,
-      vStrideBytes: number,
-      outPtr: number,
-      winLen: number,
-      headDim: number
-    ) => void;
-    rmsnorm_f32: (xPtr: number, wPtr: number, outPtr: number, dim: number, eps: number, weighted: number) => void;
-    vec_add_f32: (dstPtr: number, srcPtr: number, len: number) => void;
-    vec_add3_f32: (dstPtr: number, aPtr: number, bPtr: number, len: number) => void;
-    swiglu_f32: (gatePtr: number, upPtr: number, outPtr: number, len: number) => void;
-    mul_sigmoid_f32: (xPtr: number, gatePtr: number, biasPtr: number, hasBias: number, len: number) => void;
-    softmax_f32: (scoresPtr: number, len: number, maxScore: number) => void;
-    gdn_recurrence_f32: (
-      qPtr: number,
-      kPtr: number,
-      vPtr: number,
-      gPtr: number,
-      bPtr: number,
-      wPtr: number,
-      statePtr: number,
-      erasePtr: number,
-      outPtr: number,
-      heads: number,
-      headDim: number,
-      isDocStart: number
-    ) => void;
-    attn_res_mix_f32: (
-      srcValPtr: number,
-      srcNormPtr: number,
-      qPtr: number,
-      partialPtr: number,
-      partialNormPtr: number,
-      outPtr: number,
-      scoresPtr: number,
-      nSrc: number,
-      H: number,
-      strideBytes: number,
-      hasPartial: number,
-      eps: number
-    ) => void;
-  };
+const PARALLEL_WORK_THRESHOLD = 131072;
+const PARALLEL_MIN_ROWS = 32;
 
-  const memory = exports.memory;
-  const neededPages = Math.ceil(initialBytes / 65536);
-  if (neededPages > 1) {
-    memory.grow(neededPages - 1);
+export async function createWasmGemvRuntime(
+  initialBytes = 64 * 1024 * 1024,
+  options?: WasmGemvOptions
+): Promise<WasmGemvRuntime> {
+  const simdProbeBytes = buildModuleBytes(true, false);
+  const simdSupported = WebAssembly.validate(simdProbeBytes.buffer as ArrayBuffer);
+  const neededPages = Math.max(1, Math.ceil(initialBytes / 65536));
+
+  let sharedMemory = false;
+  let mod: WebAssembly.Module | null = null;
+  let memory: WebAssembly.Memory | null = null;
+  let instance: WebAssembly.Instance | null = null;
+
+  const canTryShared =
+    options?.enableThreads !== false &&
+    typeof SharedArrayBuffer !== 'undefined' &&
+    canAtomicsWaitOnCurrentThread();
+
+  if (canTryShared) {
+    try {
+      const sharedBytes = buildModuleBytes(simdSupported, true);
+      if (WebAssembly.validate(sharedBytes.buffer as ArrayBuffer)) {
+        const sharedMem = new WebAssembly.Memory({
+          initial: neededPages,
+          maximum: 32768,
+          shared: true,
+        });
+        if (sharedMem.buffer instanceof SharedArrayBuffer) {
+          const compiled = await WebAssembly.compile(sharedBytes.buffer as ArrayBuffer);
+          const inst = await WebAssembly.instantiate(compiled, { env: { memory: sharedMem } });
+          mod = compiled;
+          memory = sharedMem;
+          instance = inst;
+          sharedMemory = true;
+        }
+      }
+    } catch {
+      sharedMemory = false;
+      mod = null;
+      memory = null;
+      instance = null;
+    }
   }
 
+  if (!instance || !memory || !mod) {
+    const bytes = buildModuleBytes(simdSupported, false);
+    mod = await WebAssembly.compile(bytes.buffer as ArrayBuffer);
+    instance = await WebAssembly.instantiate(mod);
+    memory = (instance.exports as unknown as WasmKernelExports).memory;
+    if (neededPages > 1) {
+      memory.grow(neededPages - 1);
+    }
+  }
+
+  const exports = instance.exports as unknown as WasmKernelExports;
+  const wasmMemory = memory;
+  const compiledModule = mod;
+
+  let pool: GemvThreadPool | null = null;
+  let poolInitPromise: Promise<number> | null = null;
   let heapTop = 16; // keep 0 non-null
-  let cachedF32 = new Float32Array(memory.buffer);
+  let cachedF32 = new Float32Array(wasmMemory.buffer);
 
   const ensureBytes = (targetEnd: number) => {
-    const curBytes = memory.buffer.byteLength;
+    const curBytes = wasmMemory.buffer.byteLength;
     if (targetEnd > curBytes) {
       const extraPages = Math.ceil((targetEnd - curBytes) / 65536);
-      memory.grow(extraPages);
-      cachedF32 = new Float32Array(memory.buffer);
+      wasmMemory.grow(extraPages);
+      cachedF32 = new Float32Array(wasmMemory.buffer);
     }
   };
 
-  return {
-    memory,
+  const gemvImpl = (wPtr: number, xPtr: number, yPtr: number, rows: number, cols: number) => {
+    if (rows <= 0 || cols <= 0) return;
+    if (pool && rows >= PARALLEL_MIN_ROWS && rows * cols >= PARALLEL_WORK_THRESHOLD) {
+      pool.runParallelGemv(wPtr, xPtr, yPtr, rows, cols);
+    } else {
+      exports.gemv_f32(wPtr, xPtr, yPtr, rows, cols);
+    }
+  };
+
+  const gemmStridedImpl = (
+    wPtr: number,
+    xMatPtr: number,
+    yMatPtr: number,
+    rows: number,
+    cols: number,
+    nTokens: number,
+    yStrideBytes: number
+  ) => {
+    if (rows <= 0 || cols <= 0 || nTokens <= 0) return;
+    if (nTokens === 1) {
+      gemvImpl(wPtr, xMatPtr, yMatPtr, rows, cols);
+      return;
+    }
+    if (pool && rows >= PARALLEL_MIN_ROWS && rows * cols * nTokens >= PARALLEL_WORK_THRESHOLD) {
+      pool.runParallelGemm(wPtr, xMatPtr, yMatPtr, rows, cols, nTokens, yStrideBytes);
+    } else {
+      exports.gemm_strided_f32(wPtr, xMatPtr, yMatPtr, rows, cols, nTokens, yStrideBytes);
+    }
+  };
+
+  const runtime: WasmGemvRuntime = {
+    memory: wasmMemory,
     simdEnabled: simdSupported,
+    sharedMemory,
+    get threadCount() {
+      return pool ? pool.totalThreads : 1;
+    },
+    async initThreadPool(requestedThreads?: number) {
+      if (!sharedMemory || options?.enableThreads === false) {
+        return 1;
+      }
+      if (pool) {
+        return pool.totalThreads;
+      }
+      if (!poolInitPromise) {
+        poolInitPromise = (async () => {
+          const created = await createGemvThreadPool(
+            compiledModule,
+            wasmMemory,
+            exports,
+            requestedThreads ?? options?.threadCount
+          );
+          if (created) {
+            pool = created;
+            return created.totalThreads;
+          }
+          return 1;
+        })();
+      }
+      return poolInitPromise;
+    },
+    async destroy() {
+      const p = pool;
+      pool = null;
+      poolInitPromise = null;
+      if (p) {
+        await p.destroy();
+      }
+    },
     f32View() {
-      if (cachedF32.buffer !== memory.buffer) {
-        cachedF32 = new Float32Array(memory.buffer);
+      if (cachedF32.buffer !== wasmMemory.buffer) {
+        cachedF32 = new Float32Array(wasmMemory.buffer);
       }
       return cachedF32;
     },
@@ -2049,12 +2249,11 @@ export async function createWasmGemvRuntime(initialBytes = 64 * 1024 * 1024): Pr
     setHeapTop(ptr: number) {
       heapTop = Math.max(16, ptr | 0);
     },
-    gemv(wPtr: number, xPtr: number, yPtr: number, rows: number, cols: number) {
-      exports.gemv_f32(wPtr, xPtr, yPtr, rows, cols);
-    },
+    gemv: gemvImpl,
     gemm(wPtr: number, xMatPtr: number, yMatPtr: number, rows: number, cols: number, nTokens: number) {
-      exports.gemm_f32(wPtr, xMatPtr, yMatPtr, rows, cols, nTokens);
+      gemmStridedImpl(wPtr, xMatPtr, yMatPtr, rows, cols, nTokens, rows << 2);
     },
+    gemmStrided: gemmStridedImpl,
     argmax(xPtr: number, len: number) {
       return exports.argmax_f32(xPtr, len);
     },
@@ -2093,5 +2292,7 @@ export async function createWasmGemvRuntime(initialBytes = 64 * 1024 * 1024): Pr
       );
     },
   };
+
+  return runtime;
 }
 

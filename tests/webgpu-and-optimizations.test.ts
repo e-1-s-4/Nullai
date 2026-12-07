@@ -494,3 +494,56 @@ test('Boris-2 Swarm batched decode matches single-stream forwardStepCached acros
   }
 });
 
+test('WebGPU engines implement single-submit fused greedy decode, persistent swarmWorkspace, and GPU argmax_batch', () => {
+  for (const relPath of ['lib/inference/boris2-webgpu.ts', 'lib/inference/klm-webgpu.ts']) {
+    const src = fs.readFileSync(path.join(process.cwd(), relPath), 'utf8');
+    assert.ok(src.includes('stepAndReadArgmaxGreedy('), `${relPath}: missing stepAndReadArgmaxGreedy`);
+    assert.ok(src.includes('stepAndReadLogits('), `${relPath}: missing stepAndReadLogits`);
+    assert.ok(src.includes('syncSingleSuppress('), `${relPath}: missing syncSingleSuppress`);
+    assert.ok(src.includes('WGSL_ARGMAX_BATCH'), `${relPath}: missing WGSL_ARGMAX_BATCH`);
+    assert.ok(src.includes('suppress_logits_batch'), `${relPath}: missing suppress_logits_batch`);
+    assert.ok(src.includes('ensureSwarmWorkspace('), `${relPath}: missing ensureSwarmWorkspace`);
+    assert.ok(src.includes('destroySwarmWorkspace('), `${relPath}: missing destroySwarmWorkspace`);
+    assert.ok(
+      src.includes('this.destroySwarmWorkspace()'),
+      `${relPath}: unload() must destroy cached swarmWorkspace`
+    );
+    assert.ok(
+      src.includes('copyBufferToBuffer(ws.argmaxBatchOutBuf, 0, ws.argmaxBatchReadBuf, 0, B * 4)'),
+      `${relPath}: greedy swarm wave must read back only B * 4 bytes`
+    );
+  }
+});
+
+test('KLM-1.6 Swarm batch consolidates packed matmuls and satisfies vec4 stride alignment', () => {
+  const klmSrc = fs.readFileSync(path.join(process.cwd(), 'lib/inference/klm-webgpu.ts'), 'utf8');
+  assert.ok(klmSrc.includes('fn swiglu_packed_batch('), 'missing swiglu_packed_batch');
+  assert.ok(
+    klmSrc.includes('fn mul_sigmoid_gate_packed_batch('),
+    'missing mul_sigmoid_gate_packed_batch'
+  );
+  assert.ok(!klmSrc.includes('swiglu_sep_batch'), 'obsolete swiglu_sep_batch should be removed');
+  assert.ok(
+    klmSrc.includes('inStride4') && klmSrc.includes('inOff4'),
+    'matmul_batch should support inStride/inOffset for packed F1/G1 slices'
+  );
+  assert.ok(klmSrc.includes('blk.bgQkvGate'), 'KLM swarm should dispatch packed bgQkvGate');
+  assert.ok(klmSrc.includes('blk.bgGdnIn'), 'KLM swarm should dispatch packed bgGdnIn');
+  assert.ok(klmSrc.includes('blk.bgFfnGateUp'), 'KLM swarm should dispatch packed bgFfnGateUp');
+
+  const cfg = KLM_1_6_CHAT_MANIFEST.architecture as KlmArchitectureConfig;
+  const H = cfg.hiddenSize;
+  const qd = cfg.numAttentionHeads * cfg.headDim;
+  const kd = cfg.numKeyValueHeads * cfg.headDim;
+  const inner = cfg.gdnHeads * cfg.gdnHeadDim;
+  const attnStride = qd + 2 * kd + H;
+  const gdnStride = 5 * inner + 2 * cfg.gdnHeadDim;
+
+  assert.equal(attnStride % 4, 0, 'KLM attnStride must be 4-float aligned');
+  assert.equal(gdnStride % 4, 0, 'KLM gdnStride must be 4-float aligned');
+  assert.equal(cfg.gdnHeadDim % 4, 0, 'KLM gdnHeadDim must be vec4 aligned');
+  assert.equal((5 * inner) % 4, 0, 'KLM F1 inOffset must be vec4 aligned');
+  assert.equal((5 * inner + cfg.gdnHeadDim) % 4, 0, 'KLM G1 inOffset must be vec4 aligned');
+});
+
+

@@ -4,7 +4,7 @@
 const BASE_PATH = self.location.pathname.replace(/\/sw\.js$/, '');
 const withBase = (p) => `${BASE_PATH}${p.startsWith('/') ? p : `/${p}`}`;
 
-const CACHE_NAME = 'null-ai-shell-v9';
+const CACHE_NAME = 'null-ai-shell-v10';
 const APP_SHELL_URLS = [
   withBase('/'),
   withBase('/diagnostics/'),

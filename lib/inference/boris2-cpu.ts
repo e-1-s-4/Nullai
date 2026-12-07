@@ -115,6 +115,29 @@ export interface Boris2CpuContext {
     scores: Float32Array;
     ngramBuf: Float32Array;
   };
+  prefillScratch: {
+    cap: number;
+    docStarts: Int32Array;
+    positions: Int32Array;
+    hAll: Float32Array;
+    normAll: Float32Array;
+    qkvAll: Float32Array;
+    qAll: Float32Array;
+    attnAll: Float32Array;
+    mlpAll: Float32Array;
+    lastLogits: Float32Array;
+  };
+  swarmScratch: {
+    cap: number;
+    tPos: Int32Array;
+    docStarts: Int32Array;
+    inDocPos: Int32Array;
+    hBatch: Float32Array;
+    normBatch: Float32Array;
+    qkvBatch: Float32Array;
+    attnBatch: Float32Array;
+    mlpBatch: Float32Array;
+  };
 }
 
 function binarySearchKey(keys: BigInt64Array, rows: Uint32Array, q: bigint, oov: number): number {
@@ -162,166 +185,195 @@ export async function loadBoris2CpuContext(
   // ~640 MB initial WASM memory for F32 weights + batched scratch
   const wasm = await createWasmGemvRuntime(640 * 1024 * 1024);
 
-  const allocAndCopy = (arr: Float32Array): number => {
-    const ptr = wasm.allocBytes(arr.byteLength, 16);
-    wasm.f32View().set(arr, ptr >>> 2);
-    return ptr;
-  };
+  try {
+    const allocAndCopy = (arr: Float32Array): number => {
+      const ptr = wasm.allocBytes(arr.byteLength, 16);
+      wasm.f32View().set(arr, ptr >>> 2);
+      return ptr;
+    };
 
-  const totalSteps = cfg.numHiddenLayers + 3;
-  let step = 0;
-  const report = (label: string) => {
-    step++;
-    onProgress?.(step, totalSteps, label);
-  };
+    const totalSteps = cfg.numHiddenLayers + 3;
+    let step = 0;
+    const report = (label: string) => {
+      step++;
+      onProgress?.(step, totalSteps, label);
+    };
 
-  if (signal?.aborted) throw new Error('Model loading aborted');
-  const embedTokens = await sf.readFloat32('model.embed_tokens.weight');
-  const lmHeadPtr = allocAndCopy(embedTokens);
-  const finalNorm = await sf.readFloat32('model.norm.weight');
-  const finalNormPtr = allocAndCopy(finalNorm);
-  report('embeddings');
-
-  if (signal?.aborted) throw new Error('Model loading aborted');
-  const bigramKeys = await sf.readInt64AsBigInt('model.ngram.bigram_keys');
-  const bigramRows = await sf.readInt64AsUint32('model.ngram.bigram_rows');
-  const trigramKeys = await sf.readInt64AsBigInt('model.ngram.trigram_keys');
-  const trigramRows = await sf.readInt64AsUint32('model.ngram.trigram_rows');
-  const table = await sf.readFloat32('model.ngram.table');
-  const proj = await sf.readFloat32('model.ngram.proj');
-  report('ngram');
-
-  const layers: LayerWasmWeights[] = [];
-  for (let i = 0; i < cfg.numHiddenLayers; i++) {
     if (signal?.aborted) throw new Error('Model loading aborted');
-    const p = `model.layers.${i}`;
-    const inputNorm = await sf.readFloat32(`${p}.input_layernorm.weight`);
-    const postAttnNorm = await sf.readFloat32(`${p}.post_attention_layernorm.weight`);
-    const canon = await sf.readFloat32(`${p}.self_attn.canon`);
-    const qkvW = await sf.readFloat32(`${p}.self_attn.qkv_proj.weight`);
-    const oW = await sf.readFloat32(`${p}.self_attn.o_proj.weight`);
-    const gateUpW = await sf.readFloat32(`${p}.mlp.gate_up_proj.weight`);
-    const downW = await sf.readFloat32(`${p}.mlp.down_proj.weight`);
+    const embedTokens = await sf.readFloat32('model.embed_tokens.weight');
+    const lmHeadPtr = allocAndCopy(embedTokens);
+    const finalNorm = await sf.readFloat32('model.norm.weight');
+    const finalNormPtr = allocAndCopy(finalNorm);
+    report('embeddings');
 
-    layers.push({
-      inputNorm,
-      inputNormPtr: allocAndCopy(inputNorm),
-      postAttnNorm,
-      postAttnNormPtr: allocAndCopy(postAttnNorm),
-      canon,
-      qkvPtr: allocAndCopy(qkvW),
-      oPtr: allocAndCopy(oW),
-      gateUpPtr: allocAndCopy(gateUpW),
-      downPtr: allocAndCopy(downW),
-    });
-    report(`layer ${i + 1}/${cfg.numHiddenLayers}`);
-  }
+    if (signal?.aborted) throw new Error('Model loading aborted');
+    const bigramKeys = await sf.readInt64AsBigInt('model.ngram.bigram_keys');
+    const bigramRows = await sf.readInt64AsUint32('model.ngram.bigram_rows');
+    const trigramKeys = await sf.readInt64AsBigInt('model.ngram.trigram_keys');
+    const trigramRows = await sf.readInt64AsUint32('model.ngram.trigram_rows');
+    const table = await sf.readFloat32('model.ngram.table');
+    const proj = await sf.readFloat32('model.ngram.proj');
+    report('ngram');
 
-  const qd = cfg.numAttentionHeads * cfg.headDim;
-  const kd = cfg.numKeyValueHeads * cfg.headDim;
-  const qkvDim = qd + 2 * kd;
-  const H = cfg.hiddenSize;
-  const inter = cfg.intermediateSize;
+    const layers: LayerWasmWeights[] = [];
+    for (let i = 0; i < cfg.numHiddenLayers; i++) {
+      if (signal?.aborted) throw new Error('Model loading aborted');
+      const p = `model.layers.${i}`;
+      const inputNorm = await sf.readFloat32(`${p}.input_layernorm.weight`);
+      const postAttnNorm = await sf.readFloat32(`${p}.post_attention_layernorm.weight`);
+      const canon = await sf.readFloat32(`${p}.self_attn.canon`);
+      const qkvW = await sf.readFloat32(`${p}.self_attn.qkv_proj.weight`);
+      const oW = await sf.readFloat32(`${p}.self_attn.o_proj.weight`);
+      const gateUpW = await sf.readFloat32(`${p}.mlp.gate_up_proj.weight`);
+      const downW = await sf.readFloat32(`${p}.mlp.down_proj.weight`);
 
-  // Scratch buffers
-  const xPtr = wasm.allocBytes(Math.max(inter * 2, H) * 4, 16);
-  const yPtr = wasm.allocBytes(cfg.vocabSize * 4, 16);
-  const xMatPtr = wasm.allocBytes(PREFILL_CHUNK * Math.max(inter, H) * 4, 16);
-  const yMatBytes = Math.max(PREFILL_CHUNK * inter * 2, LM_CHUNK * cfg.vocabSize) * 4;
-  const yMatPtr = wasm.allocBytes(yMatBytes, 16);
-  const qMatPtr = wasm.allocBytes(cfg.maxPositionEmbeddings * qd * 4, 16);
-  const kMatPtr = wasm.allocBytes(cfg.maxPositionEmbeddings * kd * 4, 16);
-  const vMatPtr = wasm.allocBytes(cfg.maxPositionEmbeddings * kd * 4, 16);
-  const attnMatPtr = wasm.allocBytes(cfg.maxPositionEmbeddings * qd * 4, 16);
-  const scoresPtr = wasm.allocBytes(cfg.maxPositionEmbeddings * 4, 16);
-
-  // Single-step WASM buffers
-  const hPtr = wasm.allocBytes(H * 4, 16);
-  const normPtr = wasm.allocBytes(H * 4, 16);
-  const qkvRawPtr = wasm.allocBytes(qkvDim * 4, 16);
-  const qStepPtr = wasm.allocBytes(qd * 4, 16);
-  const kStepPtr = wasm.allocBytes(kd * 4, 16);
-  const vStepPtr = wasm.allocBytes(kd * 4, 16);
-  const attnStepPtr = wasm.allocBytes(qd * 4, 16);
-  const oOutPtr = wasm.allocBytes(H * 4, 16);
-  const gateUpStepPtr = wasm.allocBytes(2 * inter * 4, 16);
-  const mlpActPtr = wasm.allocBytes(inter * 4, 16);
-  const ngramBufPtr = wasm.allocBytes(H * 4, 16);
-  const decodeKvBasePtr = wasm.getHeapTop();
-
-  // Precompute RoPE cos/sin table for positions [0..maxPos-1]
-  const halfHd = cfg.headDim >>> 1;
-  const ropeCos = new Float32Array(cfg.maxPositionEmbeddings * halfHd);
-  const ropeSin = new Float32Array(cfg.maxPositionEmbeddings * halfHd);
-  const invFreq = new Float32Array(halfHd);
-  for (let j = 0; j < halfHd; j++) {
-    invFreq[j] = 1.0 / Math.pow(cfg.ropeTheta, (2 * j) / cfg.headDim);
-  }
-  for (let pos = 0; pos < cfg.maxPositionEmbeddings; pos++) {
-    const base = pos * halfHd;
-    for (let j = 0; j < halfHd; j++) {
-      const angle = pos * invFreq[j];
-      ropeCos[base + j] = Math.fround(Math.cos(angle));
-      ropeSin[base + j] = Math.fround(Math.sin(angle));
+      layers.push({
+        inputNorm,
+        inputNormPtr: allocAndCopy(inputNorm),
+        postAttnNorm,
+        postAttnNormPtr: allocAndCopy(postAttnNorm),
+        canon,
+        qkvPtr: allocAndCopy(qkvW),
+        oPtr: allocAndCopy(oW),
+        gateUpPtr: allocAndCopy(gateUpW),
+        downPtr: allocAndCopy(downW),
+      });
+      report(`layer ${i + 1}/${cfg.numHiddenLayers}`);
     }
+
+    const qd = cfg.numAttentionHeads * cfg.headDim;
+    const kd = cfg.numKeyValueHeads * cfg.headDim;
+    const qkvDim = qd + 2 * kd;
+    const H = cfg.hiddenSize;
+    const inter = cfg.intermediateSize;
+
+    // Scratch buffers
+    const xPtr = wasm.allocBytes(Math.max(inter * 2, H) * 4, 16);
+    const yPtr = wasm.allocBytes(cfg.vocabSize * 4, 16);
+    const xMatPtr = wasm.allocBytes(PREFILL_CHUNK * Math.max(inter, H) * 4, 16);
+    const yMatBytes = Math.max(PREFILL_CHUNK * inter * 2, LM_CHUNK * cfg.vocabSize) * 4;
+    const yMatPtr = wasm.allocBytes(yMatBytes, 16);
+    const qMatPtr = wasm.allocBytes(cfg.maxPositionEmbeddings * qd * 4, 16);
+    const kMatPtr = wasm.allocBytes(cfg.maxPositionEmbeddings * kd * 4, 16);
+    const vMatPtr = wasm.allocBytes(cfg.maxPositionEmbeddings * kd * 4, 16);
+    const attnMatPtr = wasm.allocBytes(cfg.maxPositionEmbeddings * qd * 4, 16);
+    const scoresPtr = wasm.allocBytes(cfg.maxPositionEmbeddings * 4, 16);
+
+    // Single-step WASM buffers
+    const hPtr = wasm.allocBytes(H * 4, 16);
+    const normPtr = wasm.allocBytes(H * 4, 16);
+    const qkvRawPtr = wasm.allocBytes(qkvDim * 4, 16);
+    const qStepPtr = wasm.allocBytes(qd * 4, 16);
+    const kStepPtr = wasm.allocBytes(kd * 4, 16);
+    const vStepPtr = wasm.allocBytes(kd * 4, 16);
+    const attnStepPtr = wasm.allocBytes(qd * 4, 16);
+    const oOutPtr = wasm.allocBytes(H * 4, 16);
+    const gateUpStepPtr = wasm.allocBytes(2 * inter * 4, 16);
+    const mlpActPtr = wasm.allocBytes(inter * 4, 16);
+    const ngramBufPtr = wasm.allocBytes(H * 4, 16);
+    const decodeKvBasePtr = wasm.getHeapTop();
+
+    // Precompute RoPE cos/sin table for positions [0..maxPos-1]
+    const halfHd = cfg.headDim >>> 1;
+    const ropeCos = new Float32Array(cfg.maxPositionEmbeddings * halfHd);
+    const ropeSin = new Float32Array(cfg.maxPositionEmbeddings * halfHd);
+    const invFreq = new Float32Array(halfHd);
+    for (let j = 0; j < halfHd; j++) {
+      invFreq[j] = 1.0 / Math.pow(cfg.ropeTheta, (2 * j) / cfg.headDim);
+    }
+    for (let pos = 0; pos < cfg.maxPositionEmbeddings; pos++) {
+      const base = pos * halfHd;
+      for (let j = 0; j < halfHd; j++) {
+        const angle = pos * invFreq[j];
+        ropeCos[base + j] = Math.fround(Math.cos(angle));
+        ropeSin[base + j] = Math.fround(Math.sin(angle));
+      }
+    }
+
+    await wasm.initThreadPool();
+    report('ready');
+
+    return {
+      wasm,
+      weights: {
+        embedTokens,
+        lmHeadPtr,
+        finalNorm,
+        finalNormPtr,
+        ngram: { bigramKeys, bigramRows, trigramKeys, trigramRows, table, proj },
+        layers,
+      },
+      cfg,
+      xPtr,
+      yPtr,
+      xMatPtr,
+      yMatPtr,
+      qMatPtr,
+      kMatPtr,
+      vMatPtr,
+      attnMatPtr,
+      scoresPtr,
+      hPtr,
+      normPtr,
+      qkvRawPtr,
+      qStepPtr,
+      kStepPtr,
+      vStepPtr,
+      attnStepPtr,
+      oOutPtr,
+      gateUpStepPtr,
+      mlpActPtr,
+      ngramBufPtr,
+      decodeKvBasePtr,
+      decodeKvCap: 0,
+      decodeKPtrs: [],
+      decodeVPtrs: [],
+      wasmKvCacheRef: null,
+      wasmKvDocStart: -1,
+      wasmKvNextT: -1,
+      ropeCos,
+      ropeSin,
+      scratch: {
+        h: new Float32Array(H),
+        normBuf: new Float32Array(H),
+        qkvRaw: new Float32Array(qkvDim),
+        qkvConv: new Float32Array(qkvDim),
+        qVec: new Float32Array(qd),
+        kVec: new Float32Array(kd),
+        vVec: new Float32Array(kd),
+        attnOut: new Float32Array(qd),
+        mlpAct: new Float32Array(inter),
+        scores: new Float32Array(cfg.maxPositionEmbeddings),
+        ngramBuf: new Float32Array(H),
+      },
+      prefillScratch: {
+        cap: 0,
+        docStarts: new Int32Array(0),
+        positions: new Int32Array(0),
+        hAll: new Float32Array(0),
+        normAll: new Float32Array(0),
+        qkvAll: new Float32Array(0),
+        qAll: new Float32Array(0),
+        attnAll: new Float32Array(0),
+        mlpAll: new Float32Array(0),
+        lastLogits: new Float32Array(cfg.vocabSize),
+      },
+      swarmScratch: {
+        cap: 0,
+        tPos: new Int32Array(0),
+        docStarts: new Int32Array(0),
+        inDocPos: new Int32Array(0),
+        hBatch: new Float32Array(0),
+        normBatch: new Float32Array(0),
+        qkvBatch: new Float32Array(0),
+        attnBatch: new Float32Array(0),
+        mlpBatch: new Float32Array(0),
+      },
+    };
+  } catch (err) {
+    await wasm.destroy().catch(() => {});
+    throw err;
   }
-
-  report('ready');
-
-  return {
-    wasm,
-    weights: {
-      embedTokens,
-      lmHeadPtr,
-      finalNorm,
-      finalNormPtr,
-      ngram: { bigramKeys, bigramRows, trigramKeys, trigramRows, table, proj },
-      layers,
-    },
-    cfg,
-    xPtr,
-    yPtr,
-    xMatPtr,
-    yMatPtr,
-    qMatPtr,
-    kMatPtr,
-    vMatPtr,
-    attnMatPtr,
-    scoresPtr,
-    hPtr,
-    normPtr,
-    qkvRawPtr,
-    qStepPtr,
-    kStepPtr,
-    vStepPtr,
-    attnStepPtr,
-    oOutPtr,
-    gateUpStepPtr,
-    mlpActPtr,
-    ngramBufPtr,
-    decodeKvBasePtr,
-    decodeKvCap: 0,
-    decodeKPtrs: [],
-    decodeVPtrs: [],
-    wasmKvCacheRef: null,
-    wasmKvDocStart: -1,
-    wasmKvNextT: -1,
-    ropeCos,
-    ropeSin,
-    scratch: {
-      h: new Float32Array(H),
-      normBuf: new Float32Array(H),
-      qkvRaw: new Float32Array(qkvDim),
-      qkvConv: new Float32Array(qkvDim),
-      qVec: new Float32Array(qd),
-      kVec: new Float32Array(kd),
-      vVec: new Float32Array(kd),
-      attnOut: new Float32Array(qd),
-      mlpAct: new Float32Array(inter),
-      scores: new Float32Array(cfg.maxPositionEmbeddings),
-      ngramBuf: new Float32Array(H),
-    },
-  };
 }
 
 export interface CpuKvCache {
@@ -755,6 +807,52 @@ function forwardStepCachedGreedy(
   return ctx.wasm.argmax(ctx.yPtr, ctx.cfg.vocabSize);
 }
 
+function ensureBorisPrefillScratch(ctx: Boris2CpuContext, nTokens: number) {
+  const ps = ctx.prefillScratch;
+  if (nTokens <= ps.cap) return ps;
+  const { cfg } = ctx;
+  const H = cfg.hiddenSize;
+  const hd = cfg.headDim;
+  const qd = cfg.numAttentionHeads * hd;
+  const kd = cfg.numKeyValueHeads * hd;
+  const qkvDim = qd + 2 * kd;
+  const inter = cfg.intermediateSize;
+  const nextCap = Math.min(cfg.maxPositionEmbeddings, Math.max(nTokens, ps.cap * 2, 128));
+  ps.cap = nextCap;
+  ps.docStarts = new Int32Array(nextCap);
+  ps.positions = new Int32Array(nextCap);
+  ps.hAll = new Float32Array(nextCap * H);
+  ps.normAll = new Float32Array(nextCap * H);
+  ps.qkvAll = new Float32Array(nextCap * qkvDim);
+  ps.qAll = new Float32Array(nextCap * qd);
+  ps.attnAll = new Float32Array(nextCap * qd);
+  ps.mlpAll = new Float32Array(nextCap * inter);
+  return ps;
+}
+
+function ensureBorisSwarmScratch(ctx: Boris2CpuContext, B: number) {
+  const ss = ctx.swarmScratch;
+  if (B <= ss.cap) return ss;
+  const { cfg } = ctx;
+  const H = cfg.hiddenSize;
+  const hd = cfg.headDim;
+  const qd = cfg.numAttentionHeads * hd;
+  const kd = cfg.numKeyValueHeads * hd;
+  const qkvDim = qd + 2 * kd;
+  const inter = cfg.intermediateSize;
+  const nextCap = Math.max(B, ss.cap * 2, 8);
+  ss.cap = nextCap;
+  ss.tPos = new Int32Array(nextCap);
+  ss.docStarts = new Int32Array(nextCap);
+  ss.inDocPos = new Int32Array(nextCap);
+  ss.hBatch = new Float32Array(nextCap * H);
+  ss.normBatch = new Float32Array(nextCap * H);
+  ss.qkvBatch = new Float32Array(nextCap * qkvDim);
+  ss.attnBatch = new Float32Array(nextCap * qd);
+  ss.mlpBatch = new Float32Array(nextCap * inter);
+  return ss;
+}
+
 /**
  * Batched prefill forward pass over `ids[0..nTokens-1]` using L2-tiled WASM SIMD GEMM.
  * Processes chunks of PREFILL_CHUNK tokens cleanly while maintaining exact per-token
@@ -777,9 +875,10 @@ export function forwardPrefillBatch(
   const scale = 1.0 / Math.sqrt(hd);
   const kvRatio = cfg.numAttentionHeads / cfg.numKeyValueHeads;
 
+  const ps = ensureBorisPrefillScratch(ctx, nTokens);
+  const { docStarts, positions, hAll, normAll, qkvAll, qAll, attnAll, mlpAll } = ps;
+
   // Track docStart and pos for every token [0..nTokens-1]
-  const docStarts = new Int32Array(nTokens);
-  const positions = new Int32Array(nTokens);
   let curDocStart = 0;
   for (let t = 0; t < nTokens; t++) {
     if (t === 0 || (cfg.eosResetsContext && ids[t - 1] === cfg.eosTokenId)) {
@@ -790,7 +889,6 @@ export function forwardPrefillBatch(
   }
   cache.docStart = curDocStart;
 
-  const hAll = new Float32Array(nTokens * H);
   for (let t = 0; t < nTokens; t++) {
     const tid = ids[t];
     if (!Number.isInteger(tid) || tid < 0 || tid >= cfg.vocabSize) {
@@ -799,11 +897,6 @@ export function forwardPrefillBatch(
     hAll.set(weights.embedTokens.subarray(tid * H, (tid + 1) * H), t * H);
   }
 
-  const normAll = new Float32Array(nTokens * H);
-  const qkvAll = new Float32Array(nTokens * qkvDim);
-  const qAll = new Float32Array(nTokens * qd);
-  const attnAll = new Float32Array(nTokens * qd);
-  const mlpAll = new Float32Array(nTokens * inter);
   const qkvConv = scratch.qkvConv;
   const ngramBuf = scratch.ngramBuf;
 
@@ -894,7 +987,7 @@ export function forwardPrefillBatch(
     const vBaseWasm = ctx.vMatPtr >>> 2;
     const aBaseWasm = ctx.attnMatPtr >>> 2;
 
-    f32.set(qAll, qBaseWasm);
+    f32.set(qAll.subarray(0, nTokens * qd), qBaseWasm);
     f32.set(kCache.subarray(0, nTokens * kd), kBaseWasm);
     f32.set(vCache.subarray(0, nTokens * kd), vBaseWasm);
 
@@ -1037,7 +1130,8 @@ async function forwardPrefillBatchAsync(
   cache: CpuKvCache,
   ids: ArrayLike<number>,
   nTokens: number,
-  shouldAbort: () => boolean
+  shouldAbort: () => boolean,
+  reuseLogitsOut?: Float32Array
 ): Promise<{ lastLogits: Float32Array; aborted: boolean }> {
   const { cfg, weights, scratch } = ctx;
   const H = cfg.hiddenSize;
@@ -1049,8 +1143,9 @@ async function forwardPrefillBatchAsync(
   const scale = 1.0 / Math.sqrt(hd);
   const kvRatio = cfg.numAttentionHeads / cfg.numKeyValueHeads;
 
-  const docStarts = new Int32Array(nTokens);
-  const positions = new Int32Array(nTokens);
+  const ps = ensureBorisPrefillScratch(ctx, nTokens);
+  const { docStarts, positions, hAll, normAll, qkvAll, qAll, attnAll, mlpAll } = ps;
+
   let curDocStart = 0;
   for (let t = 0; t < nTokens; t++) {
     if (t === 0 || (cfg.eosResetsContext && ids[t - 1] === cfg.eosTokenId)) {
@@ -1061,7 +1156,6 @@ async function forwardPrefillBatchAsync(
   }
   cache.docStart = curDocStart;
 
-  const hAll = new Float32Array(nTokens * H);
   for (let t = 0; t < nTokens; t++) {
     const tid = ids[t];
     if (!Number.isInteger(tid) || tid < 0 || tid >= cfg.vocabSize) {
@@ -1070,11 +1164,6 @@ async function forwardPrefillBatchAsync(
     hAll.set(weights.embedTokens.subarray(tid * H, (tid + 1) * H), t * H);
   }
 
-  const normAll = new Float32Array(nTokens * H);
-  const qkvAll = new Float32Array(nTokens * qkvDim);
-  const qAll = new Float32Array(nTokens * qd);
-  const attnAll = new Float32Array(nTokens * qd);
-  const mlpAll = new Float32Array(nTokens * inter);
   const qkvConv = scratch.qkvConv;
   const ngramBuf = scratch.ngramBuf;
 
@@ -1166,7 +1255,7 @@ async function forwardPrefillBatchAsync(
     const aBaseWasm = ctx.attnMatPtr >>> 2;
     const sBaseWasm = ctx.scoresPtr >>> 2;
 
-    f32.set(qAll, qBaseWasm);
+    f32.set(qAll.subarray(0, nTokens * qd), qBaseWasm);
     f32.set(kCache.subarray(0, nTokens * kd), kBaseWasm);
     f32.set(vCache.subarray(0, nTokens * kd), vBaseWasm);
 
@@ -1253,7 +1342,7 @@ async function forwardPrefillBatchAsync(
   cache.length = nTokens;
   rmsnormInto(hAll, (nTokens - 1) * H, weights.finalNorm, scratch.normBuf, 0, H, cfg.rmsNormEps);
   const logitsView = wasmGemv(ctx, weights.lmHeadPtr, scratch.normBuf, 0, H, cfg.vocabSize);
-  const lastLogits = new Float32Array(cfg.vocabSize);
+  const lastLogits = reuseLogitsOut ?? new Float32Array(cfg.vocabSize);
   lastLogits.set(logitsView);
   return { lastLogits, aborted: false };
 }
@@ -1281,6 +1370,10 @@ export class Boris2CpuEngine implements InferenceEngine {
   }
 
   public async load(onProgress: (p: LoadProgress) => void, signal?: AbortSignal): Promise<void> {
+    if (this.ctx) {
+      await this.ctx.wasm.destroy();
+      this.ctx = null;
+    }
     this.status = { ...this.status, modelId: this.manifest.id, state: 'loading', error: undefined };
     try {
       if (signal?.aborted) throw new Error('Model loading aborted');
@@ -1319,6 +1412,9 @@ export class Boris2CpuEngine implements InferenceEngine {
         message: `${this.manifest.displayName} WASM/CPU runtime ready`,
       });
     } catch (err) {
+      if (this.ctx) {
+        await this.ctx.wasm.destroy().catch(() => {});
+      }
       this.ctx = null;
       this.tokenizer = null;
       const msg = err instanceof Error ? err.message : String(err);
@@ -1374,7 +1470,8 @@ export class Boris2CpuEngine implements InferenceEngine {
           cache,
           ids,
           req.promptIds.length,
-          () => this.aborted
+          () => this.aborted,
+          onPrefillLogits ? undefined : this.ctx.prefillScratch.lastLogits
         );
         if (prefillRes.aborted || this.aborted) {
           finishReason = 'abort';
@@ -1621,6 +1718,8 @@ export class Boris2CpuEngine implements InferenceEngine {
         done: boolean;
         promptTokens: number;
         cache: CpuKvCache;
+        fastGreedy: boolean;
+        greedyNextId: number;
         lastLogits: Float32Array;
         randomFn: () => number;
       }
@@ -1634,10 +1733,12 @@ export class Boris2CpuEngine implements InferenceEngine {
           baseCache,
           grp.promptIds,
           grp.promptIds.length,
-          () => this.aborted
+          () => this.aborted,
+          this.ctx.prefillScratch.lastLogits
         );
         if (prefill.aborted || this.aborted) break;
 
+        let groupGreedyNextId = -1;
         for (let k = 0; k < grp.indices.length; k++) {
           const specIdx = grp.indices[k];
           const spec = req.candidates[specIdx];
@@ -1650,6 +1751,26 @@ export class Boris2CpuEngine implements InferenceEngine {
             k === grp.indices.length - 1
               ? baseCache
               : cloneCpuKvCache(baseCache, cfg, grp.maxTotal);
+          const hasRepPenalty = (spec.repetitionPenalty ?? 1.0) > 1.0;
+          const isGreedy =
+            spec.doSample === false ||
+            spec.temperature <= 0 ||
+            !Number.isFinite(spec.temperature);
+          const fastGreedy = isGreedy && !hasRepPenalty;
+
+          if (fastGreedy && groupGreedyNextId < 0) {
+            const yBase = this.ctx.yPtr >>> 2;
+            const f32 = this.ctx.wasm.f32View();
+            f32.set(prefill.lastLogits, yBase);
+            if (defaultSuppress && defaultSuppress.length > 0) {
+              applySuppressedTokensInPlace(
+                f32.subarray(yBase, yBase + cfg.vocabSize),
+                defaultSuppress
+              );
+            }
+            groupGreedyNextId = this.ctx.wasm.argmax(this.ctx.yPtr, cfg.vocabSize);
+          }
+
           slots[specIdx] = {
             id: spec.id,
             specIdx,
@@ -1660,12 +1781,14 @@ export class Boris2CpuEngine implements InferenceEngine {
             streamDec: this.tokenizer.createStreamingDecoder({ skipSpecialTokens: false }),
             rawText: '',
             emittedClean: '',
-            finishReason: maxNew === 0 ? 'length' : 'length',
+            finishReason: 'length',
             looped: false,
             done: maxNew === 0,
             promptTokens: spec.promptIds.length,
             cache,
-            lastLogits: new Float32Array(prefill.lastLogits),
+            fastGreedy,
+            greedyNextId: fastGreedy ? groupGreedyNextId : -1,
+            lastLogits: fastGreedy ? new Float32Array(0) : new Float32Array(prefill.lastLogits),
             randomFn:
               spec.seed != null && Number.isFinite(spec.seed)
                 ? createSeededRandom(spec.seed)
@@ -1677,27 +1800,32 @@ export class Boris2CpuEngine implements InferenceEngine {
       const decodeStart = performance.now();
       let lastYieldMs = decodeStart;
       let totalTokens = 0;
+      const decodeSlots: CpuSwarmSlot[] = [];
+      const greedyMask = new Uint8Array(req.candidates.length);
+      const greedyOut = new Int32Array(req.candidates.length);
 
       for (let step = 0; !this.aborted; step++) {
         let activeCount = 0;
-        const decodeSlots: CpuSwarmSlot[] = [];
+        decodeSlots.length = 0;
         for (const slot of slots) {
           if (!slot || slot.done) continue;
           activeCount++;
           const spec = req.candidates[slot.specIdx];
-          const nextId = sampleFromLogits(
-            slot.lastLogits,
-            {
-              doSample: spec.doSample,
-              temperature: spec.temperature,
-              topP: spec.topP,
-              topK: spec.topK,
-              repetitionPenalty: spec.repetitionPenalty,
-              recentTokenIds: slot.ids,
-              suppressTokenIds: defaultSuppress,
-            },
-            slot.randomFn
-          );
+          const nextId = slot.fastGreedy
+            ? slot.greedyNextId
+            : sampleFromLogits(
+                slot.lastLogits,
+                {
+                  doSample: spec.doSample,
+                  temperature: spec.temperature,
+                  topP: spec.topP,
+                  topK: spec.topK,
+                  repetitionPenalty: spec.repetitionPenalty,
+                  recentTokenIds: slot.ids,
+                  suppressTokenIds: defaultSuppress,
+                },
+                slot.randomFn
+              );
 
           slot.generatedIds.push(nextId);
           slot.ids.push(nextId);
@@ -1752,15 +1880,44 @@ export class Boris2CpuEngine implements InferenceEngine {
 
         if (decodeSlots.length === 1) {
           const onlySlot = decodeSlots[0];
-          onlySlot.lastLogits = forwardStepCached(
-            this.ctx,
-            onlySlot.cache,
-            onlySlot.ids,
-            onlySlot.ids.length - 1,
-            true
-          );
+          if (onlySlot.fastGreedy) {
+            onlySlot.greedyNextId = forwardStepCachedGreedy(
+              this.ctx,
+              onlySlot.cache,
+              onlySlot.ids,
+              onlySlot.ids.length - 1,
+              defaultSuppress
+            );
+          } else {
+            onlySlot.lastLogits = forwardStepCached(
+              this.ctx,
+              onlySlot.cache,
+              onlySlot.ids,
+              onlySlot.ids.length - 1,
+              true
+            );
+          }
         } else if (decodeSlots.length > 1) {
-          forwardSwarmStepBatchBoris2(this.ctx, decodeSlots);
+          let anyGreedy = false;
+          for (let i = 0; i < decodeSlots.length; i++) {
+            const g = decodeSlots[i].fastGreedy ? 1 : 0;
+            greedyMask[i] = g;
+            if (g) anyGreedy = true;
+          }
+          forwardSwarmStepBatchBoris2(
+            this.ctx,
+            decodeSlots,
+            anyGreedy
+              ? { greedyMask, greedyOut, suppressTokenIds: defaultSuppress }
+              : undefined
+          );
+          if (anyGreedy) {
+            for (let i = 0; i < decodeSlots.length; i++) {
+              if (greedyMask[i]) {
+                decodeSlots[i].greedyNextId = greedyOut[i];
+              }
+            }
+          }
         }
 
         const now = performance.now();
@@ -1859,7 +2016,8 @@ export class Boris2CpuEngine implements InferenceEngine {
       cache,
       clampedIds,
       clampedIds.length,
-      () => this.aborted
+      () => this.aborted,
+      this.ctx.prefillScratch.lastLogits
     );
     if (prefillRes.aborted || prefillRes.lastLogits.length === 0) {
       return req.optionTokenIds.map(() => 1 / req.optionTokenIds.length);
@@ -1879,8 +2037,12 @@ export class Boris2CpuEngine implements InferenceEngine {
 
   public async unload(): Promise<void> {
     this.aborted = false;
+    const prev = this.ctx;
     this.ctx = null;
     this.tokenizer = null;
+    if (prev) {
+      await prev.wasm.destroy();
+    }
     this.status = {
       state: 'uninitialized',
       modelId: this.manifest.id,
@@ -1902,9 +2064,16 @@ export interface Boris2SwarmBatchSlot {
   lastLogits: Float32Array;
 }
 
+export interface CpuSwarmStepOptions {
+  greedyMask?: Uint8Array;
+  greedyOut?: Int32Array;
+  suppressTokenIds?: number[];
+}
+
 export function forwardSwarmStepBatchBoris2(
   ctx: Boris2CpuContext,
-  slots: Boris2SwarmBatchSlot[]
+  slots: Boris2SwarmBatchSlot[],
+  options?: CpuSwarmStepOptions
 ): void {
   const { cfg, weights, scratch, wasm } = ctx;
   const B = slots.length;
@@ -1919,10 +2088,8 @@ export function forwardSwarmStepBatchBoris2(
 
   ctx.wasmKvNextT = -1;
 
-  const tPos = new Int32Array(B);
-  const docStarts = new Int32Array(B);
-  const inDocPos = new Int32Array(B);
-  const hBatch = new Float32Array(B * H);
+  const ss = ensureBorisSwarmScratch(ctx, B);
+  const { tPos, docStarts, inDocPos, hBatch, normBatch, qkvBatch, attnBatch, mlpBatch } = ss;
 
   for (let b = 0; b < B; b++) {
     const slot = slots[b];
@@ -1942,10 +2109,6 @@ export function forwardSwarmStepBatchBoris2(
     hBatch.set(weights.embedTokens.subarray(tokenId * H, (tokenId + 1) * H), b * H);
   }
 
-  const normBatch = new Float32Array(B * H);
-  const qkvBatch = new Float32Array(B * qkvDim);
-  const attnBatch = new Float32Array(B * qd);
-  const mlpBatch = new Float32Array(B * inter);
   const { qkvConv, ngramBuf } = scratch;
   const kStrideBytes = kd * 4;
 
@@ -2126,6 +2289,9 @@ export function forwardSwarmStepBatchBoris2(
     rmsnormInto(hBatch, b * H, weights.finalNorm, normBatch, b * H, H, cfg.rmsNormEps);
   }
 
+  const gMask = options?.greedyMask;
+  const gOut = options?.greedyOut;
+  const suppressIds = options?.suppressTokenIds;
   for (let off = 0; off < B; off += LM_CHUNK) {
     const cnt = Math.min(LM_CHUNK, B - off);
     const lv = wasmGemmChunk(
@@ -2137,7 +2303,18 @@ export function forwardSwarmStepBatchBoris2(
       cnt
     );
     for (let b = 0; b < cnt; b++) {
-      slots[off + b].lastLogits.set(lv.subarray(b * cfg.vocabSize, (b + 1) * cfg.vocabSize));
+      const slotIdx = off + b;
+      if (gMask && gOut && gMask[slotIdx]) {
+        if (suppressIds && suppressIds.length > 0) {
+          applySuppressedTokensInPlace(
+            lv.subarray(b * cfg.vocabSize, (b + 1) * cfg.vocabSize),
+            suppressIds
+          );
+        }
+        gOut[slotIdx] = wasm.argmax(ctx.yMatPtr + b * cfg.vocabSize * 4, cfg.vocabSize);
+      } else {
+        slots[slotIdx].lastLogits.set(lv.subarray(b * cfg.vocabSize, (b + 1) * cfg.vocabSize));
+      }
     }
   }
 }
