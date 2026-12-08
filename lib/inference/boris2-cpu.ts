@@ -16,6 +16,7 @@ import { StopStringMatcher } from './stop-matcher';
 import {
   applySuppressedTokensInPlace,
   createSeededRandom,
+  hasRepetitionDoomLoop,
   isLoopedTokenSequence,
   sampleFromLogits,
 } from './sampling';
@@ -1456,6 +1457,7 @@ export class Boris2CpuEngine implements InferenceEngine {
     const cache = createCpuKvCache(cfg, maxTotal);
 
     let finishReason: GenerationResult['finishReason'] = 'length';
+    let stopReasonDetail: string | undefined;
     let rawText = '';
     let emittedClean = '';
 
@@ -1570,6 +1572,12 @@ export class Boris2CpuEngine implements InferenceEngine {
           finishReason = 'stop';
           break;
         }
+        if (generatedIds.length >= 16 && hasRepetitionDoomLoop(generatedIds, 8)) {
+          rawText += streamDec.flush();
+          finishReason = 'stop';
+          stopReasonDetail = 'Stopped early: detected 8× repetition doom-loop.';
+          break;
+        }
         if (step + 1 >= maxNew) {
           finishReason = 'length';
           break;
@@ -1644,6 +1652,7 @@ export class Boris2CpuEngine implements InferenceEngine {
         rawText,
         cleanText: emittedClean,
         finishReason,
+        ...(stopReasonDetail ? { stopReasonDetail } : {}),
         promptTokens: req.promptIds.length,
         generatedTokens: generatedIds.length,
         ttftMs,

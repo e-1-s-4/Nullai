@@ -464,4 +464,9 @@ test('computeYarnRopeTables applies YaRN mscale and interpolation factor accurat
   const expectedMscale = 0.1 * Math.log(16.0) + 1.0;
   assert.ok(Math.abs(yarnTables.ropeCos[0] - expectedMscale) < 1e-5);
   assert.ok(Math.abs(yarnTables.ropeSin[0]) < 1e-6);
+
+  assert.throws(
+    () => createKlmCpuCache(yarnCfg, Number.MAX_SAFE_INTEGER),
+    /Insufficient browser memory to allocate/
+  );
 });

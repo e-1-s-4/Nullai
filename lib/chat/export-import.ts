@@ -117,6 +117,7 @@ const MetadataSchema = z
     totalMs: z.number(),
     thinkingDurationMs: z.number().optional(),
     finishReason: z.enum(['stop', 'length', 'abort', 'error']).optional(),
+    stopReasonDetail: z.string().optional(),
     multiTurnUsed: z.boolean().optional(),
     previousMessagesIncluded: z.number().optional(),
     reasoningEnabled: z.boolean().optional(),

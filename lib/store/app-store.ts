@@ -52,7 +52,11 @@ import {
   type StorageQuotaInfo,
 } from '../inference/opfs-storage';
 import { inferenceClient } from '../inference/client';
-import { runAgentSwarm, type SwarmLiveProgress } from '../inference/agent-swarm';
+import {
+  runAgentSwarm,
+  shouldOmitToolsForPureReasoning,
+  type SwarmLiveProgress,
+} from '../inference/agent-swarm';
 import type { BackendKind, EngineStatus, LoadProgress } from '../inference/types';
 import {
   getModelLoadTotalSteps,
@@ -1590,11 +1594,20 @@ async function executeSlotTrajectory({
       return ids.length;
     };
 
+    const priorHadToolActivity = priorNodes.some((n) => Boolean(n.steps && n.steps.length > 0));
+    const activeToolsForTurn = shouldOmitToolsForPureReasoning(
+      userPromptText,
+      enabledTools,
+      targetModelId,
+      priorHadToolActivity
+    )
+      ? []
+      : enabledTools;
     const toolsSysPrompt =
-      enabledTools.length > 0 ? buildToolsSystemPrompt(enabledTools) : '';
+      activeToolsForTurn.length > 0 ? buildToolsSystemPrompt(activeToolsForTurn) : '';
     const intermediateToolMessages: Array<{ role: 'assistant' | 'tool'; content: string }> = [];
     const steps: ToolStep[] = [];
-    const maxRounds = enabledTools.length > 0 ? 4 : 1;
+    const maxRounds = activeToolsForTurn.length > 0 ? 4 : 1;
 
     let totalGeneratedTokens = 0;
     let totalMs = 0;
@@ -1603,6 +1616,8 @@ async function executeSlotTrajectory({
     let firstRoundTtftMs = 0;
     let lastTps = 0;
     let lastFinishReason: 'stop' | 'length' | 'abort' | 'error' = 'stop';
+    let lastStopReasonDetail: string | undefined;
+    let unknownToolErrorCount = 0;
     let lastBackend: BackendKind = get().engineStatus.backend ?? 'wasm-cpu';
     let finalRawContent = '';
     let accumulatedThinking = '';
@@ -1799,6 +1814,9 @@ async function executeSlotTrajectory({
       if (round === 0) firstRoundTtftMs = genResult.ttftMs;
       lastBackend = genResult.backend;
       lastFinishReason = genResult.finishReason;
+      if (genResult.stopReasonDetail) {
+        lastStopReasonDetail = genResult.stopReasonDetail;
+      }
 
       const cleanRoundBody = genResult.cleanText ?? roundPlainBuffer;
       const rawCandidate = (exactBuilt.assistantOpeningPrefix || '') + cleanRoundBody;
@@ -1828,7 +1846,8 @@ async function executeSlotTrajectory({
       }
 
       if (
-        enabledTools.length === 0 ||
+        activeToolsForTurn.length === 0 ||
+        genResult.stopReasonDetail ||
         genResult.finishReason === 'abort' ||
         userAbortedGeneration
       ) {
@@ -1884,7 +1903,7 @@ async function executeSlotTrajectory({
         const outcome = await executeToolCall(
           call.name,
           call.arguments,
-          enabledTools,
+          activeToolsForTurn,
           roundThinking || finalThinking,
           activeGenerationAbortController?.signal
         );
@@ -1895,6 +1914,16 @@ async function executeSlotTrajectory({
           break;
         }
         roundToolOutputs.push(outcome.modelText);
+        if (
+          outcome.step.status === 'error' &&
+          /Error: no tool named|unsupported tool|unknown tool/i.test(outcome.modelText)
+        ) {
+          unknownToolErrorCount += 1;
+          if (unknownToolErrorCount >= 2) {
+            limitHit = true;
+            break;
+          }
+        }
       }
 
       if (limitHit || roundToolOutputs.length === 0 || userAbortedGeneration) {
@@ -1945,6 +1974,7 @@ async function executeSlotTrajectory({
       totalMs,
       ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
       finishReason: lastFinishReason,
+      ...(lastStopReasonDetail ? { stopReasonDetail: lastStopReasonDetail } : {}),
       multiTurnUsed: settings.multiTurnEnabled,
       previousMessagesIncluded,
       reasoningEnabled: manifest.isReasoningModel ? resolved.reasoningEnabled : undefined,

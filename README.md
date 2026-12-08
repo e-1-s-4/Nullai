@@ -38,7 +38,7 @@ All tokenization, neural network inference (`float32` on **WebGPU** or **WebAsse
 - **Local Persistence, Search, PWA & Diagnostics**
   - Versioned IndexedDB persistence (`DB_VERSION = 4` in `lib/chat/db.ts`) with non-destructive `v1/v2/v3 -> v4` migration, persistent `preferredBackend`, and reload recovery (`streaming -> interrupted`).
   - Instant client-side `MiniSearch` full-text search (`Ctrl/Cmd+K`), JSON (`zod`-validated) & Markdown export/import, and complete local wipe.
-  - Offline Service Worker (`public/sw.js`, `null-ai-shell-v9`) with `/Nullai/` GitHub Pages base-path propagation (`next.config.ts`) and `/diagnostics` verification suite (PyTorch FP32 reference fixtures for `Boris-2-Think`, `Boris-2`, and `KLM 1.6`; native browser ChatML & cache equivalence self-check for `KLM 1.6 Chat`).
+  - Offline Service Worker (`public/sw.js`, `null-ai-shell-v11`) with `/Nullai/` GitHub Pages base-path propagation (`next.config.ts`) and `/diagnostics` verification suite (PyTorch FP32 reference fixtures for `Boris-2-Think`, `Boris-2`, and `KLM 1.6`; native browser ChatML & cache equivalence self-check for `KLM 1.6 Chat`).
 
 ---
 
@@ -67,7 +67,7 @@ All tokenization, neural network inference (`float32` on **WebGPU** or **WebAsse
 
 - **Zero backend & zero telemetry:** Pure static export (`output: 'export'`).
 - **Offline-first network boundary:** Only explicit user-triggered model downloads connect to Hugging Face (`https://huggingface.co`, `https://*.huggingface.co`, `https://*.hf.co`). External web tools (`Wikipedia`, `DuckDuckGo`, `Open-Meteo`) are **off by default** and opt-in only.
-- **Strict CSP & Markdown sanitization:** Defined in `public/_headers`; Markdown blocks external `<img>` auto-fetching and renders unsafe links as inert `<span>` nodes.
+- **CSP & Markdown sanitization:** Shipped via `<meta http-equiv="Content-Security-Policy">` in `app/layout.tsx` (active on GitHub Pages, where `public/_headers` is ignored) plus HTTP headers in `public/_headers` (adding `frame-ancestors 'none'`, `X-Frame-Options: DENY`, and `application/wasm` MIME on hosts that honor `_headers`); Markdown blocks external `<img>` auto-fetching and renders unsafe links as inert `<span>` nodes.
 
 See [`docs/PRIVACY.md`](docs/PRIVACY.md) for details.
 
@@ -86,7 +86,7 @@ npm ci                 # Install dependencies from package-lock.json
 npm run dev            # Local dev server at http://localhost:3000
 npm run lint           # ESLint check
 npx tsc --noEmit       # TypeScript typecheck
-npm test               # Unit test suite (10 suites, 51 tests)
+npm test               # Unit test suite (10 suites, 55 tests)
 npm run build          # Static production export -> ./out
 npm run build:gh-pages # Static export with GITHUB_PAGES=true (/Nullai base path)
 npm start              # Serve ./out locally via scripts/serve-static.mjs
@@ -101,7 +101,7 @@ npm run test:parity:boris2  # Runs Boris-2 parity (6 prompts)
 npm run test:parity:klm     # Runs KLM 1.6 parity (6 prompts)
 ```
 
-*(Note: `npm run test:parity*` requires cached model weights under `.cache/`; in `npm test`, 50/51 tests execute offline and 1 optional local HF tokenizer parity check skips cleanly if `.cache/boris2/tokenizer.json` is not present.)*
+*(Note: `npm run test:parity*` requires cached model weights under `.cache/`; in `npm test`, 54/55 tests execute offline and 1 optional local HF tokenizer parity check skips cleanly if `.cache/boris2/tokenizer.json` is not present.)*
 
 For real GPU WebGPU verification on desktop Chrome/Edge, follow [`docs/MANUAL_TESTING.md`](docs/MANUAL_TESTING.md) via `/diagnostics`.
 
@@ -124,10 +124,10 @@ lib/
   tools/                       # Local calculator/clock & opt-in CORS web/weather tools + SSRF guard
   store/app-store.ts           # Zustand client state & live backend switcher
 public/
-  _headers                     # Static host CSP & WASM MIME headers
-  sw.js                        # Offline PWA service worker (null-ai-shell-v9)
+  _headers                     # Host HTTP headers (CSP, frame-ancestors, X-Frame-Options, WASM MIME for hosts honoring _headers)
+  sw.js                        # Offline PWA service worker (null-ai-shell-v11)
   manifest.json                # Web App Manifest & bundled icons
   fixtures/                    # PyTorch FP32 diagnostics reference fixtures for Boris-2-Think, Boris-2 & KLM 1.6
-tests/                         # 10 unit test suites (51 tests) + 3-model PyTorch parity test
+tests/                         # 10 unit test suites (55 tests) + 3-model PyTorch parity suite (11 test files total)
 docs/                          # Audit, Architecture, Decisions, Inference, Manual Testing, Privacy, Progress & Verification
 ```

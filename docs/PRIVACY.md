@@ -18,10 +18,12 @@
 Once a model is cached in OPFS and optional Internet Tools remain off, Null AI makes **zero** outbound network requests during inference, search, diagnostics, or offline sessions.
 
 ## 3. Content Security Policy (CSP)
-Shipped in `public/_headers`:
+Enforced via `<meta http-equiv="Content-Security-Policy">` in `app/layout.tsx` (active on all static hosts including GitHub Pages, which ignores `public/_headers`):
 ```
-Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://huggingface.co https://*.huggingface.co https://*.hf.co https://en.wikipedia.org https://*.wikipedia.org https://api.duckduckgo.com https://geocoding-api.open-meteo.com https://api.open-meteo.com; worker-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self';
+default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://huggingface.co https://*.huggingface.co https://*.hf.co https://en.wikipedia.org https://*.wikipedia.org https://api.duckduckgo.com https://geocoding-api.open-meteo.com https://api.open-meteo.com; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self';
 ```
+Additionally, `public/_headers` provides full HTTP response headers (for hosts that honor `_headers`, such as Cloudflare Pages and Netlify; ignored by GitHub Pages):
+- Adding `frame-ancestors 'none'` (browsers ignore `frame-ancestors` in `<meta>` CSP), `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `Permissions-Policy`, `COOP/COEP`, and `Content-Type: application/wasm` for `/*.wasm`.
 - `'wasm-unsafe-eval'` permits compiling the bundled WebAssembly SIMD kernel module without enabling `eval()`.
 - Single-threaded WASM (`shared=false`) avoids requiring `COOP`/`COEP` headers, preserving Hugging Face CDN compatibility and static hosting across GitHub Pages, Cloudflare Pages, and Netlify.
 

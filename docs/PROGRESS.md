@@ -4,7 +4,7 @@
 
 | Property | Value |
 |---|---|
-| **Active State** | Post-enhancement & decode optimization pass (4 pinned models) |
+| **Active State** | Final QA & polish pass (4 pinned models, npm/CI/CSP/memory hardening) |
 | **Previous Baseline** | `fix/nullai-overhaul` |
 | **OS / Kernel** | Linux `4.19.0-gvisor` (`x64`) |
 | **Node.js / npm** | `v22.23.5` / `npm 10.9.9` |
@@ -15,7 +15,21 @@
 
 ## 2. Milestones Completed
 
-### Enhancement & Optimization Pass (Latest)
+### Final QA & Polish Pass (Latest)
+1. **Repo & Lockfile Hygiene (`package-lock.json`):**
+   - Removed leftover `bun.lock` and `.bench-tmp.ts`, generated clean `package-lock.json`, and verified `npm ci`.
+2. **8× Repetition Doom-Loop Cutoff & Message Notice (`lib/inference/sampling.ts`, `boris2-*.ts`, `klm-*.ts`, `lib/chat/tree.ts`, `lib/chat/export-import.ts`, `components/MessageItem.tsx`):**
+   - Added `hasRepetitionDoomLoop(ids, 8)` to halt runaway periodic repetition loops cleanly across all four CPU and WebGPU engines, propagate `stopReasonDetail` into `AssistantMetadata` (and strict `zod` export/import schema), and surface an amber notice under the halted assistant message.
+3. **KLM 32K Context Memory Guards (`lib/inference/klm-cpu.ts`, `lib/inference/klm-webgpu.ts`, `types/webgpu.d.ts`):**
+   - Added tight context growth above 2048/4096 tokens (avoiding eager 384 MiB KV jumps), ordered JS scratch buffer reclamation before reallocation, explicit `GPUSupportedLimits` buffer/binding size checks, and WebGPU `out-of-memory` error-scope rollback with clear, actionable browser memory error messages instead of silent truncation or tab crashes.
+4. **KLM 1.6 Chat Tooling & Pure-Reasoning Guards (`lib/inference/agent-swarm.ts`, `lib/store/app-store.ts`):**
+   - Added `shouldOmitToolsForPureReasoning()` so ChatML pure-reasoning turns without prior tool context do not inject tool schemas, bounded repeated unknown-tool loop turns while preserving real-tool recovery errors, and broke the tool loop cleanly if doom-loop cutoff fires.
+5. **GitHub Pages CSP `<meta>` & SW Shell Bump (`app/layout.tsx`, `public/sw.js`):**
+   - Added `<meta http-equiv="Content-Security-Policy">` to `app/layout.tsx` (enforced on GitHub Pages where `public/_headers` is ignored; `frame-ancestors` and security/MIME HTTP headers remain in `public/_headers`), and bumped `public/sw.js` to `null-ai-shell-v11`.
+6. **Test & Verification Refresh (`tests/`):**
+   - Expanded `npm test` to **10 unit suites / 55 tests** (`54 passed, 0 failed, 1 skipped` offline; `55/55` with `.cache/boris2/tokenizer.json` present) plus **1 PyTorch FP32 parity suite** (`tests/inference-parity.test.ts` — `24` prompts across 3 models, `11` test files total), and executed a `KLM 1.6 Chat` Node runtime equivalence spot-check against pinned HF weights.
+
+### Enhancement & Optimization Pass
 1. **Fourth Model Integration (`MinimaLabs/KLM-1.6-Chat`, `lib/model/manifest.ts`, `lib/chat/prompt.ts`, `lib/inference/*`, `app/diagnostics/page.tsx`, `workers/inference.worker.ts`):**
    - Pinned `MinimaLabs/KLM-1.6-Chat` (`klm-1.6-chat`, commit `8fb7672abf4334913d92627c1bd2b568e0c7e5c1`, `396,372,620` B across 5 verified files) with HF `recommendedSettings` (`doSample: true, temperature: 0.7, topP: 0.9, topK: 0, repetitionPenalty: 1.0, maxNewTokens: 4096`), YaRN `factor = 16.0` RoPE scaling (`2048 -> 32768` context), `/think` & `/no_think` prompt directive toggling, XML `<tool_call>` support, stop tokens `[4097, 2]`, and suppressed token IDs `[0, 1, 4100..4159]`.
    - Added native browser ChatML, `/think` / `/no_think`, `<eos>` boundary reset, and deterministic KV/GDN cache equivalence self-diagnostics (`7` tokenizer checks + determinism/stop/abort/context-limit verification) on `/diagnostics/`.

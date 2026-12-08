@@ -28,6 +28,7 @@ import { StopStringMatcher } from './stop-matcher';
 import {
   applySuppressedTokensInPlace,
   createSeededRandom,
+  hasRepetitionDoomLoop,
   isLoopedTokenSequence,
   sampleFromLogits,
 } from './sampling';
@@ -271,23 +272,38 @@ export function createKlmCpuCache(cfg: KlmArchitectureConfig, maxLen = cfg.maxPo
   const gdnWinK: Array<Float32Array | null> = [];
   const gdnWinV: Array<Float32Array | null> = [];
 
-  for (let i = 0; i < cfg.numHiddenLayers; i++) {
-    const isAttn = i % cfg.attentionEvery === cfg.attentionEvery - 1;
-    if (isAttn) {
-      attnK.push(new Float32Array(maxLen * kd));
-      attnV.push(new Float32Array(maxLen * kd));
-      gdnState.push(null);
-      gdnWinQ.push(null);
-      gdnWinK.push(null);
-      gdnWinV.push(null);
-    } else {
-      attnK.push(null);
-      attnV.push(null);
-      gdnState.push(new Float32Array(cfg.gdnHeads * cfg.gdnHeadDim * cfg.gdnHeadDim));
-      gdnWinQ.push(new Float32Array(winLen * inner));
-      gdnWinK.push(new Float32Array(winLen * inner));
-      gdnWinV.push(new Float32Array(winLen * inner));
+  try {
+    for (let i = 0; i < cfg.numHiddenLayers; i++) {
+      const isAttn = i % cfg.attentionEvery === cfg.attentionEvery - 1;
+      if (isAttn) {
+        attnK.push(new Float32Array(maxLen * kd));
+        attnV.push(new Float32Array(maxLen * kd));
+        gdnState.push(null);
+        gdnWinQ.push(null);
+        gdnWinK.push(null);
+        gdnWinV.push(null);
+      } else {
+        attnK.push(null);
+        attnV.push(null);
+        gdnState.push(new Float32Array(cfg.gdnHeads * cfg.gdnHeadDim * cfg.gdnHeadDim));
+        gdnWinQ.push(new Float32Array(winLen * inner));
+        gdnWinK.push(new Float32Array(winLen * inner));
+        gdnWinV.push(new Float32Array(winLen * inner));
+      }
     }
+  } catch (err) {
+    attnK.length = 0;
+    attnV.length = 0;
+    gdnState.length = 0;
+    gdnWinQ.length = 0;
+    gdnWinK.length = 0;
+    gdnWinV.length = 0;
+    const attnLayers = Math.floor(cfg.numHiddenLayers / cfg.attentionEvery);
+    const estMiB = Math.round((attnLayers * 2 * maxLen * kd * 4) / (1024 * 1024));
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Insufficient browser memory to allocate ${maxLen}-token KLM KV cache (~${estMiB} MiB). Reduce Max Tokens or shorten the prompt. (${detail})`
+    );
   }
 
   return {
@@ -479,26 +495,42 @@ export function computeYarnRopeTables(cfg: KlmArchitectureConfig): {
 
 function ensureKlmCpuPrefillScratch(ctx: KlmCpuContext, neededTokens: number): void {
   if (neededTokens <= ctx.attnCap) return;
-  const nextCap = Math.min(
-    ctx.cfg.maxPositionEmbeddings,
-    Math.max(neededTokens, ctx.attnCap * 2)
-  );
+  const clamped = Math.min(ctx.cfg.maxPositionEmbeddings, neededTokens);
+  // Above 2048 tokens, grow tightly to clamped instead of 2x doubling to conserve WASM linear memory.
+  const nextCap =
+    clamped <= 2048
+      ? Math.min(ctx.cfg.maxPositionEmbeddings, Math.max(clamped, ctx.attnCap * 2))
+      : clamped;
   const qd = ctx.cfg.numAttentionHeads * ctx.cfg.headDim;
   const kd = ctx.cfg.numKeyValueHeads * ctx.cfg.headDim;
-  ctx.wasm.setHeapTop(ctx.attnScratchBasePtr);
-  ctx.qMatPtr = ctx.wasm.allocBytes(nextCap * qd * 4, 16);
-  ctx.kMatPtr = ctx.wasm.allocBytes(nextCap * kd * 4, 16);
-  ctx.vMatPtr = ctx.wasm.allocBytes(nextCap * kd * 4, 16);
-  ctx.attnMatPtr = ctx.wasm.allocBytes(nextCap * qd * 4, 16);
-  ctx.scoresPtr = ctx.wasm.allocBytes(nextCap * 4, 16);
-  ctx.decodeBasePtr = ctx.wasm.getHeapTop();
-  ctx.decodeCap = 0;
-  ctx.decodeCacheRef = null;
-  ctx.decodeNextT = -1;
-  if (ctx.scratch.scores.length < nextCap) {
-    ctx.scratch.scores = new Float32Array(nextCap);
+  try {
+    ctx.wasm.setHeapTop(ctx.attnScratchBasePtr);
+    ctx.qMatPtr = ctx.wasm.allocBytes(nextCap * qd * 4, 16);
+    ctx.kMatPtr = ctx.wasm.allocBytes(nextCap * kd * 4, 16);
+    ctx.vMatPtr = ctx.wasm.allocBytes(nextCap * kd * 4, 16);
+    ctx.attnMatPtr = ctx.wasm.allocBytes(nextCap * qd * 4, 16);
+    ctx.scoresPtr = ctx.wasm.allocBytes(nextCap * 4, 16);
+    ctx.decodeBasePtr = ctx.wasm.getHeapTop();
+    ctx.decodeCap = 0;
+    ctx.decodeCacheRef = null;
+    ctx.decodeNextT = -1;
+    if (ctx.scratch.scores.length < nextCap) {
+      ctx.scratch.scores = new Float32Array(nextCap);
+    }
+    ctx.attnCap = nextCap;
+  } catch (err) {
+    ctx.wasm.setHeapTop(ctx.attnScratchBasePtr);
+    ctx.decodeBasePtr = ctx.attnScratchBasePtr;
+    ctx.attnCap = 0;
+    ctx.decodeCap = 0;
+    ctx.decodeCacheRef = null;
+    ctx.decodeNextT = -1;
+    const estMiB = Math.round((nextCap * (2 * qd + 2 * kd + 1) * 4) / (1024 * 1024));
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Insufficient browser memory for ${nextCap}-token WASM prefill scratch (~${estMiB} MiB). Shorten the prompt, disable Multi-turn history, or switch to WebGPU. (${detail})`
+    );
   }
-  ctx.attnCap = nextCap;
 }
 
 export async function loadKlmCpuContext(
@@ -995,19 +1027,33 @@ function ensureKlmDecodeMirror(
   let reallocated = false;
 
   if (t + 1 > ctx.decodeCap) {
-    const nextCap = Math.min(
-      Math.max(cache.maxLen, t + 1),
-      Math.max(t + 1, ctx.decodeCap * 2, 512)
-    );
-    wasm.setHeapTop(ctx.decodeBasePtr);
-    for (let li = 0; li < cfg.numHiddenLayers; li++) {
-      if (weights.blocks[li].isAttention) {
-        ctx.decodeAttnKPtrs[li] = wasm.allocBytes(nextCap * kd * 4, 16);
-        ctx.decodeAttnVPtrs[li] = wasm.allocBytes(nextCap * kd * 4, 16);
+    const targetCap = Math.max(cache.maxLen, t + 1);
+    const nextCap =
+      targetCap <= 4096
+        ? Math.min(targetCap, Math.max(t + 1, ctx.decodeCap * 2, 512))
+        : targetCap;
+    try {
+      wasm.setHeapTop(ctx.decodeBasePtr);
+      for (let li = 0; li < cfg.numHiddenLayers; li++) {
+        if (weights.blocks[li].isAttention) {
+          ctx.decodeAttnKPtrs[li] = wasm.allocBytes(nextCap * kd * 4, 16);
+          ctx.decodeAttnVPtrs[li] = wasm.allocBytes(nextCap * kd * 4, 16);
+        }
       }
+      ctx.decodeCap = nextCap;
+      reallocated = true;
+    } catch (err) {
+      wasm.setHeapTop(ctx.decodeBasePtr);
+      ctx.decodeCap = 0;
+      ctx.decodeCacheRef = null;
+      ctx.decodeNextT = -1;
+      const attnLayers = Math.floor(cfg.numHiddenLayers / cfg.attentionEvery);
+      const estMiB = Math.round((attnLayers * 2 * nextCap * kd * 4) / (1024 * 1024));
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `Insufficient browser memory to mirror ${nextCap}-token WASM KV cache (~${estMiB} MiB). Reduce Max Tokens or shorten the prompt. (${detail})`
+      );
     }
-    ctx.decodeCap = nextCap;
-    reallocated = true;
   }
 
   const cacheChanged =
@@ -1369,6 +1415,35 @@ function forwardKlmStepCachedGreedy(
   return ctx.wasm.argmax(ctx.yPtr, ctx.cfg.vocabSize);
 }
 
+function clearKlmPrefillJsScratch(ctx: KlmCpuContext): void {
+  const ps = ctx.prefillScratch;
+  ps.cap = 0;
+  ps.docStarts = new Int32Array(0);
+  ps.inDocPositions = new Int32Array(0);
+  ps.allSrcValues = new Float32Array(0);
+  ps.allSrcNormed = new Float32Array(0);
+  ps.mixedAll = new Float32Array(0);
+  ps.normAll = new Float32Array(0);
+  ps.mixerOutAll = new Float32Array(0);
+  ps.blockSumAll = new Float32Array(0);
+  ps.vFirstAll = new Float32Array(0);
+  ps.qAttnAll = new Float32Array(0);
+  ps.attnGateAll = new Float32Array(0);
+  ps.attnOutAll = new Float32Array(0);
+  ps.gdnQAll = new Float32Array(0);
+  ps.gdnKAll = new Float32Array(0);
+  ps.gdnVAll = new Float32Array(0);
+  ps.gdnBAll = new Float32Array(0);
+  ps.gdnWAll = new Float32Array(0);
+  ps.gdnF0All = new Float32Array(0);
+  ps.gdnFAll = new Float32Array(0);
+  ps.gdnG0All = new Float32Array(0);
+  ps.gdnG1All = new Float32Array(0);
+  ps.gdnOAll = new Float32Array(0);
+  ps.ffnActAll = new Float32Array(0);
+  ps.ffnDownAll = new Float32Array(0);
+}
+
 function ensureKlmPrefillJsScratch(ctx: KlmCpuContext, nTokens: number) {
   const ps = ctx.prefillScratch;
   if (nTokens <= ps.cap) return ps;
@@ -1380,33 +1455,49 @@ function ensureKlmPrefillJsScratch(ctx: KlmCpuContext, nTokens: number) {
   const gdnHeadDim = cfg.gdnHeadDim;
   const inner = cfg.gdnHeads * gdnHeadDim;
   const inter = cfg.intermediateSize;
-  const nextCap = Math.min(cfg.maxPositionEmbeddings, Math.max(nTokens, ps.cap * 2, 128));
-  ps.cap = nextCap;
-  ps.docStarts = new Int32Array(nextCap);
-  ps.inDocPositions = new Int32Array(nextCap);
-  ps.allSrcValues = new Float32Array(maxSources * nextCap * H);
-  ps.allSrcNormed = new Float32Array(maxSources * nextCap * H);
-  ps.mixedAll = new Float32Array(nextCap * H);
-  ps.normAll = new Float32Array(nextCap * H);
-  ps.mixerOutAll = new Float32Array(nextCap * H);
-  ps.blockSumAll = new Float32Array(nextCap * H);
-  ps.vFirstAll = new Float32Array(nextCap * kd);
-  ps.qAttnAll = new Float32Array(nextCap * qd);
-  ps.attnGateAll = new Float32Array(nextCap * H);
-  ps.attnOutAll = new Float32Array(nextCap * qd);
-  ps.gdnQAll = new Float32Array(nextCap * inner);
-  ps.gdnKAll = new Float32Array(nextCap * inner);
-  ps.gdnVAll = new Float32Array(nextCap * inner);
-  ps.gdnBAll = new Float32Array(nextCap * inner);
-  ps.gdnWAll = new Float32Array(nextCap * inner);
-  ps.gdnF0All = new Float32Array(nextCap * gdnHeadDim);
-  ps.gdnFAll = new Float32Array(nextCap * inner);
-  ps.gdnG0All = new Float32Array(nextCap * gdnHeadDim);
-  ps.gdnG1All = new Float32Array(nextCap * inner);
-  ps.gdnOAll = new Float32Array(nextCap * inner);
-  ps.ffnActAll = new Float32Array(nextCap * inter);
-  ps.ffnDownAll = new Float32Array(nextCap * H);
-  return ps;
+  const clamped = Math.min(cfg.maxPositionEmbeddings, nTokens);
+  // Above 2048 tokens, grow tightly and release old typed arrays first to avoid 2x heap spikes.
+  const nextCap =
+    clamped <= 2048
+      ? Math.min(cfg.maxPositionEmbeddings, Math.max(clamped, ps.cap * 2, 128))
+      : clamped;
+  clearKlmPrefillJsScratch(ctx);
+  try {
+    ps.cap = nextCap;
+    ps.docStarts = new Int32Array(nextCap);
+    ps.inDocPositions = new Int32Array(nextCap);
+    ps.allSrcValues = new Float32Array(maxSources * nextCap * H);
+    ps.allSrcNormed = new Float32Array(maxSources * nextCap * H);
+    ps.mixedAll = new Float32Array(nextCap * H);
+    ps.normAll = new Float32Array(nextCap * H);
+    ps.mixerOutAll = new Float32Array(nextCap * H);
+    ps.blockSumAll = new Float32Array(nextCap * H);
+    ps.vFirstAll = new Float32Array(nextCap * kd);
+    ps.qAttnAll = new Float32Array(nextCap * qd);
+    ps.attnGateAll = new Float32Array(nextCap * H);
+    ps.attnOutAll = new Float32Array(nextCap * qd);
+    ps.gdnQAll = new Float32Array(nextCap * inner);
+    ps.gdnKAll = new Float32Array(nextCap * inner);
+    ps.gdnVAll = new Float32Array(nextCap * inner);
+    ps.gdnBAll = new Float32Array(nextCap * inner);
+    ps.gdnWAll = new Float32Array(nextCap * inner);
+    ps.gdnF0All = new Float32Array(nextCap * gdnHeadDim);
+    ps.gdnFAll = new Float32Array(nextCap * inner);
+    ps.gdnG0All = new Float32Array(nextCap * gdnHeadDim);
+    ps.gdnG1All = new Float32Array(nextCap * inner);
+    ps.gdnOAll = new Float32Array(nextCap * inner);
+    ps.ffnActAll = new Float32Array(nextCap * inter);
+    ps.ffnDownAll = new Float32Array(nextCap * H);
+    return ps;
+  } catch (err) {
+    clearKlmPrefillJsScratch(ctx);
+    const floatsPerTok = 2 * maxSources * H + 5 * H + qd + 2 * kd + 8 * inner + 2 * gdnHeadDim + inter;
+    const estMiB = Math.round((nextCap * floatsPerTok * 4) / (1024 * 1024));
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Insufficient browser memory for ${nextCap}-token CPU prefill scratch (~${estMiB} MiB). Shorten the prompt, disable Multi-turn history, or switch to WebGPU. (${detail})`
+    );
+  }
 }
 
 function ensureKlmSwarmJsScratch(ctx: KlmCpuContext, B: number) {
@@ -2442,6 +2533,7 @@ export class KlmCpuEngine implements InferenceEngine {
     const cache = createKlmCpuCache(cfg, maxTotal);
 
     let finishReason: GenerationResult['finishReason'] = 'length';
+    let stopReasonDetail: string | undefined;
     let rawText = '';
     let emittedClean = '';
 
@@ -2545,6 +2637,12 @@ export class KlmCpuEngine implements InferenceEngine {
           finishReason = 'stop';
           break;
         }
+        if (generatedIds.length >= 16 && hasRepetitionDoomLoop(generatedIds, 8)) {
+          rawText += streamDec.flush();
+          finishReason = 'stop';
+          stopReasonDetail = 'Stopped early: detected 8× repetition doom-loop.';
+          break;
+        }
         if (step + 1 >= maxNew) {
           finishReason = 'length';
           break;
@@ -2617,6 +2715,7 @@ export class KlmCpuEngine implements InferenceEngine {
         rawText,
         cleanText: emittedClean,
         finishReason,
+        ...(stopReasonDetail ? { stopReasonDetail } : {}),
         promptTokens: req.promptIds.length,
         generatedTokens: generatedIds.length,
         ttftMs,

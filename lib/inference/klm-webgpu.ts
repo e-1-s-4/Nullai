@@ -27,6 +27,7 @@ import { Boris2Tokenizer } from './tokenizer';
 import { StopStringMatcher } from './stop-matcher';
 import {
   createSeededRandom,
+  hasRepetitionDoomLoop,
   isLoopedTokenSequence,
   sampleFromLogits,
 } from './sampling';
@@ -3391,82 +3392,122 @@ export class KlmWebGpuEngine implements InferenceEngine {
     const clampedTarget = Math.min(this.cfg.maxPositionEmbeddings, neededLen);
     if (clampedTarget <= this.kvCacheCapacity) return;
 
-    const newCap = Math.min(
-      this.cfg.maxPositionEmbeddings,
-      Math.max(clampedTarget, Math.max(4096, this.kvCacheCapacity * 2))
-    );
+    // Above 4096 tokens, grow tightly to clampedTarget instead of 2x doubling (avoids jumping 16K -> 32K eagerly).
+    const newCap =
+      clampedTarget <= 4096
+        ? Math.min(
+            this.cfg.maxPositionEmbeddings,
+            Math.max(clampedTarget, Math.max(4096, this.kvCacheCapacity * 2))
+          )
+        : clampedTarget;
     const oldBytes = this.kvCacheCapacity * kd * 4;
     const newBytes = newCap * kd * 4;
+    const maxBind = dev.limits?.maxStorageBufferBindingSize ?? Number.MAX_SAFE_INTEGER;
+    const maxBuf = dev.limits?.maxBufferSize ?? Number.MAX_SAFE_INTEGER;
+    if (newBytes > maxBind || newBytes > maxBuf) {
+      throw new Error(
+        `Context length ${newCap} requires ${(newBytes / (1024 * 1024)).toFixed(1)} MiB per attention KV buffer, exceeding this WebGPU adapter's limit (${(Math.min(maxBind, maxBuf) / (1024 * 1024)).toFixed(0)} MiB). Reduce Max Tokens or shorten the prompt.`
+      );
+    }
+
     const S = GPUBufferUsage.STORAGE;
     const CD = GPUBufferUsage.COPY_DST;
     const CS = GPUBufferUsage.COPY_SRC;
 
     const oldBuffers: GPUBuffer[] = [];
-    const enc = dev.createCommandEncoder();
-    const attnQSlice: GPUBufferBinding = { buffer: this.attnProjOutBuf!, offset: 0, size: qd * 4 };
-    const attnKSlice: GPUBufferBinding = {
-      buffer: this.attnProjOutBuf!,
-      offset: qd * 4,
-      size: kd * 4,
-    };
-    const attnVSlice: GPUBufferBinding = {
-      buffer: this.attnProjOutBuf!,
-      offset: (qd + kd) * 4,
-      size: kd * 4,
-    };
+    const staged: Array<{
+      blk: Extract<KlmGpuBlock, { isAttention: true }>;
+      newK: GPUBuffer;
+      newV: GPUBuffer;
+    }> = [];
 
-    for (const blk of this.blocks) {
-      if (!blk.isAttention) continue;
-      const newK = this.createEmptyBuffer(newBytes, S | CS | CD);
-      const newV = this.createEmptyBuffer(newBytes, S | CS | CD);
-      if (oldBytes > 0) {
-        enc.copyBufferToBuffer(blk.kCache, 0, newK, 0, oldBytes);
-        enc.copyBufferToBuffer(blk.vCache, 0, newV, 0, oldBytes);
+    dev.pushErrorScope('out-of-memory');
+    try {
+      const enc = dev.createCommandEncoder();
+      for (const blk of this.blocks) {
+        if (!blk.isAttention) continue;
+        const newK = this.createEmptyBuffer(newBytes, S | CS | CD);
+        const newV = this.createEmptyBuffer(newBytes, S | CS | CD);
+        staged.push({ blk, newK, newV });
+        if (oldBytes > 0) {
+          enc.copyBufferToBuffer(blk.kCache, 0, newK, 0, oldBytes);
+          enc.copyBufferToBuffer(blk.vCache, 0, newV, 0, oldBytes);
+        }
       }
-      oldBuffers.push(blk.kCache, blk.vCache);
-      blk.kCache = newK;
-      blk.vCache = newV;
-      const uAttnStep = blk.isFirstAttn
-        ? this.attnStepFirstUniformBuf!
-        : this.attnStepOtherUniformBuf!;
-      blk.bgAttnPrepQ = dev.createBindGroup({
-        layout: this.pAttnPrepQ.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: uAttnStep } },
-          { binding: 1, resource: attnQSlice },
-          { binding: 4, resource: { buffer: blk.qNorm } },
-          { binding: 8, resource: { buffer: this.qVecBuf! } },
-        ],
-      });
-      blk.bgAttnPrepKv = dev.createBindGroup({
-        layout: this.pAttnPrepKv.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: uAttnStep } },
-          { binding: 2, resource: attnKSlice },
-          { binding: 3, resource: attnVSlice },
-          { binding: 5, resource: { buffer: blk.kNorm } },
-          { binding: 6, resource: { buffer: blk.valueMix } },
-          { binding: 7, resource: { buffer: this.vFirstBuf! } },
-          { binding: 9, resource: { buffer: newK } },
-          { binding: 10, resource: { buffer: newV } },
-        ],
-      });
-      blk.bgAttnStep = dev.createBindGroup({
-        layout: this.pAttnStep.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: uAttnStep } },
-          { binding: 8, resource: { buffer: this.qVecBuf! } },
-          { binding: 9, resource: { buffer: newK } },
-          { binding: 10, resource: { buffer: newV } },
-          { binding: 11, resource: { buffer: this.attnOutBuf! } },
-        ],
-      });
-    }
 
-    dev.queue.submit([enc.finish()]);
-    await dev.queue.onSubmittedWorkDone();
-    for (const b of oldBuffers) b.destroy();
-    this.kvCacheCapacity = newCap;
+      dev.queue.submit([enc.finish()]);
+      const oomErr = await dev.popErrorScope();
+      if (oomErr) {
+        for (const item of staged) {
+          item.newK.destroy();
+          item.newV.destroy();
+        }
+        const totalMiB = Math.round((staged.length * 2 * newBytes) / (1024 * 1024));
+        throw new Error(
+          `Insufficient GPU memory to allocate ${newCap}-token KLM KV cache (~${totalMiB} MiB VRAM). Reduce Max Tokens or shorten the prompt. (${oomErr.message})`
+        );
+      }
+
+      const attnQSlice: GPUBufferBinding = { buffer: this.attnProjOutBuf!, offset: 0, size: qd * 4 };
+      const attnKSlice: GPUBufferBinding = {
+        buffer: this.attnProjOutBuf!,
+        offset: qd * 4,
+        size: kd * 4,
+      };
+      const attnVSlice: GPUBufferBinding = {
+        buffer: this.attnProjOutBuf!,
+        offset: (qd + kd) * 4,
+        size: kd * 4,
+      };
+
+      for (const { blk, newK, newV } of staged) {
+        oldBuffers.push(blk.kCache, blk.vCache);
+        blk.kCache = newK;
+        blk.vCache = newV;
+        const uAttnStep = blk.isFirstAttn
+          ? this.attnStepFirstUniformBuf!
+          : this.attnStepOtherUniformBuf!;
+        blk.bgAttnPrepQ = dev.createBindGroup({
+          layout: this.pAttnPrepQ.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: uAttnStep } },
+            { binding: 1, resource: attnQSlice },
+            { binding: 4, resource: { buffer: blk.qNorm } },
+            { binding: 8, resource: { buffer: this.qVecBuf! } },
+          ],
+        });
+        blk.bgAttnPrepKv = dev.createBindGroup({
+          layout: this.pAttnPrepKv.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: uAttnStep } },
+            { binding: 2, resource: attnKSlice },
+            { binding: 3, resource: attnVSlice },
+            { binding: 5, resource: { buffer: blk.kNorm } },
+            { binding: 6, resource: { buffer: blk.valueMix } },
+            { binding: 7, resource: { buffer: this.vFirstBuf! } },
+            { binding: 9, resource: { buffer: newK } },
+            { binding: 10, resource: { buffer: newV } },
+          ],
+        });
+        blk.bgAttnStep = dev.createBindGroup({
+          layout: this.pAttnStep.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: uAttnStep } },
+            { binding: 8, resource: { buffer: this.qVecBuf! } },
+            { binding: 9, resource: { buffer: newK } },
+            { binding: 10, resource: { buffer: newV } },
+            { binding: 11, resource: { buffer: this.attnOutBuf! } },
+          ],
+        });
+      }
+
+      await dev.queue.onSubmittedWorkDone();
+      for (const b of oldBuffers) b.destroy();
+      this.kvCacheCapacity = newCap;
+    } catch (err) {
+      await dev.popErrorScope().catch(() => null);
+      throw err;
+    }
   }
 
   private writeStepUniforms(t: number, docStart: number): void {
@@ -3902,6 +3943,7 @@ export class KlmWebGpuEngine implements InferenceEngine {
         : this.manifest.suppressedTokenIds;
 
     let finishReason: GenerationResult['finishReason'] = 'length';
+    let stopReasonDetail: string | undefined;
     let rawText = '';
     let emittedClean = '';
     let docStart = 0;
@@ -4008,6 +4050,12 @@ export class KlmWebGpuEngine implements InferenceEngine {
           finishReason = 'stop';
           break;
         }
+        if (generatedIds.length >= 16 && hasRepetitionDoomLoop(generatedIds, 8)) {
+          rawText += streamDec.flush();
+          finishReason = 'stop';
+          stopReasonDetail = 'Stopped early: detected 8× repetition doom-loop.';
+          break;
+        }
         if (step + 1 >= maxNew) {
           finishReason = 'length';
           break;
@@ -4085,6 +4133,7 @@ export class KlmWebGpuEngine implements InferenceEngine {
         rawText,
         cleanText: emittedClean,
         finishReason,
+        ...(stopReasonDetail ? { stopReasonDetail } : {}),
         promptTokens: req.promptIds.length,
         generatedTokens: generatedIds.length,
         ttftMs,

@@ -627,6 +627,11 @@ function AssistantColumn({
           Reached length limit ({metadata.maxNewTokens} tokens).
         </p>
       )}
+      {metadata?.stopReasonDetail && (
+        <p className="mt-2 text-xs text-amber-700 dark:text-amber-400">
+          {metadata.stopReasonDetail}
+        </p>
+      )}
       {status === 'error' && (
         <div role="alert" className="mt-2 flex flex-wrap items-center gap-2 text-xs text-red-600 dark:text-red-400">
           <span>Error: {errorMessage || 'Generation failed.'}</span>

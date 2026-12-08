@@ -8,7 +8,7 @@
 4. `MinimaLabs/KLM-1.6-Chat` (`klm-1.6-chat`, commit `8fb7672abf4334913d92627c1bd2b568e0c7e5c1`)
 
 ## Architecture Overview
-Null AI is a 100% client-side, static-export web application (`output: 'export'`, `trailingSlash: true`) running all inference in a Dedicated Web Worker, caching weights in OPFS, persisting conversations and per-model settings in IndexedDB (`DB_VERSION = 4`), and serving offline routes via Service Worker `null-ai-shell-v9`.
+Null AI is a 100% client-side, static-export web application (`output: 'export'`, `trailingSlash: true`) running all inference in a Dedicated Web Worker, caching weights in OPFS, persisting conversations and per-model settings in IndexedDB (`DB_VERSION = 4`), and serving offline routes via Service Worker `null-ai-shell-v11`.
 
 1. **Model Manifest (`lib/model/manifest.ts`)**: Pinned files, byte sizes, SHA-256 checksums, architecture parameters (including `KLM 1.6 Chat` YaRN `factor = 16.0` for 32K context), HF Model Card `recommendedSettings` + `generationConfigDefaults` + field `provenance`, `limitations`, and `suppressedTokenIds`.
 2. **Inference Core (`lib/inference/`, `workers/inference.worker.ts`)**:

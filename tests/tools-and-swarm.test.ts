@@ -28,6 +28,7 @@ import {
   deduplicateSwarmCandidates,
   extractVisibleAnswer,
   isLoopedOutput,
+  shouldOmitToolsForPureReasoning,
   type SwarmCandidateInstance,
 } from '../lib/inference/agent-swarm';
 import {
@@ -595,5 +596,95 @@ test('extractVisibleAnswer strips Final answer consistently when reasoning is of
   const blockedIpv6Mapped = await executeToolCall('read_web_page', { url: 'http://[::ffff:7f00:1]/' }, defs);
   assert.equal(blockedIpv6Mapped.step.status, 'error');
   assert.match(blockedIpv6Mapped.modelText, /blocked/i);
+});
+
+test('Unknown-tool error lists real tools, KLM Chat omits tools on pure reasoning, and stopReasonDetail round-trips', async () => {
+  const defs = getEnabledToolDefs({
+    search: false,
+    calculator: true,
+    webPage: false,
+    clock: true,
+    weather: false,
+  });
+  const unknownRes = await executeToolCall('nonexistent_tool', { x: '1' }, defs);
+  assert.equal(unknownRes.step.status, 'error');
+  assert.match(unknownRes.modelText, /Error: no tool named "nonexistent_tool"/);
+  assert.match(unknownRes.modelText, /Available tools: calculator, current_time/);
+
+  // KLM 1.6 Chat omits tools on pure reasoning, retains for math/time/explicit tool prompts
+  assert.equal(
+    shouldOmitToolsForPureReasoning(
+      'Solve this syllogism: all mammals are warm-blooded.',
+      defs,
+      'klm-1.6-chat',
+      false
+    ),
+    true
+  );
+  assert.equal(
+    shouldOmitToolsForPureReasoning('Compute 19 * 24 + 7', defs, 'klm-1.6-chat', false),
+    false
+  );
+  assert.equal(
+    shouldOmitToolsForPureReasoning('Solve this syllogism.', defs, 'boris-2-think', false),
+    false
+  );
+
+  // stopReasonDetail survives strict JSON export/import validation
+  let conv = createConversationRecord('conv_doom', 1000);
+  const nodes: Record<string, ChatNode> = {};
+  const uRes = appendNodeToTree(conv, nodes, {
+    id: 'n_user',
+    conversationId: conv.id,
+    parentId: null,
+    childIds: [],
+    role: 'user',
+    rawContent: 'Repeat',
+    thinking: '',
+    answer: 'Repeat',
+    status: 'complete',
+    createdAt: 1000,
+  });
+  conv = uRes.conversation;
+  for (const n of uRes.updatedNodes) nodes[n.id] = n;
+  const aRes = appendNodeToTree(conv, nodes, {
+    id: 'n_asst',
+    conversationId: conv.id,
+    parentId: 'n_user',
+    childIds: [],
+    role: 'assistant',
+    rawContent: 'abcabc',
+    thinking: '',
+    answer: 'abcabc',
+    status: 'complete',
+    createdAt: 1001,
+    metadata: {
+      modelId: 'klm-1.6-chat',
+      modelName: 'KLM 1.6 Chat',
+      modelRepo: 'MinimaLabs/KLM-1.6-Chat',
+      modelRevision: '8fb7672abf4334913d92627c1bd2b568e0c7e5c1',
+      backend: 'wasm-cpu',
+      precision: 'float32',
+      temperature: 0.7,
+      topP: 0.9,
+      maxNewTokens: 4096,
+      promptTokens: 10,
+      generatedTokens: 24,
+      tokensPerSec: 12,
+      ttftMs: 50,
+      totalMs: 2000,
+      finishReason: 'stop',
+      stopReasonDetail: 'Stopped early: detected 8× repetition doom-loop.',
+    },
+  });
+  conv = aRes.conversation;
+  for (const n of aRes.updatedNodes) nodes[n.id] = n;
+  const json = exportConversationsJson([conv], nodes);
+  const imported = parseAndValidateJsonImport(json, new Set());
+  const importedAsst = imported.nodes.find((n) => n.id === 'n_asst');
+  assert.equal(
+    importedAsst?.metadata?.stopReasonDetail,
+    'Stopped early: detected 8× repetition doom-loop.'
+  );
 });
 

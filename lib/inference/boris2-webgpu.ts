@@ -21,6 +21,7 @@ import { Boris2Tokenizer } from './tokenizer';
 import { StopStringMatcher } from './stop-matcher';
 import {
   createSeededRandom,
+  hasRepetitionDoomLoop,
   isLoopedTokenSequence,
   sampleFromLogits,
 } from './sampling';
@@ -2089,6 +2090,7 @@ export class Boris2WebGpuEngine implements InferenceEngine {
     const streamDec = this.tokenizer.createStreamingDecoder({ skipSpecialTokens: false });
 
     let finishReason: GenerationResult['finishReason'] = 'length';
+    let stopReasonDetail: string | undefined;
     let rawText = '';
     let emittedClean = '';
     let docStart = 0;
@@ -2198,6 +2200,12 @@ export class Boris2WebGpuEngine implements InferenceEngine {
           finishReason = 'stop';
           break;
         }
+        if (generatedIds.length >= 16 && hasRepetitionDoomLoop(generatedIds, 8)) {
+          rawText += streamDec.flush();
+          finishReason = 'stop';
+          stopReasonDetail = 'Stopped early: detected 8× repetition doom-loop.';
+          break;
+        }
         if (step + 1 >= maxNew) {
           finishReason = 'length';
           break;
@@ -2275,6 +2283,7 @@ export class Boris2WebGpuEngine implements InferenceEngine {
         rawText,
         cleanText: emittedClean,
         finishReason,
+        ...(stopReasonDetail ? { stopReasonDetail } : {}),
         promptTokens: req.promptIds.length,
         generatedTokens: generatedIds.length,
         ttftMs,

@@ -28,6 +28,7 @@ export interface AssistantMetadata {
   totalMs: number;
   thinkingDurationMs?: number;
   finishReason?: 'stop' | 'length' | 'abort' | 'error';
+  stopReasonDetail?: string;
   multiTurnUsed?: boolean;
   previousMessagesIncluded?: number;
   reasoningEnabled?: boolean;

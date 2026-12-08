@@ -62,7 +62,7 @@ Dedicated Web Worker (workers/inference.worker.ts)
 - Boot-time recovery marks any `status === 'streaming'` node as `'interrupted'`, enabling one-click **Continue** resumption (`buildContinuePrompt`).
 
 ## 5. Offline PWA & Service Worker (`public/sw.js`)
-- Cache name `null-ai-shell-v9` precaches `/`, `/diagnostics/`, `/about/`, `/404.html`, `/manifest.json`, icons, and `/fixtures/*` (PyTorch FP32 reference bundles and `.bin` logits for `Boris-2-Think`, `Boris-2`, and `KLM 1.6`; `KLM 1.6 Chat` executes native browser ChatML & cache equivalence self-checks in `/diagnostics/`) relative to `self.location.pathname` base path (`/` or `/Nullai/`).
+- Cache name `null-ai-shell-v11` precaches `/`, `/diagnostics/`, `/about/`, `/404.html`, `/manifest.json`, icons, and `/fixtures/*` (PyTorch FP32 reference bundles and `.bin` logits for `Boris-2-Think`, `Boris-2`, and `KLM 1.6`; `KLM 1.6 Chat` executes native browser ChatML & cache equivalence self-checks in `/diagnostics/`) relative to `self.location.pathname` base path (`/` or `/Nullai/`).
 - `next.config.ts` propagates `env: { NEXT_PUBLIC_BASE_PATH: basePath }` so client `withBasePath()` fetches (`/sw.js`, `/fixtures/*`) match GitHub Pages `/Nullai/` builds even when only `GITHUB_PAGES=true` is set.
 - Never intercepts cross-origin requests (Hugging Face weights or opt-in tool APIs) or HTTP `Range` requests.
 
@@ -72,4 +72,4 @@ npm run build           # Root deployment -> ./out
 npm run build:gh-pages  # GitHub Pages (/Nullai base path) -> ./out
 npm start               # Local verification via scripts/serve-static.mjs
 ```
-Deploy `./out` to Cloudflare Pages, Netlify (`public/_headers` enforces strict CSP and `application/wasm`), or GitHub Pages via `.github/workflows/static.yml` (Node 22 + `npm ci` + `npm run lint` + `npx tsc --noEmit` + `npm test` + `npm run build`).
+Deploy `./out` to Cloudflare Pages, Netlify (`public/_headers` enforces HTTP CSP + `frame-ancestors 'none'`, `X-Frame-Options`, `Referrer-Policy`, `X-Content-Type-Options`, and `application/wasm`), or GitHub Pages via `.github/workflows/static.yml` (Node 22 + `npm ci` + `npm run lint` + `npx tsc --noEmit` + `npm test` + `npm run build`; `<meta http-equiv="Content-Security-Policy">` in `app/layout.tsx` enforces CSP on GitHub Pages where `_headers` is ignored).

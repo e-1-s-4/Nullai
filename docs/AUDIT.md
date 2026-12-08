@@ -12,7 +12,7 @@
 
 ## Executive Summary
 
-Null AI has a local-first architecture combining TypeScript WebGPU/WASM FP32 backends, ByteLevel and KLM regex/special BPE tokenizers, IndexedDB persistence (`DB_VERSION = 4`), OPFS model storage, and offline-first KaTeX/highlight.js/font bundling. Across the `overhaul/nullai` (`C1–C3`, `H1–H4`, `M1–M2`, `L1`), `fix/nullai-overhaul` (`C4–C5`, `H5–H6`, `M3–M8`, `L2`), and current enhancement (`C6`, `H7–H8`, `M9–M10`, `L3`) passes, the codebase expanded to four pinned Hugging Face models, gained a live `Auto | WebGPU | CPU / WASM` backend switch, fixed multi-`</think>` tool-call parsing and WebGPU buffer typing, and underwent extensive CPU/WASM SIMD and WebGPU WGSL decode and Swarm batch optimizations.
+Null AI has a local-first architecture combining TypeScript WebGPU/WASM FP32 backends, ByteLevel and KLM regex/special BPE tokenizers, IndexedDB persistence (`DB_VERSION = 4`), OPFS model storage, and offline-first KaTeX/highlight.js/font bundling. Across the `overhaul/nullai` (`C1–C3`, `H1–H4`, `M1–M2`, `L1`), `fix/nullai-overhaul` (`C4–C5`, `H5–H6`, `M3–M8`, `L2`), enhancement (`C6`, `H7–H8`, `M9–M10`, `L3`), and final QA/polish (`M11`, `L4`) passes, the codebase expanded to four pinned Hugging Face models, gained a live `Auto | WebGPU | CPU / WASM` backend switch, fixed multi-`</think>` tool-call parsing and WebGPU buffer typing, hardened 32K KV/scratch memory handling and 8× doom-loop termination, shipped `<meta>` CSP + `null-ai-shell-v11`, and underwent extensive CPU/WASM SIMD and WebGPU WGSL decode and Swarm batch optimizations.
 
 All findings below are tracked by unique ID and severity.
 
@@ -119,9 +119,13 @@ All findings below are tracked by unique ID and severity.
 - **Files:** `components/SettingsModal.tsx`, `lib/store/app-store.ts`, `lib/chat/db.ts`, `app/diagnostics/page.tsx`
 - **Fix Applied:** Exposed a live **Compute Backend** selector (`Auto`, `WebGPU`, `CPU / WASM`) in Settings backed by `preferredBackend` in IndexedDB `v4` (`switchBackend()` reloads cached models onto the requested backend, and disables WebGPU clearly when no adapter or `< 64 MiB` storage limit prevents GPU execution).
 
-#### M10. Documentation Sync Across `README.md` & `/docs/*.md` *(Resolved in Enhancement Pass)*
+#### M10. Documentation Sync Across `README.md` & `/docs/*.md` *(Resolved in Enhancement & Final QA Passes)*
 - **Files:** `README.md`, `NOTICE`, `walkthrough.md`, `docs/*.md`
-- **Fix Applied:** Updated project documentation to match all 4 pinned models, YaRN 32K context, `/think`/`/no_think` prompts, backend switcher, WASM SIMD / WebGPU WGSL decode optimizations, and the `51`-test verification matrix.
+- **Fix Applied:** Updated project documentation to match all 4 pinned models, YaRN 32K context, `/think`/`/no_think` prompts, backend switcher, WASM SIMD / WebGPU WGSL decode optimizations, `<meta>` CSP vs `public/_headers`, `null-ai-shell-v11`, and the `10`-suite / `55`-test verification matrix.
+
+#### M11. Final QA Hardening: 8× Doom-Loop Cutoff, 32K Memory Guards, Tool Omission & GitHub Pages CSP *(Resolved in Final QA Pass)*
+- **Files:** `lib/inference/sampling.ts`, `lib/inference/boris2-*.ts`, `lib/inference/klm-*.ts`, `lib/inference/agent-swarm.ts`, `lib/store/app-store.ts`, `lib/chat/tree.ts`, `lib/chat/export-import.ts`, `components/MessageItem.tsx`, `app/layout.tsx`, `public/sw.js`, `types/webgpu.d.ts`
+- **Fix Applied:** Added `hasRepetitionDoomLoop(..., 8)` with `stopReasonDetail` UI notice, added tight 32K context memory sizing and OOM guards on CPU & WebGPU, omitted tool schemas for pure-reasoning turns without prior tool history, bounded repeated unknown-tool loop retries, added `<meta>` CSP to `app/layout.tsx`, and bumped `public/sw.js` to `null-ai-shell-v11`.
 
 ---
 
@@ -133,8 +137,12 @@ All findings below are tracked by unique ID and severity.
 #### L2. `package-lock.json` Synced with `npm ci` *(Resolved in `fix/nullai-overhaul`)*
 - **Files:** `package-lock.json`, `.github/workflows/static.yml`
 
-#### L3. Test Suite Expanded to 10 Suites / 51 Tests *(Resolved in Enhancement Pass)*
+#### L3. Test Suite Expanded to 10 Unit Suites / 51 Tests *(Resolved in Enhancement Pass)*
 - **Files:** `tests/webgpu-and-optimizations.test.ts`, `tests/*.test.ts`, `package.json`
 - **Fix Applied:** Added unit regression tests covering `KLM 1.6 Chat`, YaRN 32K scaling, multi-`</think>` tool extraction, Swarm batch forward passes, 13 WASM SIMD kernels, and WebGPU optimization paths (`50` passing offline, `1` optional `.cache/boris2` HF tokenizer test skipped when cache absent).
+
+#### L4. Final QA Regression Tests & Lockfile Cleanup *(Resolved in Final QA Pass)*
+- **Files:** `tests/sampling.test.ts`, `tests/tools-and-swarm.test.ts`, `tests/klm-model.test.ts`, `package-lock.json`
+- **Fix Applied:** Removed leftover `bun.lock` and `.bench-tmp.ts`, regenerated `package-lock.json` cleanly via `npm ci`, and expanded `npm test` to **10 unit suites / 55 tests** (`54` pass offline / `1` optional `.cache/boris2` skip, `55/55` when cached) covering `hasRepetitionDoomLoop`, `shouldOmitToolsForPureReasoning`, unknown-tool recovery, `stopReasonDetail` JSON round-trip, and KLM 32K oversized-cache OOM rejection.
 
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Deterministic FP32 CPU reference generator for Null AI across all three models:
+Deterministic FP32 CPU reference generator for Null AI across the three PyTorch-fixture models:
   1. opencerebral/Boris-2-Think (4342d623a1c00fa62fbe86ced96cf384c2b4c876) -> public/fixtures/diagnostics-fixtures.json + full-logits.bin
   2. opencerebral/Boris-2       (118661fe24f6234eaaad7b71324cfb146de46764) -> public/fixtures/diagnostics-fixtures-boris-2.json + full-logits-boris-2.bin
   3. MinimaLabs/KLM-1.6         (8fabc98abe194f7450cf19ed743caa7e85a4e5b0) -> public/fixtures/diagnostics-fixtures-klm-1.6.json + full-logits-klm-1.6.bin

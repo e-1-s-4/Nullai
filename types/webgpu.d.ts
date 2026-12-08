@@ -97,6 +97,7 @@ interface GPUError {
 interface GPUDevice {
   readonly queue: GPUQueue;
   readonly lost: Promise<GPUDeviceLostInfo>;
+  readonly limits?: GPUSupportedLimits;
   createShaderModule(descriptor: { code: string }): GPUShaderModule;
   createComputePipelineAsync(descriptor: {
     layout: 'auto';

@@ -196,3 +196,43 @@ export function isLoopedTokenSequence(ids: number[]): boolean {
   }
   return false;
 }
+
+/**
+ * Detects an exact repeating token cycle of `minRepeats` (default 8) consecutive
+ * occurrences at the tail of single-turn generation so degenerate loops terminate cleanly.
+ * Period 1 requires at least 24 repeated tokens to avoid stopping valid formatting runs.
+ */
+export function hasRepetitionDoomLoop(ids: number[], minRepeats = 8): boolean {
+  const repeats = Math.max(2, Math.floor(minRepeats));
+  if (ids.length < 16) return false;
+  const maxWindow = 512;
+  const tail = ids.length > maxWindow ? ids.slice(-maxWindow) : ids;
+  const n = tail.length;
+  const last = tail[n - 1];
+  const limit = Math.min(64, Math.floor(n / repeats));
+  for (let p = 1; p <= limit; p++) {
+    if (tail[n - 1 - p] !== last) continue;
+    const run = p === 1 ? Math.max(repeats, 24) : repeats * p;
+    if (run <= n) {
+      if (p >= 2) {
+        let allEqual = true;
+        for (let i = 1; i < p; i++) {
+          if (tail[n - p + i] !== last) {
+            allEqual = false;
+            break;
+          }
+        }
+        if (allEqual) continue;
+      }
+      let same = true;
+      for (let k = 0; k < run - p; k++) {
+        if (tail[n - run + p + k] !== tail[n - run + k]) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return true;
+    }
+  }
+  return false;
+}

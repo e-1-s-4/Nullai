@@ -251,6 +251,28 @@ function heuristicToolNeedScore(prompt: string, tools: ToolDefinition[]): number
   return score;
 }
 
+/**
+ * Per the MinimaLabs/KLM-1.6-Chat model card ("Leave tools out for pure reasoning"),
+ * omits tool declarations on pure-reasoning single/first turns when no tool intent is detected.
+ */
+export function shouldOmitToolsForPureReasoning(
+  prompt: string,
+  tools: ToolDefinition[],
+  modelId: ModelId,
+  priorHadToolActivity = false
+): boolean {
+  if (modelId !== 'klm-1.6-chat' || tools.length === 0 || priorHadToolActivity) {
+    return false;
+  }
+  if (heuristicToolNeedScore(prompt, tools) >= 0.65) {
+    return false;
+  }
+  if (/\b(tool|tools|web_search|read_web_page|current_time|get_weather|calculator)\b/i.test(prompt)) {
+    return false;
+  }
+  return true;
+}
+
 async function getOptionLetterTokenIds(
   count: number,
   modelId: ModelId

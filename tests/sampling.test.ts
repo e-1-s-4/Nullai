@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { argmaxLogits, createSeededRandom, sampleFromLogits } from '../lib/inference/sampling';
+import {
+  argmaxLogits,
+  createSeededRandom,
+  hasRepetitionDoomLoop,
+  sampleFromLogits,
+} from '../lib/inference/sampling';
 
 test('argmaxLogits ignores NaN/Infinity and returns highest finite index', () => {
   const logits = new Float32Array([Number.NaN, -3.5, 4.25, Number.POSITIVE_INFINITY, 1.0]);
@@ -73,5 +78,16 @@ test('createSeededRandom produces deterministic identical streams for the same s
   for (const v of seqA1) {
     assert.ok(v >= 0 && v < 1);
   }
+});
+
+test('hasRepetitionDoomLoop detects 8+ exact repeats while tolerating shorter runs', () => {
+  const sevenRepeats = Array.from({ length: 21 }, (_, i) => [10, 20, 30][i % 3]);
+  assert.equal(hasRepetitionDoomLoop(sevenRepeats, 8), false);
+
+  const eightRepeats = [1, 2, ...Array.from({ length: 24 }, (_, i) => [10, 20, 30][i % 3])];
+  assert.equal(hasRepetitionDoomLoop(eightRepeats, 8), true);
+
+  assert.equal(hasRepetitionDoomLoop(new Array(16).fill(99), 8), false);
+  assert.equal(hasRepetitionDoomLoop(new Array(24).fill(99), 8), true);
 });
 
